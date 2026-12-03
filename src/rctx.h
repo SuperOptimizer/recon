@@ -1,0 +1,32 @@
+#pragma once
+#include "acq.h"
+#include "calib.h"
+#include "fbp.h"
+#include "prep.h"
+#include "recon.h"
+/* One scroll's acquisition made ready for reconstruction (roi.c): masters, darks / flats, calibration, every projection frame's
+   angle and row shift. Options read: --scroll --calib [--cache --delta-beta --usigma --ucoef --axis --tilt --rot --theta --rows-per-mm]. */
+typedef struct {
+    acq A;
+    prep P;
+    calib C;
+    int nscan;
+    int64_t nf, kbase[ACQ_MAXSCAN];   /* frames; each projection scan's first frame */
+    double *th, *zeta;                /* per frame: radians, rows */
+    double zref, pitch, axis, tilt, rot, theta, rpm;
+    int gpm;                          /* the generalised Paganin method */
+    int thetaw;                       /* the angular filter as a Wiener filter */
+    double thetan;                    /* its noise power (0: from the data) */
+    int split, part;                  /* reconstruct from the angular bins b with b mod split = part (Noise2Inverse); 1: all */
+    int norm, air0, air1;             /* per-frame beam normalisation from the leftmost part's air columns [air0, air1) */   /* z of frame 0 (mm); helix pitch (rows per turn); axis column, its tilt (px per row); rows per mm */
+} rctx;
+typedef struct { int gpu, batch, bp, verbose; } rbox_opt;
+typedef struct { int64_t frames; double seconds, decode_s; } rbox_stat;
+
+int rctx_open(rctx *X, const opts *o);
+void rctx_free(rctx *X);
+int rctx_geo(const rctx *X, double dx, fbp_geo *G);   /* fbp_init for output spacing dx (fbp_free it) */
+/* the slices every angle reaches: Z in [*zlo, *zhi]. 0 ok */
+int rctx_complete(const rctx *X, const fbp_geo *G, double *zlo, double *zhi);
+/* reconstruct box R into vol (nz x ny x nx floats, 1/cm). 0 ok */
+int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st);

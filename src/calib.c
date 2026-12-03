@@ -1,0 +1,215 @@
+/* Geometry measured from the projections: lateral offsets of the parts on the stitched detector, the rotation axis column, and the
+   vertical scale (detector rows per mm of stage z). Each is the peak of a normalised cross-correlation of high-passed -log
+   transmissions, refined by a parabola through the peak and its neighbours. */
+#include "calib.h"
+#include "prep.h"
+#include "recon.h"
+#include "upc.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* frame 0 of file j of scan S of part p: flat-fielded, -log, high-passed along rows (minus a 31-px running mean) */
+float *frame0(const prep *P, const acq *A, int p, const acq_scan *S, int j)
+{
+    const acq_part *Q = &A->p[p];
+    char path[1200];
+    acq_file(Q, S, j, path, sizeof path);
+    upc_frames F;
+    if (upc_read(path, &F, 1, 0, 0)) return fprintf(stderr, "calib: cannot read %s\n", path), nullptr;
+    const int H = P->H, W = P->W;
+    prep_flat(P, p, S->t[(size_t)j * Q->fpf], 0, H, F.f);
+    float *cs = xmalloc(sizeof(float) * (W + 1));
+    for (int r = 0; r < H; r++) {
+        float *x = F.f + (size_t)r * W;
+        for (int u = 0; u < W; u++) x[u] = -logf(fmaxf(x[u], 1e-6f));
+        cs[0] = 0;
+        for (int u = 0; u < W; u++) cs[u + 1] = cs[u] + x[u];
+        for (int u = 0; u < W; u++) {
+            const int a = u - 15 < 0 ? 0 : u - 15, b = u + 16 > W ? W : u + 16;
+            x[u] -= (cs[b] - cs[a]) / (b - a);
+        }
+    }
+    free(cs);
+    return F.f;
+}
+
+typedef struct { double sa, sb, saa, sbb, sab, n; } corr;
+static void cadd(corr *c, double a, double b) { c->sa += a, c->sb += b, c->saa += a * a, c->sbb += b * b, c->sab += a * b, c->n += 1; }
+static double cval(const corr *c)
+{
+    const double va = c->saa - c->sa * c->sa / c->n, vb = c->sbb - c->sb * c->sb / c->n;
+    return va > 0 && vb > 0 ? (c->sab - c->sa * c->sb / c->n) / sqrt(va * vb) : 0;
+}
+/* the peak of y over x[i] = x0 + i dx, refined by a parabola; *peak gets the correlation there */
+static double refine(const double *y, int n, double x0, double dx, double *peak)
+{
+    int b = 0;
+    for (int i = 1; i < n; i++)
+        if (y[i] > y[b]) b = i;
+    *peak = y[b];
+    if (b == 0 || b == n - 1) return x0 + b * dx;
+    const double d = y[b - 1] - 2 * y[b] + y[b + 1];
+    return x0 + (b + (d < 0 ? 0.5 * (y[b - 1] - y[b + 1]) / d : 0)) * dx;
+}
+
+int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
+{
+    const int H = P->H, W = P->W;
+    memset(C, 0, sizeof *C);
+    C->np = A->np;
+    for (int p = 0; p < A->np; p++) C->off[p] = P->off[p];
+    const acq_scan *s0 = acq_find(&A->p[0], ACQ_PROJ, 0);
+    if (!s0) return -1;
+    const int fpf = A->p[0].fpf, files = s0->n / fpf;
+    /* 1. offsets: frame 0 of evenly spaced files of the first projection scan, each part against the part left of it */
+    int order[ACQ_MAXPART];
+    for (int p = 0; p < A->np; p++) order[p] = p;
+    for (int i = 0; i < A->np; i++)
+        for (int j = i + 1; j < A->np; j++)
+            if (P->off[order[j]] < P->off[order[i]]) { const int t = order[i]; order[i] = order[j], order[j] = t; }
+    for (int i = 1; i < A->np; i++) {
+        const int pl = order[i - 1], pr = order[i];
+        const double pred = P->off[pr] - P->off[pl];
+        enum { R = 12 };
+        double y[2 * R + 1] = {0};
+        int used = 0;
+        for (int q = 0; q < pairs; q++) {
+            const int j = (int)((long)q * files / pairs);
+            float *a = frame0(P, A, pl, acq_find(&A->p[pl], ACQ_PROJ, 0), j), *b = frame0(P, A, pr, acq_find(&A->p[pr], ACQ_PROJ, 0), j);
+            if (!a || !b) { free(a), free(b); return -1; }
+            for (int k = 0; k <= 2 * R; k++) {   /* b's column u sits at a's column u + s */
+                const int s = (int)lrint(pred) - R + k;
+                corr c = {0};
+                for (int r = 50; r < H - 50; r += 2)
+                    for (int u = 20; u + s < W - 20; u++)
+                        if (u + s >= 20) cadd(&c, a[(size_t)r * W + u + s], b[(size_t)r * W + u]);
+                y[k] += cval(&c) / pairs;
+            }
+            free(a), free(b), used++;
+        }
+        double pk;
+        const double s = refine(y, 2 * R + 1, lrint(pred) - R, 1, &pk);
+        C->off[pr] = C->off[pl] + s;
+        printf("calib: %s at %.2f columns right of %s (stage positions say %.2f), correlation %.3f over %d frames\n", A->p[pr].name, s, A->p[pl].name,
+               pred, pk, used);
+    }
+    /* 2. axis: frames half a turn apart in the part with the axis (the rightmost part: half acquisition with the axis near its right edge) */
+    {
+        const int pa = order[A->np - 1];
+        const acq_scan *S = acq_find(&A->p[pa], ACQ_PROJ, 0);
+        const int half = S->n / 2 / fpf;   /* files half a turn apart, frame 0 of each */
+        const double lo = W / 2.0, hi = W - 1 - 16;   /* candidate axis columns within the part (step 0.5: integer mirror indices) */
+        const int nc = (int)((hi - lo) * 2) + 1;
+        double *y = xcalloc((size_t)nc, sizeof *y);
+        for (int q = 0; q < pairs; q++) {
+            const int j = (int)((long)q * half / pairs);
+            float *a = frame0(P, A, pa, S, j), *b = frame0(P, A, pa, S, j + half);
+            if (!a || !b) { free(a), free(b), free(y); return -1; }
+            for (int k = 0; k < nc; k++) {
+                const int c2 = (int)lrint(2 * lo) + k;   /* 2c */
+                corr c = {0};
+                for (int r = 50; r < H - 50; r += 2)
+                    for (int u = c2 - (W - 1); u < W; u++)
+                        if (u >= 0 && c2 - u < W && c2 - u >= 0) cadd(&c, a[(size_t)r * W + u], b[(size_t)r * W + c2 - u]);
+                y[k] += c.n > 1000 ? cval(&c) / pairs : 0;
+            }
+            free(a), free(b);
+        }
+        double pk;
+        const double c2 = refine(y, nc, lrint(2 * lo), 1, &pk);
+        C->axis = C->off[pa] + c2 / 2;
+        printf("calib: axis at column %.2f of %s, %.2f on the stitched detector, correlation %.3f\n", c2 / 2, A->p[pa].name, C->axis, pk);
+        free(y);
+    }
+    /* 3. rows per mm: helix frames one turn apart */
+    {
+        const acq_scan *S = nullptr;
+        for (int s = 0; s < A->p[0].ns; s++)
+            if (A->p[0].sc[s].kind == ACQ_PROJ && A->p[0].sc[s].helical) S = &A->p[0].sc[s];
+        C->rows_per_mm = 1000.0 / A->p[0].pix_um;
+        if (S) {
+            double num = 0, den = 0, pkmin = 1;
+            const int nfile = S->n / fpf;
+            int turn = 0;   /* frames per turn: the angle advances by 360 degrees */
+            while (turn + 1 < S->n && S->ang[turn + 1] - S->ang[0] < 360 - 1e-3) turn++;
+            turn++;
+            const int tf = turn / fpf;
+            for (int q = 0; q < pairs && tf > 0; q++) {
+                const int j = (int)((long)q * (nfile - tf) / pairs);
+                const double dz = S->z[(size_t)j * fpf] - S->z[(size_t)(j + tf) * fpf];   /* stage moves: rows move by dz * rows/mm */
+                const double pred = fabs(dz) * C->rows_per_mm;
+                enum { R = 15 };
+                double y[2 * R + 1];
+                float *a = frame0(P, A, 0, S, j), *b = frame0(P, A, 0, S, j + tf);
+                if (!a || !b) { free(a), free(b); return -1; }
+                for (int k = 0; k <= 2 * R; k++) {
+                    const int s = (int)lrint(pred) - R + k;
+                    corr c = {0};
+                    for (int r = 0; r + s < H; r++)   /* a's row r is b's row r + s when the stage moved down */
+                        for (int u = 40; u < W - 40; u += 2) cadd(&c, a[(size_t)r * W + u], dz > 0 ? b[(size_t)(r + s) * W + u] : b[(size_t)r * W + u]);
+                    y[k] = cval(&c);
+                }
+                free(a), free(b);
+                double pk;
+                const double s = refine(y, 2 * R + 1, lrint(pred) - R, 1, &pk);
+                num += s * fabs(dz), den += dz * dz, pkmin = fmin(pkmin, pk);
+            }
+            if (den > 0) C->rows_per_mm = num / den;
+            printf("calib: %.4f rows per mm of stage z (the pixel size says %.4f), lowest correlation %.3f\n", C->rows_per_mm, 1000.0 / A->p[0].pix_um, pkmin);
+        }
+    }
+    return 0;
+}
+
+int calib_write(const char *path, const acq *A, const calib *C)
+{
+    char b[4096];
+    int n = 0;
+    for (int p = 0; p < A->np; p++) n += snprintf(b + n, sizeof b - n, "offset %s %.4f\n", A->p[p].name, C->off[p]);
+    n += snprintf(b + n, sizeof b - n, "axis %.4f\nrows_per_mm %.6f\n", C->axis, C->rows_per_mm);
+    return write_all(path, b, (size_t)n);
+}
+
+int calib_read(const char *path, const acq *A, calib *C)
+{
+    size_t n;
+    char *b = (char *)read_all(path, &n);
+    if (!b) return -1;
+    memset(C, 0, sizeof *C);
+    C->np = A->np;
+    int got = 0;
+    for (char *l = strtok(b, "\n"); l; l = strtok(nullptr, "\n")) {
+        char k[64], nm[64];
+        double v;
+        if (sscanf(l, "offset %63s %lf", nm, &v) == 2) {
+            for (int p = 0; p < A->np; p++)
+                if (!strcmp(A->p[p].name, nm)) C->off[p] = v, got |= 1 << p;
+        } else if (sscanf(l, "%63s %lf", k, &v) == 2) {
+            if (!strcmp(k, "axis")) C->axis = v, got |= 1 << 8;
+            if (!strcmp(k, "rows_per_mm")) C->rows_per_mm = v, got |= 1 << 9;
+        }
+    }
+    free(b);
+    return got == ((1 << A->np) - 1 | 3 << 8) ? 0 : -1;
+}
+
+static int cmd_calib(int argc, char **argv)
+{
+    static const char *const known[] = {"scroll", "cache", "out", "pairs", nullptr};
+    const opts o = {argc, argv, known};
+    const char *dir = opt_s(&o, "scroll", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--scroll DIR [--cache DIR] [--out calib.txt] [--pairs 16]") || !dir) return 2;
+    acq A;
+    prep P;
+    calib C;
+    if (acq_open(dir, &A) || prep_open(&P, &A, opt_s(&o, "cache", nullptr))) return 1;
+    const double t0 = now_s();
+    int rc = calib_measure(&A, &P, &C, (int)opt_i(&o, "pairs", 16));
+    printf("calib: %.1f s\n", now_s() - t0);
+    if (!rc && out) rc = calib_write(out, &A, &C);
+    prep_free(&P), acq_free(&A);
+    return rc != 0;
+}
+RECON_CMD(calib, cmd_calib, "measure part offsets, the axis and rows per mm from the projections: calib --scroll DIR [--cache DIR] [--out FILE] [--pairs N]");

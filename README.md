@@ -1,0 +1,72 @@
+# recon
+
+Tomographic reconstruction of the ESRF BM18 Herculaneum scroll scans (Vesuvius Challenge), from the raw projections, in C23 with
+GPU kernels in CUDA C. Built with the microc compiler (`mcc`), which also compiles the `.cu` sources; no nvcc, no cuFFT.
+
+recon reads projection containers made by [ultra](https://github.com/SuperOptimizer/ultra)'s `ultra proj` (lossless or
+noise-bounded `pcodec` streams with the BLISS HDF5 masters), and builds a few of ultra's sources (`pcodec.c`, `h5.c`, `upc.c`,
+`threads.c`, `zarr.c`, `json.c`, `http.c`) from an ultra checkout instead of copying them.
+
+## Build
+
+```sh
+make                                  # build/recon; ULTRA defaults to $(HOME)/ultra, MCC to $(HOME)/.local/mcc/mcc
+make ULTRA=/path/to/ultra MCC=/path/to/mcc
+build/recon test                      # CPU tests, plus GPU tests when a device is present
+```
+
+## Main commands
+
+| command | what it does |
+|---|---|
+| `recon info --scroll DIR` | the acquisition as the BLISS masters describe it (parts, scans, angles, z, timing) |
+| `recon calib --scroll DIR --out calib.txt` | part offsets, rotation axis and z scale (detector rows per mm of stage travel), measured from the projections |
+| `recon geom --scroll DIR --calib calib.txt` | axis column per detector-row band (tilt) in the static scans; drift between helix frames one turn apart |
+| `recon flatchk --scroll DIR --calib calib.txt` | flat-field quality in the air columns along the helix (beam decay, refills, vertical-profile drift) |
+| `recon roi --scroll DIR --calib calib.txt --out box.f32 --z0 Z --nz N [--x0 --y0 --nx --ny] --gpu 1` | a box of slices (float32, 1/cm) |
+| `recon vol ... --out X.zarr [--slab 32] [--minutes M]` | a volume or box as an 8-bit zarr, slab by slab, resumable |
+| `recon bpbench`, `recon hbpcmp`, `recon decbench` | backprojection and decode benchmarks |
+
+`--scroll DIR` is a scroll's projection directory as `ultra proj` writes it (one sub-directory per acquisition part, e.g. `HA`, `TA`).
+
+## Pipeline (device path, `--gpu 1`)
+
+CPU threads decode the projections (row bands only), flat-field them with darks and flats interpolated in time, normalise each frame
+and row to the beam (`--norm`), and stitch the half-acquisition parts. The GPU does Paganin phase retrieval (own batched FFT),
+unsharp mask (optional), -log, half-acquisition weighting and the ramp filter, collects per-slice sinograms (frames of one angular bin
+from every helix turn merge into one row), filters across angles (`--theta`, the box blur of the rotation during each exposure), and
+backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a 0.2 px position error).
+
+## Default recipe
+
+- phase retrieval: Paganin with delta/beta 250, no unsharp mask (`--delta-beta 250 --ucoef 0`)
+- z scale measured from the data (`recon calib`), not the nominal pixel size
+- `--theta 0.909`: the exposure sweeps 0.909 angular bins (the masters' encoder deltas over the angular step)
+- `--norm 1`: per-frame and per-row beam normalisation (storage-ring decay and refills; flats exist only at the start and end)
+- then, on the 8-bit volume (`tools/ink/denoise_void.py`, `tools/ink/void2.py`): a linear Noise2Inverse filter fitted on the
+  even / odd angular halves plus a bilateral filter at twice the measured noise, and void zeroing that keeps every connected
+  material component larger than the largest cluster pure noise makes at the same threshold, with a 2-voxel margin around it.
+
+## Tools
+
+`tools/` holds the evaluation and analysis scripts used during development (registration against the published volumes, ink-box
+scoring, renders along a segment mesh, the v8-in ink-model evaluation, the claim-region reconstruction and its renders). They are
+plain Python / POSIX sh and take their locations from the environment:
+
+| variable | meaning | default |
+|---|---|---|
+| `RECON_DATA` | working data: boxes, zarrs, fetched published chunks, renders | `data` |
+| `RECON_WORK` | calibration cache, downloaded model weights, metadata | `work` |
+| `PROJ_ROOT` | the projection containers (`ultra proj` output), one directory per scroll | `proj` |
+| `RECON_TOOLS` | this repository's `tools/ink` (shell scripts) | the script's directory |
+| `RECON_BIN` | the recon binary | `recon` |
+| `PY` | Python with numpy (and torch, scipy, Pillow where a script needs them) | `python3` |
+
+The shell scripts that run GPU jobs take a lock file (`/tmp/ultra-train.0.lock`) and wait while `/tmp/ultra-card0.hold` exists,
+the convention of the machine they were written on; change or remove that if you run elsewhere.
+
+`tools/ultra-*.diff` are changes recon needed in ultra; both are merged there.
+
+## Licence
+
+MIT, see `LICENSE`.

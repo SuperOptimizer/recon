@@ -1,0 +1,22 @@
+#pragma once
+#ifdef __cplusplus   /* the CUDA C sources (.cu) compile as C++ */
+extern "C" {
+#endif
+#include "acq.h"
+#include "prep.h"
+/* geometry measured from the data (calib.c) */
+typedef struct {
+    int np;
+    double off[ACQ_MAXPART];   /* stitched column of each part's column 0 */
+    double axis;               /* rotation axis column on the stitched detector */
+    double rows_per_mm;        /* detector rows per mm of stage z */
+} calib;
+/* measure from `pairs` frame pairs per quantity. 0 ok */
+int calib_measure(const acq *A, const prep *P, calib *C, int pairs);
+int calib_write(const char *path, const acq *A, const calib *C);
+int calib_read(const char *path, const acq *A, calib *C);
+/* frame 0 of file j of scan S of part p: flat-fielded, -log, high-passed along rows (a 31-px running mean removed); H x W, caller frees */
+float *frame0(const prep *P, const acq *A, int p, const acq_scan *S, int j);
+#ifdef __cplusplus
+}
+#endif

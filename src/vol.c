@@ -1,0 +1,147 @@
+/* recon vol: a scroll's volume (or a range of its slices) as an 8-bit zarr, slab by slab on the device.
+
+   The array holds slices Z0 .. Z0 + nz - 1 of the reconstruction frame (roi's Z); by default every slice that all angles reach.
+   Values: the attenuation in 1/cm mapped linearly from [lo, hi] onto 0..255 (clipped). lo / hi are given, or taken from the first slab:
+   the 0.05 and 99.95 percentiles of its voxels inside the scanned disc. Both are recorded in the array's attributes, with everything
+   needed to map back. Slabs already written (listed in DIR/recon_slabs.txt) are skipped, so a run can stop after --minutes and a later
+   run with the same options continues. */
+#include "rctx.h"
+#include "zarr.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+
+/* percentiles of the voxels within radius rad (pixels of the box grid) of the axis, from a subsample */
+static void window_of(const float *v, int nz, int ny, int nx, double cx, double cy, double rad, double plo, double phi, double *lo, double *hi)
+{
+    size_t n = 0, cap = 1 << 22;
+    float *s = xmalloc(sizeof(float) * cap);
+    const size_t tot = (size_t)nz * ny * nx, step = tot / cap + 1;
+    for (size_t i = 0; i < tot && n < cap; i += step) {
+        const int ix = (int)(i % nx), iy = (int)(i / nx % ny);
+        if (hypot(ix - cx, iy - cy) < rad) s[n++] = v[i];
+    }
+    qsort(s, n, sizeof *s, cmpf);
+    *lo = n ? s[(size_t)(plo * (n - 1))] : 0, *hi = n ? s[(size_t)(phi * (n - 1))] : 1;
+    free(s);
+}
+
+static int slab_done(const char *list, long z)
+{
+    FILE *f = fopen(list, "r");
+    if (!f) return 0;
+    long a;
+    int hit = 0;
+    while (!hit && fscanf(f, "%ld", &a) == 1) hit = a == z;
+    fclose(f);
+    return hit;
+}
+
+static int cmd_vol(int argc, char **argv)
+{
+    static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", nullptr};
+    const opts o = {argc, argv, known};
+    const char *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
+                      "[--bp 2]") ||
+        !out)
+        return 2;
+    rctx X;
+    if (rctx_open(&X, &o)) return 1;
+    const double dx = opt_f(&o, "dx", 1);
+    fbp_geo G;
+    if (rctx_geo(&X, dx, &G)) return fprintf(stderr, "vol: bad geometry\n"), 1;
+    double zlo, zhi;
+    if (rctx_complete(&X, &G, &zlo, &zhi)) return fprintf(stderr, "vol: no slice is reached by every angle\n"), 1;
+    const double Z0 = opt_f(&o, "z0", zlo);
+    const long nz = opt_i(&o, "nz", (long)(zhi - Z0) + 1);
+    const int n = (int)(2 * X.axis / dx), slab = (int)opt_i(&o, "slab", 16);
+    /* a box of the slices instead of the whole slice: --x0 --y0 --nx --ny (pixels from the axis, y up) */
+    const int bnx = (int)opt_i(&o, "nx", n), bny = (int)opt_i(&o, "ny", n);
+    printf("vol: complete slices Z %.0f .. %.0f (%.0f); writing Z %.0f .. %.0f as %ld x %d x %d, slabs of %d\n", zlo, zhi, zhi - zlo + 1, Z0, Z0 + nz - 1,
+           nz, n, n, slab);
+    const fbp_roi R0 = {.dx = dx, .nx = bnx, .ny = bny, .x0 = opt_f(&o, "x0", -(n - 1) * dx / 2), .y0 = opt_f(&o, "y0", -(n - 1) * dx / 2)};
+    const rbox_opt bo = {.gpu = 1, .batch = (int)opt_i(&o, "batch", 16), .bp = (int)opt_i(&o, "bp", 2), .verbose = 0};
+    char list[1200];
+    snprintf(list, sizeof list, "%s/recon_slabs.txt", out);
+    double lo = opt_f(&o, "lo", NAN), hi = opt_f(&o, "hi", NAN);
+    zarr *Z = nullptr;
+    json *at = zarr_attrs(out);
+    if (at) {   /* continuing: the window and geometry come from the array */
+        const json *r = json_get(at, "recon");
+        if (fabs(json_num(json_get(r, "Z0"), NAN) - Z0) > 1e-6 || fabs(json_num(json_get(r, "dx"), NAN) - dx) > 1e-9)
+            return fprintf(stderr, "vol: %s holds another range or spacing\n", out), 1;
+        lo = json_num(json_get(r, "lo_per_cm"), NAN), hi = json_num(json_get(r, "hi_per_cm"), NAN);
+        json_free(at);
+        if (!(Z = zarr_open(out, nullptr, 0))) return 1;
+        printf("vol: continuing %s (window %.5g .. %.5g 1/cm)\n", out, lo, hi);
+    }
+    const size_t ns = (size_t)slab * bny * bnx;
+    float *v = xmalloc(sizeof(float) * ns);
+    uint8_t *u = xmalloc(ns);
+    const double t0 = now_s(), lim = opt_f(&o, "minutes", 0) * 60;
+    int rc = 0, done = 0;
+    for (long z = 0; z < nz && !rc; z += slab) {
+        if (slab_done(list, z)) continue;
+        if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
+            printf("vol: stopping before slab %ld (time limit); run again to continue\n", z);
+            break;
+        }
+        fbp_roi R = R0;
+        R.Z0 = Z0 + z, R.nz = (int)(nz - z < slab ? nz - z : slab);
+        rbox_stat st;
+        if ((rc = rctx_box(&X, &G, &R, &bo, v, &st))) break;
+        if (!Z) {   /* the first slab: the window, then the array */
+            if (!(lo < hi)) window_of(v, R.nz, bny, bnx, -R0.x0 / dx, -R0.y0 / dx, X.axis / dx, 0.0005, 0.9995, &lo, &hi);
+            char a[1024];
+            snprintf(a, sizeof a,
+                     "{\"recon\": {\"Z0\": %.17g, \"dx\": %.17g, \"x0\": %.17g, \"y0\": %.17g, \"y_up\": true, \"lo_per_cm\": %.9g, \"hi_per_cm\": %.9g, \"axis\": %.9g, \"rows_per_mm\": %.9g, "
+                     "\"zref_mm\": %.9g, \"delta_beta\": %g, \"unsharp_sigma\": %g, \"unsharp_coef\": %g, \"bp\": %d, "
+                     "\"note\": \"u8 = 255 (mu - lo) / (hi - lo), mu in 1/cm; slice i is Z = Z0 + i of recon's frame\"}}",
+                     Z0, dx, R0.x0, R0.y0, lo, hi, X.axis, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, bo.bp);
+            const int64_t shape[3] = {nz, bny, bnx};
+            const int chunk[3] = {128, 128, 128};
+            if (!(Z = zarr_create(out, 0, shape, chunk, (int)opt_i(&o, "blosc", 1), X.A.p[0].pix_um * dx, a))) { rc = 1; break; }
+            printf("vol: window %.5g .. %.5g 1/cm\n", lo, hi);
+        }
+        const size_t nv = (size_t)R.nz * bny * bnx;
+        const float s = (float)(255 / (hi - lo)), l = (float)lo;
+        for (size_t i = 0; i < nv; i++) {
+            const float q = (v[i] - l) * s + 0.5f;
+            u[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+        }
+        const int64_t blo[3] = {z, 0, 0}, bn[3] = {R.nz, bny, bnx};
+        if ((rc = zarr_write(Z, blo, bn, u))) break;
+        FILE *f = fopen(list, "a");
+        if (!f) { rc = 1; break; }
+        fprintf(f, "%ld\n", z), fclose(f);
+        done++;
+        printf("vol: slab %ld (%d slices) in %.1f s (decode %.0f thread s); %.1f min so far\n", z, R.nz, st.seconds, st.decode_s, (now_s() - t0) / 60);
+        fflush(stdout);
+    }
+    if (Z) zarr_close(Z);
+    free(v), free(u), fbp_free(&G), rctx_free(&X);
+    return rc != 0;
+}
+RECON_CMD(vol, cmd_vol, "a volume as an 8-bit zarr, slab by slab on the device: vol --scroll DIR --calib FILE --out DIR.zarr [--z0 --nz --dx --slab --lo --hi --minutes]");
+
+/* recon zdump: a box of a u8 zarr into a raw file (for checks) */
+static int cmd_zdump(int argc, char **argv)
+{
+    static const char *const known[] = {"zarr", "z", "y", "x", "nz", "ny", "nx", "out", nullptr};
+    const opts o = {argc, argv, known};
+    const char *p = opt_s(&o, "zarr", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--zarr DIR --z Z --y Y --x X --nz N --ny N --nx N --out RAW") || !p || !out) return 2;
+    zarr *Z = zarr_open(p, nullptr, 0);
+    if (!Z) return 1;
+    const int64_t lo[3] = {opt_i(&o, "z", 0), opt_i(&o, "y", 0), opt_i(&o, "x", 0)}, n[3] = {opt_i(&o, "nz", 1), opt_i(&o, "ny", 1), opt_i(&o, "nx", 1)};
+    uint8_t *b = xmalloc((size_t)(n[0] * n[1] * n[2]));
+    int rc = zarr_read(Z, lo, n, b) || write_all(out, b, (size_t)(n[0] * n[1] * n[2]));
+    zarr_close(Z), free(b);
+    return rc;
+}
+RECON_CMD(zdump, cmd_zdump, "a box of a u8 zarr into a raw file: zdump --zarr DIR --z --y --x --nz --ny --nx --out RAW");

@@ -1,0 +1,177 @@
+#include "gfft.h"
+#include "fft.h"
+#include "recon.h"
+#include <cuda_runtime_api.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { GF_MAXST = 40 };
+struct gfft {
+    int n, ns, rad[GF_MAXST];
+    long toff[GF_MAXST];   /* stage s's twiddles in tw: m (r - 1) of them, e^{-2 pi i p u / len} */
+    float2 *tw;
+};
+
+gfft *gfft_new(int n)
+{
+    gfft *F = (gfft *)xcalloc(1, sizeof *F);
+    F->n = n;
+    int k = n;
+    while (k > 1) {
+        const int r = k % 4 == 0 ? 4 : k % 2 == 0 ? 2 : k % 3 == 0 ? 3 : k % 5 == 0 ? 5 : 0;
+        if (!r) return free(F), nullptr;
+        F->rad[F->ns++] = r;
+        k /= r;
+    }
+    long tot = 0;
+    int len = n;
+    for (int s = 0; s < F->ns; s++) F->toff[s] = tot, tot += (long)(len / F->rad[s]) * (F->rad[s] - 1), len /= F->rad[s];
+    float2 *h = (float2 *)xmalloc(sizeof(float2) * (size_t)(tot + 1));
+    len = n;
+    for (int s = 0; s < F->ns; s++) {
+        const int r = F->rad[s], m = len / r;
+        for (int p = 0; p < m; p++)
+            for (int u = 1; u < r; u++) {
+                const double a = -2 * M_PI * (double)p * u / len;
+                h[F->toff[s] + (long)p * (r - 1) + u - 1] = make_float2((float)cos(a), (float)sin(a));
+            }
+        len = m;
+    }
+    if (cudaMalloc((void **)&F->tw, sizeof(float2) * (size_t)(tot + 1)) != cudaSuccess) return free(h), free(F), nullptr;
+    cudaMemcpy(F->tw, h, sizeof(float2) * (size_t)(tot + 1), cudaMemcpyHostToDevice);
+    free(h);
+    return F;
+}
+
+void gfft_free(gfft *F)
+{
+    if (!F) return;
+    cudaFree(F->tw);
+    free(F);
+}
+
+__device__ __forceinline__ float2 cadd(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); }
+__device__ __forceinline__ float2 csub(float2 a, float2 b) { return make_float2(a.x - b.x, a.y - b.y); }
+__device__ __forceinline__ float2 cmul(float2 a, float2 b) { return make_float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+__device__ __forceinline__ float2 cscl(float s, float2 a) { return make_float2(s * a.x, s * a.y); }
+__device__ __forceinline__ float2 cmi(float2 a) { return make_float2(a.y, -a.x); }   /* a * (-i) */
+__device__ __forceinline__ float2 cpi(float s, float2 a) { return make_float2(-s * a.y, s * a.x); }   /* a * (s i) */
+
+/* one stage (fft.c stage()): butterfly (b, p, q) reads x[q + st (p + t m)], writes y[q + st (r p + u)]. cin / cout conjugate the
+   input / output (the inverse transform). rows: q varies fastest across threads, else b (columns: neighbouring transforms) */
+__global__ void gfft_stage_k(int r, int m, int st, const float2 *__restrict__ tw, const float2 *__restrict__ x, float2 *__restrict__ y,
+                             int B, long es, long bs, int cin, int cout, int rows)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x, tot = (long)B * m * st;
+    if (t >= tot) return;
+    int b, p, q;
+    if (rows) q = (int)(t % st), p = (int)(t / st % m), b = (int)(t / ((long)st * m));
+    else b = (int)(t % B), q = (int)(t / B % st), p = (int)(t / ((long)B * st));
+    const float2 *a = x + b * bs + (long)(q + (long)st * p) * es;
+    float2 *o = y + b * bs + (long)(q + (long)st * r * p) * es;
+    const long sm = (long)st * m * es, so = (long)st * es;
+    const float2 *w = tw + (long)p * (r - 1);
+    float2 v[5];
+    for (int i = 0; i < r; i++) {
+        v[i] = a[i * sm];
+        if (cin) v[i].y = -v[i].y;
+    }
+    float2 z[5];
+    if (r == 4) {
+        const float2 t0 = cadd(v[0], v[2]), t1 = csub(v[0], v[2]), t2 = cadd(v[1], v[3]), t3 = cmi(csub(v[1], v[3]));
+        z[0] = cadd(t0, t2), z[1] = cmul(cadd(t1, t3), w[0]), z[2] = cmul(csub(t0, t2), w[1]), z[3] = cmul(csub(t1, t3), w[2]);
+    } else if (r == 2) {
+        z[0] = cadd(v[0], v[1]), z[1] = cmul(csub(v[0], v[1]), w[0]);
+    } else if (r == 3) {
+        const float c3 = -0.5f, s3 = -0.86602540378443864676f;
+        const float2 s = cadd(v[1], v[2]), d = csub(v[1], v[2]), m1 = cadd(v[0], cscl(c3, s)), m2 = cpi(s3, d);
+        z[0] = cadd(v[0], s), z[1] = cmul(cadd(m1, m2), w[0]), z[2] = cmul(csub(m1, m2), w[1]);
+    } else {
+        const float c51 = 0.30901699437494742410f, c52 = -0.80901699437494742410f, s51 = -0.95105651629515357212f, s52 = -0.58778525229247312917f;
+        const float2 s1 = cadd(v[1], v[4]), d1 = csub(v[1], v[4]), s2 = cadd(v[2], v[3]), d2 = csub(v[2], v[3]);
+        const float2 m1 = cadd(v[0], cadd(cscl(c51, s1), cscl(c52, s2))), m2 = cadd(v[0], cadd(cscl(c52, s1), cscl(c51, s2)));
+        const float2 e1 = cadd(cscl(s51, d1), cscl(s52, d2)), e2 = csub(cscl(s52, d1), cscl(s51, d2));
+        const float2 n1 = make_float2(-e1.y, e1.x), n2 = make_float2(-e2.y, e2.x);
+        z[0] = cadd(v[0], cadd(s1, s2)), z[1] = cmul(cadd(m1, n1), w[0]), z[2] = cmul(cadd(m2, n2), w[1]), z[3] = cmul(csub(m2, n2), w[2]),
+        z[4] = cmul(csub(m1, n1), w[3]);
+    }
+    for (int u = 0; u < r; u++) {
+        if (cout) z[u].y = -z[u].y;
+        o[u * so] = z[u];
+    }
+}
+
+__global__ void gfft_copy_k(const float2 *__restrict__ w, float2 *__restrict__ x, int n, int B, long es, long bs, int cj)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)n * B) return;
+    const int b = (int)(t % B), j = (int)(t / B);
+    float2 v = w[b * bs + j * es];
+    if (cj) v.y = -v.y;
+    x[b * bs + j * es] = v;
+}
+
+void gfft_exec(const gfft *F, void *xv, void *wv, int batch, long es, long bs, int inv)
+{
+    float2 *a = (float2 *)xv, *b = (float2 *)wv;
+    if (F->ns == 0) return;
+    int len = F->n, st = 1;
+    const int rows = es == 1;
+    for (int s = 0; s < F->ns; s++) {
+        const int r = F->rad[s], m = len / r;
+        const long tot = (long)batch * m * st;
+        gfft_stage_k<<<(unsigned)((tot + 255) / 256), 256>>>(r, m, st, F->tw + F->toff[s], a, b, batch, es, bs, inv && s == 0, inv && s == F->ns - 1, rows);
+        float2 *t = a;
+        a = b, b = t;
+        len = m, st *= r;
+    }
+    if (a != (float2 *)xv) {
+        const long tot = (long)F->n * batch;
+        gfft_copy_k<<<(unsigned)((tot + 255) / 256), 256>>>(a, (float2 *)xv, F->n, batch, es, bs, 0);
+    }
+}
+
+/* rows and columns of a random matrix against the CPU transform (fft.c), forward and inverse */
+static int test_gfft(void)
+{
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || !ndev) return printf("gfft: no CUDA device\n"), RECON_SKIP;
+    const int ns[][2] = {{4800, 6}, {1296, 5}, {13500, 3}, {60, 7}, {2, 3}, {1, 2}, {125, 9}};
+    int bad = 0;
+    for (size_t t = 0; t < sizeof ns / sizeof *ns; t++) {
+        const int n = ns[t][0], B = ns[t][1];
+        gfft *F = gfft_new(n);
+        fft_plan *P = fft_plan_new(n);
+        cf *h = (cf *)xmalloc(sizeof(cf) * (size_t)n * B), *ref = (cf *)xmalloc(sizeof(cf) * (size_t)n * B), *got = (cf *)xmalloc(sizeof(cf) * (size_t)n * B),
+           *col = (cf *)xmalloc(sizeof(cf) * n), *w = (cf *)xmalloc(sizeof(cf) * n);
+        uint64_t s = 99 + n;
+        for (int i = 0; i < n * B; i++) {
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            const float re = (float)((s >> 40) & 0xffff) / 65536.0f - 0.5f;
+            s = s * 6364136223846793005ull + 1442695040888963407ull;
+            h[i] = re + ((float)((s >> 40) & 0xffff) / 65536.0f - 0.5f) * I;
+        }
+        void *dx, *dw;
+        cudaMalloc(&dx, sizeof(cf) * (size_t)n * B), cudaMalloc(&dw, sizeof(cf) * (size_t)n * B);
+        for (int layout = 0; layout < 2; layout++)
+            for (int inv = 0; inv < 2; inv++) {
+                const long es = layout ? B : 1, bs = layout ? 1 : n;   /* layout 1: the transforms are the columns of an n x B matrix */
+                for (int b = 0; b < B; b++) {
+                    for (int j = 0; j < n; j++) col[j] = h[b * bs + j * es];
+                    fft_exec(P, col, w, inv);
+                    for (int j = 0; j < n; j++) ref[b * bs + j * es] = col[j];
+                }
+                cudaMemcpy(dx, h, sizeof(cf) * (size_t)n * B, cudaMemcpyHostToDevice);
+                gfft_exec(F, dx, dw, B, es, bs, inv);
+                cudaMemcpy(got, dx, sizeof(cf) * (size_t)n * B, cudaMemcpyDeviceToHost);
+                double e = 0, mag = 0;
+                for (int i = 0; i < n * B; i++) e = fmax(e, cabsf(got[i] - ref[i])), mag = fmax(mag, cabsf(ref[i]));
+                if (!(e <= 1e-5 * mag + 1e-6)) printf("gfft: n %d batch %d %s %s: max |gpu - cpu| %.3g of %.3g\n", n, B, layout ? "columns" : "rows", inv ? "inverse" : "forward", e, mag), bad = 1;
+            }
+        cudaFree(dx), cudaFree(dw), gfft_free(F), fft_plan_free(P), free(h), free(ref), free(got), free(col), free(w);
+    }
+    return bad || cudaGetLastError() != cudaSuccess;
+}
+RECON_TEST(gfft);

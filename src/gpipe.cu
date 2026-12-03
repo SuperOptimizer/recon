@@ -1,0 +1,622 @@
+#include "gpipe.h"
+#include "fft.h"
+#include "gfft.h"
+#include "hbp.h"
+#include "recon.h"
+#include <cuda_runtime_api.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { GP_PLANS = 16 };
+struct gpipe {
+    const fbp_geo *G;
+    const fbp_roi *R;
+    const float *S;
+    int Ws, pm, ur, nx, maxin, cap, nyp[GP_PLANS], nplan;
+    float alpha, ucoef;
+    gfft *px, *pyp[GP_PLANS], *pf;   /* Paganin rows, Paganin columns per height, the ramp filter */
+    float *d_in, *d_rin, *d_ukern, *d_wh, *d_hf, *d_q, *d_ang, *d_vol;
+    float2 *d_x, *d_w, *d_p, *d_t, *d_ph, *d_z;
+    float4 *d_par, *h_par;
+    float *h_ang;
+    size_t slot;     /* floats per slot of d_q: maxin x Wo */
+    int n;           /* frames in the batch */
+    /* mode 1, 2: per-slice sinograms (nz x nbin rows of Wsn columns; row b holds filtered-row columns off[b] .. off[b] + Wsn - 1),
+       backprojected at the end, directly (1) or two-level (2) */
+    int mode, Wsn, *h_fb, *d_fb, *d_off;
+    float *d_tmp;    /* one slice of sinogram rows (the angular filter) */
+    float *d_taps;   /* the Wiener angular filter's taps */
+    float *d_sino;
+    hbp *hb;
+    pthread_mutex_t mu;
+    double sec;
+    int err;
+};
+
+static int ck(cudaError_t e, const char *what)
+{
+    if (e == cudaSuccess) return 0;
+    fprintf(stderr, "gpipe: %s: %s\n", what, cudaGetErrorString(e));
+    return -1;
+}
+static unsigned nb(long n) { return (unsigned)((n + 255) / 256); }
+
+/* complex ny x nx from two real nin x Ws arrays, edge padded: (ty, tx) the offset of the data */
+__global__ void pad_k(const float *__restrict__ a, const float *__restrict__ b, int nin, int Ws, int ny, int nx, int ty, int tx, float2 *__restrict__ x)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)ny * nx) return;
+    const int r = (int)(t / nx), c = (int)(t % nx);
+    int sr = r - ty, sc = c - tx;
+    sr = sr < 0 ? 0 : sr >= nin ? nin - 1 : sr;
+    sc = sc < 0 ? 0 : sc >= Ws ? Ws - 1 : sc;
+    const long i = (long)sr * Ws + sc;
+    x[t] = make_float2(a[i], b ? b[i] : 0.0f);
+}
+/* the Paganin filter with the 1 / (nx ny) of the inverse transform */
+/* gpm: the generalised Paganin method (Paganin & Pelliccia 2020): |f|^2 replaced by (2 - cos 2 pi fx - cos 2 pi fy) / (2 pi^2), the same
+   at low frequencies, milder near the sampling limit (the discrete Laplacian's symbol instead of the continuous one) */
+__global__ void paganin_k(float2 *__restrict__ x, int ny, int nx, float alpha, int gpm)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)ny * nx) return;
+    const int r = (int)(t / nx), c = (int)(t % nx);
+    const float fy = (float)(r <= ny / 2 ? r : r - ny) / ny, fx = (float)(c <= nx / 2 ? c : c - nx) / nx;
+    const float q = gpm ? (2.0f - __cosf(6.2831853f * fx) - __cosf(6.2831853f * fy)) * 0.050660592f : fx * fx + fy * fy;   /* 1 / (2 pi^2) */
+    const float g = 1.0f / ((1.0f + alpha * q) * ((float)nx * ny));
+    x[t] = make_float2(x[t].x * g, x[t].y * g);
+}
+__global__ void crop_k(const float2 *__restrict__ x, int nin, int Ws, int nx, int ty, int tx, float2 *__restrict__ p)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nin * Ws) return;
+    const int r = (int)(t / Ws), c = (int)(t % Ws);
+    p[t] = x[(long)(r + ty) * nx + c + tx];
+}
+__global__ void pack_k(const float *__restrict__ a, const float *__restrict__ b, long n, float2 *__restrict__ p)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n) p[t] = make_float2(a[t], b ? b[t] : 0.0f);
+}
+/* unsharp mask, horizontal Gaussian pass, reflected at the row ends */
+__global__ void hpass_k(const float2 *__restrict__ p, int nin, int Ws, const float *__restrict__ kern, int ur, float2 *__restrict__ o)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nin * Ws) return;
+    const int r = (int)(t / Ws), c = (int)(t % Ws);
+    float2 acc = make_float2(0, 0);
+    for (int k = -ur; k <= ur; k++) {
+        int cc = c + k;
+        cc = cc < 0 ? -cc - 1 : cc >= Ws ? 2 * Ws - cc - 1 : cc;
+        const float2 v = p[(long)r * Ws + cc];
+        const float w = kern[k + ur];
+        acc.x += w * v.x, acc.y += w * v.y;
+    }
+    o[t] = acc;
+}
+/* vertical pass, (1 + c) x - c G * x, then -log; output rows [r0, r1) of the held rows [a0, a0 + nin) */
+__global__ void vlog_k(const float2 *__restrict__ p, const float2 *__restrict__ h, int nin, int Ws, int a0, int r0, int nr,
+                       const float *__restrict__ kern, int ur, float coef, float2 *__restrict__ o)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nr * Ws) return;
+    const int r = (int)(t / Ws), c = (int)(t % Ws), lr = r + r0 - a0;
+    float2 v = p[(long)lr * Ws + c];
+    if (ur > 0) {
+        float2 acc = make_float2(0, 0);
+        for (int k = -ur; k <= ur; k++) {
+            int rr = lr + k;
+            rr = rr < 0 ? -rr - 1 : rr >= nin ? 2 * nin - rr - 1 : rr;
+            const float2 u = h[(long)rr * Ws + c];
+            const float w = kern[k + ur];
+            acc.x += w * u.x, acc.y += w * u.y;
+        }
+        v.x = (1 + coef) * v.x - coef * acc.x, v.y = (1 + coef) * v.y - coef * acc.y;
+    }
+    o[t] = make_float2(-__logf(fmaxf(v.x, 1e-6f)), -__logf(fmaxf(v.y, 1e-6f)));
+}
+/* rows of the ramp filter's input: half-acquisition weights, zero padding, the data at column j + uoff */
+__global__ void zpad_k(const float2 *__restrict__ ph, int nr, int W, const float *__restrict__ wh, int uoff, int N, float2 *__restrict__ z)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nr * N) return;
+    const int r = (int)(t / N), j = (int)(t % N) - uoff;
+    float2 v = make_float2(0, 0);
+    if (j >= 0 && j < W) {
+        const float2 u = ph[(long)r * W + j];
+        v = make_float2(wh[j] * u.x, wh[j] * u.y);
+    }
+    z[t] = v;
+}
+__global__ void hf_k(float2 *__restrict__ z, int nr, int N, const float *__restrict__ hf)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nr * N) return;
+    const float h = hf[t % N];
+    z[t] = make_float2(z[t].x * h, z[t].y * h);
+}
+__global__ void split_k(const float2 *__restrict__ z, int nr, int N, int Wo, float *__restrict__ qa, float *__restrict__ qb)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nr * Wo) return;
+    const int r = (int)(t / Wo), j = (int)(t % Wo);
+    const float2 v = z[(long)r * N + j];
+    qa[t] = v.x;
+    if (qb) qb[t] = v.y;
+}
+/* thread per voxel: the batch's frames, each a band of filtered rows; par (per frame and slice): weight, first row in the band, the
+   fraction toward the next; ang: U at (0, 0) and per ix, per iy */
+__global__ void bpq_k(const float *__restrict__ q, size_t slot, const float4 *__restrict__ par, const float *__restrict__ ang, int n, int nz,
+                      int ny, int nx, int Wo, float *__restrict__ vol)
+{
+    const int ix = blockIdx.x * blockDim.x + threadIdx.x, iy = blockIdx.y * blockDim.y + threadIdx.y, iz = blockIdx.z;
+    if (ix >= nx || iy >= ny) return;
+    float acc = 0;
+    for (int f = 0; f < n; f++) {
+        const float4 p = par[(size_t)f * nz + iz];
+        if (p.x == 0.0f) continue;
+        const float U = __ldg(ang + 3 * f) + ix * __ldg(ang + 3 * f + 1) + iy * __ldg(ang + 3 * f + 2) + p.w;
+        if (!(U >= 0.0f && U < (float)(Wo - 1))) continue;
+        const int i = (int)U;
+        const float t = U - i;
+        const float *q0 = q + f * slot + (size_t)(int)p.y * Wo + i, *q1 = q0 + Wo;
+        const float a0 = __ldg(q0), a1 = __ldg(q0 + 1), b0 = __ldg(q1), b1 = __ldg(q1 + 1);
+        const float r0 = a0 + t * (a1 - a0), r1 = b0 + t * (b1 - b0);
+        acc += p.x * (r0 + p.z * (r1 - r0));
+    }
+    vol[((size_t)iz * ny + iy) * nx + ix] += acc;
+}
+
+/* thread per (sinogram column j, slice iz): the batch's frames added into their bins' rows, interpolated in v only */
+__global__ void sino_k(const float *__restrict__ q, size_t slot, const float4 *__restrict__ par, const int *__restrict__ fb, const int *__restrict__ off,
+                       int n, int nz, int nbin, int Wsn, int Wo, float *__restrict__ sino)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, iz = blockIdx.y;
+    if (j >= Wsn) return;
+    for (int f = 0; f < n; f++) {
+        const float4 p = par[(size_t)f * nz + iz];
+        if (p.x == 0.0f) continue;
+        const int b = fb[f];
+        const float *qr = q + f * slot + (size_t)(int)p.y * Wo;
+        float a0, a1;
+        if (p.w == 0.0f) {   /* no tilt: whole columns */
+            const int U = off[b] + j;
+            if (U < 0 || U >= Wo) continue;
+            a0 = __ldg(qr + U), a1 = __ldg(qr + Wo + U);
+        } else {   /* the axis at this row sits p.w columns off: this row's column for the nominal axis, linear in U */
+            const float U = off[b] + j + p.w;
+            if (!(U >= 0.0f && U < (float)(Wo - 1))) continue;
+            const int i = (int)U;
+            const float t = U - i;
+            a0 = __ldg(qr + i) + t * (__ldg(qr + i + 1) - __ldg(qr + i)), a1 = __ldg(qr + Wo + i) + t * (__ldg(qr + Wo + i + 1) - __ldg(qr + Wo + i));
+        }
+        sino[((size_t)iz * nbin + b) * Wsn + j] += p.x * (a0 + p.z * (a1 - a0));
+    }
+}
+
+/* the angular filter of one slice's sinogram rows (nbin x Wsn, circular in b): row b's column j is detector column off[b] + j, so the
+   neighbours' columns are offset by off[b] - off[b +- 1] */
+__global__ void theta_k(const float *__restrict__ s, const int *__restrict__ off, int nbin, int Wsn, float a, float *__restrict__ o)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
+    if (j >= Wsn) return;
+    const int bm = b ? b - 1 : nbin - 1, bp = b + 1 < nbin ? b + 1 : 0;
+    const int jm = j + off[b] - off[bm], jp = j + off[b] - off[bp];
+    const float c = s[(size_t)b * Wsn + j], m = jm >= 0 && jm < Wsn ? s[(size_t)bm * Wsn + jm] : c, p = jp >= 0 && jp < Wsn ? s[(size_t)bp * Wsn + jp] : c;
+    o[(size_t)b * Wsn + j] = (1 + 2 * a) * c - a * (m + p);
+}
+
+/* the angular filter as an FIR of 2 K + 1 taps h[0..2K] (symmetric) across bins, columns aligned as in theta_k */
+__global__ void thetaf_k(const float *__restrict__ s, const int *__restrict__ off, int nbin, int Wsn, const float *__restrict__ h, int K, float *__restrict__ o)
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
+    if (j >= Wsn) return;
+    const float c = s[(size_t)b * Wsn + j];
+    float acc = 0;
+    for (int k = -K; k <= K; k++) {
+        int bb = b + k;
+        bb = bb < 0 ? bb + nbin : bb >= nbin ? bb - nbin : bb;
+        const int jj = j + off[b] - off[bb];
+        acc += h[k + K] * (jj >= 0 && jj < Wsn ? s[(size_t)bb * Wsn + jj] : c);
+    }
+    o[(size_t)b * Wsn + j] = acc;
+}
+
+/* the Wiener filter across bins for an exposure that sweeps w bins (box blur B(nu) = sinc(w nu), nu in cycles per bin): from one slice's
+   sinogram (host copy, nbin x Wsn), the angular power spectrum P(nu) averaged over columns; the noise N (white in nu): given (> 0), or
+   the mean of P over nu in [0.45, 0.5] (valid when the box's frame of reference holds no signal there); signal S = (P - N) / B^2;
+   W = B / (B^2 + N / S), fitted by least squares as a symmetric FIR of 2 K + 1 taps into h. Prints the estimate */
+static void wiener_taps(const float *sino, int nbin, int Wsn, double w, double noise, int K, float *h)
+{
+    fft_plan *F = fft_plan_new(nbin);
+    cf *x = (cf *)xmalloc(sizeof(cf) * nbin), *t = (cf *)xmalloc(sizeof(cf) * nbin);
+    double *P = (double *)xcalloc((size_t)nbin / 2 + 1, sizeof(double));
+    int nc = 0;
+    for (int j = 0; j < Wsn; j += 4, nc++) {
+        double m = 0;
+        for (int b = 0; b < nbin; b++) m += sino[(size_t)b * Wsn + j];
+        m /= nbin;
+        for (int b = 0; b < nbin; b++) x[b] = (float)(sino[(size_t)b * Wsn + j] - m);
+        fft_exec(F, x, t, 0);
+        for (int i = 0; i <= nbin / 2; i++) P[i] += (double)crealf(x[i]) * crealf(x[i]) + (double)cimagf(x[i]) * cimagf(x[i]);
+    }
+    for (int i = 0; i <= nbin / 2; i++) P[i] /= nc;
+    double N = noise;
+    if (!(N > 0)) {
+        double s = 0;
+        int c = 0;
+        for (int i = (int)(0.45 * nbin); i <= nbin / 2; i++) s += P[i], c++;
+        N = s / c;
+    }
+    enum { G = 512 };
+    double Wt[G + 1];
+    for (int gi = 0; gi <= G; gi++) {
+        const double nu = 0.5 * gi / G, a = M_PI * w * nu, B = a > 1e-9 ? sin(a) / a : 1;
+        const int i = (int)lrint(nu * nbin);
+        const double S = fmax(P[i] - N, 0.01 * N) / (B * B);
+        Wt[gi] = B / (B * B + N / S);
+    }
+    double A[16][17] = {{0}};   /* normal equations for h_0 .. h_K (h_k = h_-k), K <= 15 */
+    for (int gi = 0; gi <= G; gi++) {
+        const double nu = 0.5 * gi / G;
+        double c[16];
+        for (int k = 0; k <= K; k++) c[k] = k ? 2 * cos(2 * M_PI * nu * k) : 1;
+        for (int p = 0; p <= K; p++) {
+            for (int q = 0; q <= K; q++) A[p][q] += c[p] * c[q];
+            A[p][K + 1] += c[p] * Wt[gi];
+        }
+    }
+    for (int p = 0; p <= K; p++) {   /* Gauss-Jordan */
+        const double d = A[p][p];
+        for (int q = p; q <= K + 1; q++) A[p][q] /= d;
+        for (int r = 0; r <= K; r++)
+            if (r != p) {
+                const double f = A[r][p];
+                for (int q = p; q <= K + 1; q++) A[r][q] -= f * A[p][q];
+            }
+    }
+    for (int k = 0; k <= K; k++) h[K + k] = h[K - k] = (float)A[k][K + 1];
+    printf("gpipe: theta Wiener: noise %.4g (%s), P(nu)/N at nu 0.1 / 0.25 / 0.4 / 0.5: %.1f / %.1f / %.1f / %.1f; gain at nu 0.25 / 0.4 / 0.5: %.3f / %.3f / %.3f "
+           "(3-tap: %.3f / %.3f / %.3f); taps h0 %.4f h1 %.4f h2 %.4f h3 %.4f\n",
+           N, noise > 0 ? "given" : "from nu 0.45-0.5", P[(int)(0.1 * nbin)] / N, P[(int)(0.25 * nbin)] / N, P[(int)(0.4 * nbin)] / N, P[nbin / 2] / N,
+           Wt[G / 2], Wt[(int)(0.8 * G)], Wt[G], 1 + w * w / 12 * (1 - cos(M_PI)) * 0 + w * w / 12 * (1 - cos(2 * M_PI * 0.25)), 1 + w * w / 12 * (1 - cos(2 * M_PI * 0.4)),
+           1 + w * w / 12 * 2, h[K], h[K + 1], h[K + 2], h[K + 3]);
+    free(x), free(t), free(P), fft_plan_free(F);
+}
+
+static gfft *plan_y(gpipe *g, int ny)
+{
+    for (int i = 0; i < g->nplan; i++)
+        if (g->nyp[i] == ny) return g->pyp[i];
+    if (g->nplan == GP_PLANS) gfft_free(g->pyp[0]), memmove(g->pyp, g->pyp + 1, sizeof(gfft *) * (GP_PLANS - 1)), memmove(g->nyp, g->nyp + 1, sizeof(int) * (GP_PLANS - 1)), g->nplan--;
+    g->nyp[g->nplan] = ny, g->pyp[g->nplan] = gfft_new(ny);
+    return g->pyp[g->nplan++];
+}
+
+gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float *S, int maxin, int cap, int mode)
+{
+    int nd = 0;
+    if (cudaGetDeviceCount(&nd) != cudaSuccess || !nd) return fprintf(stderr, "gpipe: no CUDA device\n"), nullptr;
+    gpipe *g = (gpipe *)xcalloc(1, sizeof *g);
+    g->G = G, g->R = R, g->S = S, g->Ws = P->Wst, g->pm = P->pm, g->ur = P->ur, g->alpha = (float)P->alpha, g->ucoef = (float)P->ucoef;
+    g->maxin = maxin, g->cap = cap;
+    pthread_mutex_init(&g->mu, nullptr);
+    g->nx = fft_good(g->Ws + 2 * g->pm);
+    const int nymax = fft_good(maxin + 2 * g->pm), N = G->nfft;
+    g->px = gfft_new(g->nx), g->pf = gfft_new(N);
+    g->slot = (size_t)maxin * G->Wo;
+    const size_t nxy = (size_t)nymax * g->nx, nw = (size_t)maxin * g->Ws, vox = (size_t)R->nz * R->ny * R->nx;
+    int bad = !g->px || !g->pf || (G->W != g->Ws && fprintf(stderr, "gpipe: filter width %d is not the stitched width %d\n", G->W, g->Ws));
+    bad = bad || ck(cudaMalloc((void **)&g->d_in, sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->d_rin, sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->d_x, sizeof(float2) * nxy), "Paganin") ||
+          ck(cudaMalloc((void **)&g->d_w, sizeof(float2) * (nxy > (size_t)maxin * N ? nxy : (size_t)maxin * N)), "FFT scratch") ||
+          ck(cudaMalloc((void **)&g->d_p, sizeof(float2) * nw), "phase") || ck(cudaMalloc((void **)&g->d_t, sizeof(float2) * nw), "unsharp") ||
+          ck(cudaMalloc((void **)&g->d_ph, sizeof(float2) * nw), "-log rows") || ck(cudaMalloc((void **)&g->d_z, sizeof(float2) * (size_t)maxin * N), "filter") ||
+          ck(cudaMalloc((void **)&g->d_q, sizeof(float) * g->slot * cap), "filtered bands") ||
+          ck(cudaMalloc((void **)&g->d_par, sizeof(float4) * (size_t)cap * R->nz), "slice weights") ||
+          ck(cudaMalloc((void **)&g->d_ang, sizeof(float) * 3 * cap), "angles") || ck(cudaMalloc((void **)&g->d_vol, sizeof(float) * vox), "box") ||
+          ck(cudaMemset(g->d_vol, 0, sizeof(float) * vox), "zero box") || ck(cudaMalloc((void **)&g->d_ukern, sizeof(float) * (2 * g->ur + 1)), "kernel") ||
+          ck(cudaMalloc((void **)&g->d_wh, sizeof(float) * G->W), "weights") || ck(cudaMalloc((void **)&g->d_hf, sizeof(float) * N), "ramp");
+    if (bad) return gpipe_free(g), nullptr;
+    if (g->ur) cudaMemcpy(g->d_ukern, P->ukern, sizeof(float) * (2 * g->ur + 1), cudaMemcpyHostToDevice);
+    cudaMemcpy(g->d_wh, G->wh, sizeof(float) * G->W, cudaMemcpyHostToDevice);
+    cudaMemcpy(g->d_hf, G->hf, sizeof(float) * N, cudaMemcpyHostToDevice);
+    g->h_par = (float4 *)xmalloc(sizeof(float4) * (size_t)R->nz), g->h_ang = (float *)xmalloc(sizeof(float) * 3 * cap);
+    g->mode = mode;
+    if (mode) {
+        /* each bin's row: the columns the box can reach at that angle (its diagonal around the centre's column), or all */
+        const int nbin = G->nbin;
+        g->Wsn = (int)ceil(R->dx * hypot(R->nx, R->ny)) + 6;
+        if (g->Wsn > G->Wo) g->Wsn = G->Wo;
+        int *off = (int *)xmalloc(sizeof(int) * nbin);
+        double *th = (double *)xmalloc(sizeof(double) * nbin), *u0 = (double *)xmalloc(sizeof(double) * nbin);
+        const double xc = R->x0 + 0.5 * (R->nx - 1) * R->dx, yc = R->y0 + 0.5 * (R->ny - 1) * R->dx;
+        for (int b = 0; b < nbin; b++) {
+            th[b] = G->ph + b * 2 * M_PI / nbin;
+            const double uc = G->c + G->uoff + xc * cos(th[b]) + yc * sin(th[b]);
+            off[b] = g->Wsn == G->Wo ? 0 : (int)floor(uc) - g->Wsn / 2;
+            u0[b] = G->c + G->uoff - off[b];
+        }
+        const size_t ns = (size_t)R->nz * nbin * g->Wsn;
+        const hbp_geo hg = {.P = nbin, .Wo = g->Wsn, .u0 = 0, .x0 = (float)R->x0, .y0 = (float)R->y0, .dx = (float)R->dx, .nx = R->nx, .ny = R->ny};
+        /* tile 32, error 0.2 px, windows sampled twice per column: hbpcmp on the disc phantom (P 13000) gives the direct sum's error in
+           flat regions and +4 % on rims at 6.7x its speed (2026-12-02) */
+        bad = ck(cudaMalloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
+              ck(cudaMalloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
+              ck(cudaMalloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(cudaMalloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
+              !(g->hb = hbp_new(&hg, th, u0, 32, 0.2, 2));
+        if (!bad) cudaMemcpy(g->d_off, off, sizeof(int) * nbin, cudaMemcpyHostToDevice);
+        g->h_fb = (int *)xmalloc(sizeof(int) * cap);
+        if (!bad) printf("gpipe: %d slices of %d x %d sinogram rows (%.2f GB), %s backprojection%s\n", R->nz, nbin, g->Wsn, ns * 4e-9,
+                         mode == 2 ? "two-level" : "direct", mode == 2 ? "" : " from the sinograms");
+        if (mode == 2 && !bad) printf("gpipe: two-level: tiles 32, groups of %d angles\n", hbp_groups(g->hb));
+        free(off), free(th), free(u0);
+        if (bad) return gpipe_free(g), nullptr;
+    }
+    return g;
+}
+
+/* phase retrieval, unsharp mask and -log of the held input: rows [r0, r1) into d_ph (complex: frame a real, b imaginary) */
+static void phase(gpipe *g, int twob, int a0, int a1, int r0, int r1)
+{
+    const int Ws = g->Ws, nin = a1 - a0, nr = r1 - r0;
+    const float *da = g->d_in, *db = twob ? g->d_in + (size_t)g->maxin * Ws : nullptr;
+    if (g->alpha > 0) {
+        const int ny = fft_good(nin + 2 * g->pm), nx = g->nx, ty = (ny - nin) / 2, tx = (nx - Ws) / 2;
+        gfft *py = plan_y(g, ny);
+        pad_k<<<nb((long)ny * nx), 256>>>(da, db, nin, Ws, ny, nx, ty, tx, g->d_x);
+        gfft_exec(g->px, g->d_x, g->d_w, ny, 1, nx, 0);
+        gfft_exec(py, g->d_x, g->d_w, nx, nx, 1, 0);
+        paganin_k<<<nb((long)ny * nx), 256>>>(g->d_x, ny, nx, g->alpha, g->G->gpm);
+        gfft_exec(py, g->d_x, g->d_w, nx, nx, 1, 1);
+        gfft_exec(g->px, g->d_x, g->d_w, ny, 1, nx, 1);
+        crop_k<<<nb((long)nin * Ws), 256>>>(g->d_x, nin, Ws, nx, ty, tx, g->d_p);
+    } else
+        pack_k<<<nb((long)nin * Ws), 256>>>(da, db, (long)nin * Ws, g->d_p);
+    if (g->ur > 0) hpass_k<<<nb((long)nin * Ws), 256>>>(g->d_p, nin, Ws, g->d_ukern, g->ur, g->d_t);
+    vlog_k<<<nb((long)nr * Ws), 256>>>(g->d_p, g->d_t, nin, Ws, a0, r0, nr, g->d_ukern, g->ur, g->ucoef, g->d_ph);
+}
+
+/* the detector's in-plane rotation undone: output (row a0 + r, column u) samples the input band at (u + rot (v - vc), v - rot (u - uc)),
+   bilinear, clamped to the band */
+__global__ void unrot_k(const float *__restrict__ in, int nin, int Ws, int a0, float rot, float uc, float vc, float *__restrict__ out)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nin * Ws) return;
+    const int r = (int)(t / Ws), u = (int)(t % Ws);
+    const float v = (float)(a0 + r), su = u + rot * (v - vc), sv = v - rot * (u - uc) - a0;
+    const float cu = fminf(fmaxf(su, 0.0f), (float)(Ws - 1)), cv = fminf(fmaxf(sv, 0.0f), (float)(nin - 1));
+    const int iu = min((int)cu, Ws - 2), iv = min((int)cv, nin - 2);
+    const float fu = cu - iu, fv = cv - iv;
+    const float *p = in + (size_t)iv * Ws + iu;
+    const float top = p[0] + fu * (p[1] - p[0]), bot = p[Ws] + fu * (p[Ws + 1] - p[Ws]);
+    out[t] = top + fv * (bot - top);
+}
+
+static int upload(gpipe *g, const float *a, const float *b, int nin)
+{
+    const size_t n = (size_t)nin * g->Ws;
+    return ck(cudaMemcpy(g->d_in, a, sizeof(float) * n, cudaMemcpyHostToDevice), "upload") ||
+           (b && ck(cudaMemcpy(g->d_in + (size_t)g->maxin * g->Ws, b, sizeof(float) * n, cudaMemcpyHostToDevice), "upload"));
+}
+
+static void flush(gpipe *g)
+{
+    if (!g->n) return;
+    const fbp_roi *R = g->R;
+    const dim3 blk = {32, 8, 1}, grd = {(unsigned)((R->nx + 31) / 32), (unsigned)((R->ny + 7) / 8), (unsigned)R->nz};
+    if (g->mode) {
+        cudaMemcpy(g->d_fb, g->h_fb, sizeof(int) * g->n, cudaMemcpyHostToDevice);
+        const dim3 g3 = {(unsigned)((g->Wsn + 255) / 256), (unsigned)R->nz, 1};
+        sino_k<<<g3, 256>>>(g->d_q, g->slot, g->d_par, g->d_fb, g->d_off, g->n, R->nz, g->G->nbin, g->Wsn, g->G->Wo, g->d_sino);
+    } else {
+        cudaMemcpy(g->d_ang, g->h_ang, sizeof(float) * 3 * g->n, cudaMemcpyHostToDevice);
+        bpq_k<<<grd, blk>>>(g->d_q, g->slot, g->d_par, g->d_ang, g->n, R->nz, R->ny, R->nx, g->G->Wo, g->d_vol);
+    }
+    g->n = 0;
+}
+
+/* queue frame k, whose filtered rows [r0, r0 + nr) are in slot f */
+static void queue(gpipe *g, int f, int k, int r0, int nr)
+{
+    const fbp_geo *G = g->G;
+    const fbp_roi *R = g->R;
+    for (int iz = 0; iz < R->nz; iz++) {
+        float wgt, fv;
+        int iv;
+        g->h_par[iz] = make_float4(0, 0, 0, 0);
+        if (fbp_slice_w(G, R, g->S, k, iz, &wgt, &iv, &fv) && iv - r0 >= 0 && iv - r0 + 1 < nr)   /* w: the axis shift at this row */
+            g->h_par[iz] = make_float4(wgt, (float)(iv - r0), fv, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1))));
+    }
+    cudaMemcpy(g->d_par + (size_t)f * R->nz, g->h_par, sizeof(float4) * R->nz, cudaMemcpyHostToDevice);
+    if (g->h_fb) g->h_fb[f] = G->bin[k];
+    const double th = G->th[k], cs = cos(th), sn = sin(th), u0 = G->c + G->uoff;
+    g->h_ang[3 * f] = (float)(u0 + R->x0 * cs + R->y0 * sn), g->h_ang[3 * f + 1] = (float)(R->dx * cs), g->h_ang[3 * f + 2] = (float)(R->dx * sn);
+}
+
+int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, int ka, int kb)
+{
+    const int nin = a1 - a0, nr = r1 - r0;
+    if (nin > g->maxin || nr < 1 || r0 < a0 || r1 > a1) return fprintf(stderr, "gpipe: rows [%d, %d) of [%d, %d) exceed %d\n", r0, r1, a0, a1, g->maxin), -1;
+    pthread_mutex_lock(&g->mu);
+    const double t0 = now_s();
+    int bad = upload(g, a, b && kb >= 0 ? b : nullptr, nin);
+    if (!bad) {
+        const fbp_geo *G = g->G;
+        const int N = G->nfft;
+        if (G->rot != 0 && nin > 1) {   /* both frames, then the input buffers swap */
+            for (int i = 0; i < (b && kb >= 0 ? 2 : 1); i++)
+                unrot_k<<<nb((long)nin * g->Ws), 256>>>(g->d_in + (size_t)i * g->maxin * g->Ws, nin, g->Ws, a0, (float)G->rot, (float)G->c,
+                                                     0.5f * (G->H - 1), g->d_rin + (size_t)i * g->maxin * g->Ws);
+            float *t = g->d_in;
+            g->d_in = g->d_rin, g->d_rin = t;
+        }
+        phase(g, b && kb >= 0, a0, a1, r0, r1);
+        zpad_k<<<nb((long)nr * N), 256>>>(g->d_ph, nr, G->W, g->d_wh, G->uoff, N, g->d_z);
+        gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 0);
+        hf_k<<<nb((long)nr * N), 256>>>(g->d_z, nr, N, g->d_hf);
+        gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 1);
+        if (g->n + 2 > g->cap) flush(g);
+        const int fa = g->n, fb = kb >= 0 ? g->n + 1 : -1;
+        split_k<<<nb((long)nr * G->Wo), 256>>>(g->d_z, nr, N, G->Wo, g->d_q + (size_t)fa * g->slot, fb >= 0 ? g->d_q + (size_t)fb * g->slot : nullptr);
+        queue(g, fa, ka, r0, nr);
+        if (fb >= 0) queue(g, fb, kb, r0, nr);
+        g->n += fb >= 0 ? 2 : 1;
+        if (g->n + 2 > g->cap) flush(g);
+        bad = ck(cudaDeviceSynchronize(), "frames");
+    }
+    g->sec += now_s() - t0;
+    g->err |= bad;
+    pthread_mutex_unlock(&g->mu);
+    return bad;
+}
+
+int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, float *oa, float *ob)
+{
+    const int nin = a1 - a0, nr = r1 - r0;
+    if (nin > g->maxin) return -1;
+    pthread_mutex_lock(&g->mu);
+    int bad = upload(g, a, b, nin);
+    if (!bad) {
+        phase(g, b != nullptr, a0, a1, r0, r1);
+        float2 *h = (float2 *)xmalloc(sizeof(float2) * (size_t)nr * g->Ws);
+        bad = ck(cudaMemcpy(h, g->d_ph, sizeof(float2) * (size_t)nr * g->Ws, cudaMemcpyDeviceToHost), "phase download");
+        for (size_t i = 0; i < (size_t)nr * g->Ws; i++) {
+            oa[i] = h[i].x;
+            if (ob) ob[i] = h[i].y;
+        }
+        free(h);
+    }
+    pthread_mutex_unlock(&g->mu);
+    return bad;
+}
+
+int gpipe_read(gpipe *g, float *vol)
+{
+    pthread_mutex_lock(&g->mu);
+    flush(g);
+    const fbp_roi *R = g->R;
+    const double t0 = now_s();
+    for (int iz = 0; g->mode && iz < R->nz; iz++) {
+        const float *sn = g->d_sino + (size_t)iz * g->G->nbin * g->Wsn;
+        if (g->G->theta > 0 && g->G->thetaw) {
+            if (!g->d_taps) {   /* design once, from the middle slice */
+                const int mid = R->nz / 2, K = 7;
+                float *hs = (float *)xmalloc(sizeof(float) * g->G->nbin * g->Wsn), h[15];
+                cudaMemcpy(hs, g->d_sino + (size_t)mid * g->G->nbin * g->Wsn, sizeof(float) * g->G->nbin * g->Wsn, cudaMemcpyDeviceToHost);
+                wiener_taps(hs, g->G->nbin, g->Wsn, g->G->theta, g->G->thetan, K, h);
+                free(hs);
+                cudaMalloc((void **)&g->d_taps, sizeof h);
+                cudaMemcpy(g->d_taps, h, sizeof h, cudaMemcpyHostToDevice);
+            }
+            const dim3 gr = {(unsigned)((g->Wsn + 255) / 256), (unsigned)g->G->nbin, 1};
+            thetaf_k<<<gr, 256>>>(sn, g->d_off, g->G->nbin, g->Wsn, g->d_taps, 7, g->d_tmp);
+            sn = g->d_tmp;
+        } else if (g->G->theta > 0) {
+            const float a = (float)(g->G->theta * g->G->theta / 24);
+            const dim3 gr = {(unsigned)((g->Wsn + 255) / 256), (unsigned)g->G->nbin, 1};
+            theta_k<<<gr, 256>>>(sn, g->d_off, g->G->nbin, g->Wsn, a, g->d_tmp);
+            sn = g->d_tmp;
+        }
+        float *o = g->d_vol + (size_t)iz * R->ny * R->nx;
+        if (g->mode == 2) hbp_run(g->hb, sn, o);
+        else hbp_direct(g->hb, sn, o);
+    }
+    cudaDeviceSynchronize();
+    if (g->mode) printf("gpipe: sinogram backprojection %.2f s for %d slices\n", now_s() - t0, R->nz);
+    int bad = ck(cudaDeviceSynchronize(), "backprojection") ||
+              ck(cudaMemcpy(vol, g->d_vol, sizeof(float) * R->nz * R->ny * R->nx, cudaMemcpyDeviceToHost), "download box");
+    pthread_mutex_unlock(&g->mu);
+    return bad || g->err;
+}
+
+double gpipe_seconds(const gpipe *g) { return g->sec; }
+
+void gpipe_free(gpipe *g)
+{
+    if (!g) return;
+    gfft_free(g->px), gfft_free(g->pf);
+    for (int i = 0; i < g->nplan; i++) gfft_free(g->pyp[i]);
+    float *f[] = {g->d_in, g->d_rin, g->d_ukern, g->d_wh, g->d_hf, g->d_q, g->d_ang, g->d_vol};
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++) cudaFree(f[i]);
+    float2 *c[] = {g->d_x, g->d_w, g->d_p, g->d_t, g->d_ph, g->d_z};
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) cudaFree(c[i]);
+    cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb), free(g->h_fb);
+    free(g->h_par), free(g->h_ang), free(g);
+}
+
+/* against the CPU path: prep_phase alone, then phase + filter + backprojection of a small static scan into a box */
+static int test_gpipe(void)
+{
+    int nd = 0;
+    if (cudaGetDeviceCount(&nd) != cudaSuccess || !nd) return printf("gpipe: no CUDA device\n"), RECON_SKIP;
+    const int H = 72, W = 600, nf = 48;
+    prep P = {.np = 1, .H = H, .W = W, .Wst = W};
+    const acq_part A = {.energy_kev = 116, .eff_dist_mm = 1191.99, .pix_um = 8.64};
+    prep_phase_params(&P, &A, 1000, 1.2, 4);
+    double *th = (double *)xmalloc(sizeof(double) * nf), *zeta = (double *)xcalloc(nf, sizeof(double));
+    for (int k = 0; k < nf; k++) th[k] = 2 * M_PI * (k + 0.25) / nf;
+    fbp_geo G = {.H = H, .W = W, .c = 371.4, .nf = nf, .th = th, .zeta = zeta, .taper = 8};
+    const fbp_roi R = {.Z0 = 30, .x0 = -150.5, .y0 = -120.25, .dx = 2.5, .nz = 5, .ny = 90, .nx = 110};
+    int bad = fbp_init(&G);
+    float *S = (float *)xmalloc(sizeof(float) * G.nbin * R.nz);
+    fbp_norm(&G, R.Z0, R.nz, S);
+    /* frames: smooth transmissions with a few sharp-edged discs, rows [a0, a1) held */
+    const int a0 = 4, a1 = H - 3, nin = a1 - a0, r0 = 29, r1 = 37;
+    float *fr = (float *)xmalloc(sizeof(float) * (size_t)nf * nin * W);
+    for (int k = 0; k < nf; k++)
+        for (int r = 0; r < nin; r++)
+            for (int u = 0; u < W; u++) {
+                double v = 0.85 + 0.05 * sin(0.013 * u + 0.4 * k) * cos(0.07 * r);
+                for (int d = 0; d < 3; d++) {
+                    const double cu = 371.4 + (60 + 40 * d) * cos(th[k] + d), dr = r + a0 - 33.0, du = u - cu;
+                    if (du * du + dr * dr < 100 + 60 * d) v *= 0.8;
+                }
+                fr[((size_t)k * nin + r) * W + u] = (float)v;
+            }
+    gpipe *g = gpipe_new(&P, &G, &R, S, nin, 6, 0);
+    if (!g) return 1;
+    /* 1: phase retrieval alone */
+    float *ca = (float *)xmalloc(sizeof(float) * nin * W), *cb = (float *)xmalloc(sizeof(float) * nin * W), *ga = (float *)xmalloc(sizeof(float) * nin * W),
+          *gb = (float *)xmalloc(sizeof(float) * nin * W);
+    prep_phase(&P, fr, fr + (size_t)nin * W, a0, a1, r0, r1, ca, cb);
+    bad |= gpipe_phase(g, fr, fr + (size_t)nin * W, a0, a1, r0, r1, ga, gb);
+    double e = 0, m = 0;
+    for (int i = 0; i < (r1 - r0) * W; i++) e = fmax(e, fmax(fabs(ca[i] - ga[i]), fabs(cb[i] - gb[i]))), m = fmax(m, fabs(ca[i]));
+    printf("gpipe: phase rows: max |gpu - cpu| %.3g (values up to %.3g)\n", e, m);
+    bad |= !(e < 2e-5 + 1e-4 * m);
+    /* 2: the whole device path against prep_phase + fbp_filter_rows + fbp_backproject */
+    const size_t vox = (size_t)R.nz * R.ny * R.nx;
+    float *cv = (float *)xcalloc(vox, sizeof(float)), *gv = (float *)xmalloc(sizeof(float) * vox), *q = (float *)xmalloc(sizeof(float) * (r1 - r0) * G.Wo),
+          *row = (float *)xmalloc(sizeof(float) * (G.Wo + 2));
+    cf *scr = (cf *)xmalloc(sizeof(cf) * 2 * G.nfft);
+    for (int k = 0; k < nf; k += 2) {
+        const float *fa = fr + (size_t)k * nin * W, *fb = k + 1 < nf ? fa + (size_t)nin * W : nullptr;
+        prep_phase(&P, fa, fb, a0, a1, r0, r1, ca, cb);
+        for (int i = 0; i < 2 && k + i < nf; i++) {
+            fbp_filter_rows(&G, i ? cb : ca, r1 - r0, q, scr);
+            fbp_backproject(&G, &R, S, k + i, q, r0, r1 - r0, cv, row);
+        }
+    }
+    gpipe_free(g);
+    for (int mode = 0; mode < 2; mode++) {   /* per batch into the box; per-slice sinograms, then the direct sum */
+        if (!(g = gpipe_new(&P, &G, &R, S, nin, 6, mode))) return 1;
+        for (int k = 0; k < nf; k += 2) {
+            const float *fa = fr + (size_t)k * nin * W, *fb = k + 1 < nf ? fa + (size_t)nin * W : nullptr;
+            bad |= gpipe_frames(g, fa, fb, a0, a1, r0, r1, k, fb ? k + 1 : -1);
+        }
+        bad |= gpipe_read(g, gv);
+        gpipe_free(g);
+        double ev = 0, sv = 0;
+        for (size_t v = 0; v < vox; v++) ev = fmax(ev, fabs(cv[v] - gv[v])), sv += (double)cv[v] * cv[v];
+        sv = sqrt(sv / vox);
+        printf("gpipe: mode %d: box %d x %d x %d from %d frames: max |gpu - cpu| %.3g (rms voxel %.3g)\n", mode, R.nz, R.ny, R.nx, nf, ev, sv);
+        bad |= !(ev < 1e-3 * sv) || !(sv > 0);
+    }
+    fbp_free(&G);
+    free(th), free(zeta), free(S), free(fr), free(ca), free(cb), free(ga), free(gb), free(cv), free(gv), free(q), free(row), free(scr), free(P.ukern);
+    return bad;
+}
+RECON_TEST(gpipe);

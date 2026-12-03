@@ -1,0 +1,510 @@
+diff --git a/src/h5.c b/src/h5.c
+index cb8f09e..ab31019 100644
+--- a/src/h5.c
++++ b/src/h5.c
+@@ -4,6 +4,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <zlib.h>
+ 
+ typedef struct { const uint8_t *b; uint64_t n; } img;
+ static uint64_t le(const uint8_t *p, int k) { uint64_t v = 0; for (int i = k - 1; i >= 0; i--) v = v << 8 | p[i]; return v; }
+@@ -178,7 +179,7 @@ static int child_of(const img *F, uint64_t ohdr, const char *name, uint64_t *out
+     return group_find(F, L.btree, F->b + ha, hn, name, out, 0);
+ }
+ 
+-typedef struct { h5ds *D; uint64_t btree; int lay, filt; const uint8_t *base; } dsinfo;
++typedef struct { h5ds *D; uint64_t btree; int lay, filt, cls, nfilt, fid[8]; const uint8_t *base; } dsinfo;
+ static int ds_msg(void *u, int t, const uint8_t *d, uint64_t sz)
+ {
+     dsinfo *I = u;
+@@ -188,9 +189,11 @@ static int ds_msg(void *u, int t, const uint8_t *d, uint64_t sz)
+         if (nd > 4 || sz < (uint64_t)o + 8 * nd) return -1;
+         D->ndim = nd;
+         for (int i = 0; i < nd; i++) D->dim[i] = le(d + o + 8 * i, 8);
+-    } else if (t == 0x3) {                                    /* datatype: fixed point only */
+-        if ((d[0] & 15) != 0 || (d[1] & 1)) return -1;        /* class 0, little endian */
+-        D->esize = (int)le(d + 4, 4), D->sign = d[1] >> 3 & 1;
++    } else if (t == 0x3) {                                    /* datatype: fixed point (class 0) or IEEE float (class 1) */
++        I->cls = d[0] & 15;
++        if ((I->cls != 0 && I->cls != 1) || (d[1] & 1)) return -1;   /* little endian */
++        D->esize = (int)le(d + 4, 4), D->sign = I->cls == 0 ? d[1] >> 3 & 1 : 1;
++        if (I->cls == 1 && D->esize != 4 && D->esize != 8) return -1;
+     } else if (t == 0x8) {                                    /* layout v3: contiguous or chunked */
+         if (d[0] != 3) return -1;
+         I->lay = d[1];
+@@ -202,7 +205,24 @@ static int ds_msg(void *u, int t, const uint8_t *d, uint64_t sz)
+             I->btree = le(d + 3, 8);
+             for (int i = 0; i < nd; i++) D->chunk[i] = (uint32_t)le(d + 11 + 4 * i, 4);
+         } else return -1;
+-    } else if (t == 0xB) I->filt = 1;
++    } else if (t == 0xB) {                                    /* filter pipeline v1 / v2: the filter ids */
++        I->filt = 1;
++        const int v = d[0], nf = d[1];
++        uint64_t p = v == 1 ? 8 : 2;
++        for (int i = 0; i < nf && i < 8; i++) {
++            if (p + 6 > sz) return -1;
++            const int id = (int)le(d + p, 2);
++            uint64_t q = p + 2, nl = 0;
++            if (v == 1 || id >= 256) nl = le(d + q, 2), q += 2;
++            const uint64_t ncv = le(d + q + 2, 2);
++            q += 4;
++            if (v == 1) nl = (nl + 7) & ~7ull;
++            q += nl + 4 * ncv;
++            if (v == 1 && (ncv & 1)) q += 4;
++            I->fid[I->nfilt++] = id;
++            p = q;
++        }
++    }
+     return 0;
+ }
+ /* collect chunk addresses of a chunk B-tree (node type 1) whose chunks span all dims but the first (one chunk per frame) */
+@@ -251,8 +271,8 @@ int h5_int(const uint8_t *b, uint64_t n, const char *path, int64_t *v)
+     static thread_local h5ds D;
+     memset(&D, 0, sizeof D);
+     uint64_t o;
+-    dsinfo I = {&D, ~0ull, -1, 0, b};
+-    if (open_path(F, path, &o) || messages(F, o, ds_msg, &I) || I.filt || (I.lay != 0 && I.lay != 1) || D.esize < 1 || D.esize > 8) return -1;
++    dsinfo I = {.D = &D, .btree = ~0ull, .lay = -1, .base = b};
++    if (open_path(F, path, &o) || messages(F, o, ds_msg, &I) || I.filt || I.cls || (I.lay != 0 && I.lay != 1) || D.esize < 1 || D.esize > 8) return -1;
+     for (int i = 0; i < D.ndim; i++)
+         if (D.dim[i] != 1) return -1;
+     NEED(D.addr, (uint64_t)D.esize);
+@@ -267,8 +287,8 @@ int h5_dataset(const uint8_t *b, uint64_t n, const char *path, h5ds *D)
+     memset(D, 0, sizeof *D);
+     uint64_t o;
+     if (open_path(F, path, &o)) return -1;
+-    dsinfo I = {D, ~0ull, 0, 0, b};
+-    if (messages(F, o, ds_msg, &I) || I.filt || !D->ndim || !D->esize) return -1;
++    dsinfo I = {.D = D, .btree = ~0ull, .base = b};
++    if (messages(F, o, ds_msg, &I) || I.filt || I.cls || !D->ndim || !D->esize) return -1;
+     uint64_t fb = (uint64_t)D->esize;
+     for (int i = 1; i < D->ndim; i++) fb *= D->dim[i];
+     D->fbytes = fb;
+@@ -286,3 +306,109 @@ int h5_dataset(const uint8_t *b, uint64_t n, const char *path, h5ds *D)
+     for (uint64_t f = 0; f < D->dim[0]; f++) D->ok[f] = D->frame[f] != ~0ull && D->frame[f] <= n && fb <= n - D->frame[f];
+     return 0;
+ }
++
++/* collect every chunk of a chunk B-tree: (logical offset along dim 0 in elements, address, stored size, filter mask) */
++typedef struct { uint64_t off, addr, size; uint32_t mask; } chunkref;
++static int all_chunks(const img *F, uint64_t node, int ndim, chunkref *c, int *nc, int cap, int depth)
++{
++    NEED(node, 24);
++    const uint8_t *t = F->b + node;
++    if (memcmp(t, "TREE", 4) || t[4] != 1 || depth > 32) return -1;
++    const int lvl = t[5], n = (int)le(t + 6, 2), ks = 8 + 8 * (ndim + 1);
++    NEED(node, 24 + (uint64_t)n * (ks + 8) + ks);
++    for (int i = 0; i < n; i++) {
++        const uint8_t *k = t + 24 + (uint64_t)i * (ks + 8);
++        const uint64_t child = le(k + ks, 8);
++        if (lvl) {
++            if (all_chunks(F, child, ndim, c, nc, cap, depth + 1)) return -1;
++            continue;
++        }
++        if (*nc >= cap) return -1;
++        c[*nc].off = le(k + 8, 8), c[*nc].addr = child, c[*nc].size = le(k, 4), c[*nc].mask = (uint32_t)le(k + 4, 4);
++        (*nc)++;
++    }
++    return 0;
++}
++static double elem(const uint8_t *p, int cls, int es, int sign)
++{
++    if (cls == 1) {
++        if (es == 4) { float f; memcpy(&f, p, 4); return f; }
++        double d; memcpy(&d, p, 8); return d;
++    }
++    uint64_t v = le(p, es);
++    if (sign && es < 8 && v >> (8 * es - 1)) return (double)((int64_t)v - ((int64_t)1 << 8 * es));
++    return sign ? (double)(int64_t)v : (double)v;
++}
++double *h5_read(const uint8_t *b, uint64_t n, const char *path, uint64_t *count)
++{
++    img Fi = {b, n}, *F = &Fi;
++    h5ds *D = calloc(1, sizeof *D);
++    uint64_t o;
++    dsinfo I = {.D = D, .btree = ~0ull, .lay = -1, .base = b};
++    double *out = nullptr;
++    uint8_t *raw = nullptr, *tmp = nullptr;
++    chunkref *c = nullptr;
++    if (!D || open_path(F, path, &o) || messages(F, o, ds_msg, &I) || !D->esize) goto fail;
++    uint64_t N = 1;
++    for (int i = 0; i < D->ndim; i++) N *= D->dim[i];
++    const uint64_t bytes = N * (uint64_t)D->esize;
++    if (bytes > n * 64 + (1u << 20)) goto fail;   /* implausible for this file */
++    raw = malloc(bytes + 1);
++    if (!raw) goto fail;
++    if (I.lay == 0 || I.lay == 1) {
++        if (I.filt || D->csize < bytes || D->addr > n || bytes > n - D->addr) goto fail;
++        memcpy(raw, b + D->addr, bytes);
++    } else if (I.lay == 2) {
++        if (D->ndim != 1) goto fail;   /* chunked: 1-D arrays only (motor and counter arrays) */
++        for (int i = 0; i < I.nfilt; i++)
++            if (I.fid[i] != 1 && I.fid[i] != 2) goto fail;   /* deflate and shuffle */
++        const uint64_t ce = D->chunk[0], cb = ce * (uint64_t)D->esize;
++        const int cap = (int)(D->dim[0] / (ce ? ce : 1)) + 2;
++        c = malloc(sizeof *c * (size_t)cap);
++        tmp = malloc(2 * cb + 2);
++        int nc = 0;
++        if (!c || !tmp || !ce || all_chunks(F, I.btree, 1, c, &nc, cap, 0)) goto fail;
++        memset(raw, 0, bytes);
++        for (int k = 0; k < nc; k++) {
++            if (c[k].addr > n || c[k].size > n - c[k].addr || c[k].off >= D->dim[0]) goto fail;
++            const uint8_t *src = b + c[k].addr;
++            uint8_t *buf = raw + c[k].off * (uint64_t)D->esize;
++            const uint64_t want = (D->dim[0] - c[k].off < ce ? D->dim[0] - c[k].off : ce) * (uint64_t)D->esize;
++            uint64_t got = c[k].size;
++            const uint8_t *cur = src;
++            for (int f = I.nfilt - 1; f >= 0; f--) {   /* filters undone in reverse order, ping-pong between two buffers */
++                if (c[k].mask >> f & 1) continue;
++                uint8_t *dec = cur == tmp ? tmp + cb + 1 : tmp;
++                if (I.fid[f] == 1) {
++                    uLongf dl = (uLongf)cb;
++                    if (uncompress(dec, &dl, cur, (uLong)got) != Z_OK) goto fail;
++                    got = dl;
++                } else {                                /* shuffle: byte planes back to elements */
++                    const int es = D->esize;
++                    const uint64_t ne = got / es;
++                    for (uint64_t e = 0; e < ne; e++)
++                        for (int j = 0; j < es; j++) dec[e * es + j] = cur[j * ne + e];
++                }
++                cur = dec;
++            }
++            if (got < want) goto fail;
++            memcpy(buf, cur, want);
++        }
++    } else goto fail;
++    out = malloc(sizeof *out * (N ? N : 1));
++    if (!out) goto fail;
++    for (uint64_t i = 0; i < N; i++) out[i] = elem(raw + i * D->esize, I.cls, D->esize, D->sign);
++    *count = N;
++fail:
++    free(D), free(raw), free(tmp), free(c);
++    return out;
++}
++int h5_double(const uint8_t *b, uint64_t n, const char *path, double *v)
++{
++    uint64_t k = 0;
++    double *a = h5_read(b, n, path, &k);
++    const int ok = a && k == 1;
++    if (ok) *v = a[0];
++    free(a);
++    return ok ? 0 : -1;
++}
+diff --git a/src/h5.h b/src/h5.h
+index 51d8d48..1777569 100644
+--- a/src/h5.h
++++ b/src/h5.h
+@@ -13,3 +13,8 @@ typedef struct {
+ int h5_dataset(const uint8_t *b, uint64_t n, const char *path, h5ds *D);
+ /* a scalar (or one-element) fixed-point dataset, compact or contiguous, e.g. /2.1/technique/image_key. 0 / -1 */
+ int h5_int(const uint8_t *b, uint64_t n, const char *path, int64_t *v);
++/* a whole numeric dataset (fixed point or IEEE float; contiguous, compact, or chunked 1-D with deflate / shuffle) as doubles, *count
++   elements in C order; nullptr if absent or unsupported. Caller frees. */
++double *h5_read(const uint8_t *b, uint64_t n, const char *path, uint64_t *count);
++/* one scalar numeric dataset as a double. 0 / -1 */
++int h5_double(const uint8_t *b, uint64_t n, const char *path, double *v);
+diff --git a/src/pcodec.c b/src/pcodec.c
+index 52efae3..b3c69a3 100644
+--- a/src/pcodec.c
++++ b/src/pcodec.c
+@@ -269,7 +269,9 @@ static uint32_t bits(bitr *b, int k)
+     b->acc >>= k, b->na -= k;
+     return v;
+ }
+-static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *p1, const uint16_t *p2, int H, int W, const int32_t *w, int qmax, int32_t *rr)
++/* ylim < H: stop after row ylim - 1 (the rest of the stream is not read and its end checks are skipped; the container's CRC covers it) */
++static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *p1, const uint16_t *p2, int H, int W, const int32_t *w, int qmax, int32_t *rr,
++                     int ylim)
+ {
+     uint16_t f[NCTX][NTOK], cum[NCTX][NTOK];
+     if (len < sizeof f + 8) return -1;
+@@ -291,7 +293,7 @@ static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *
+     uint32_t x = get32(p);
+     p += 4;
+     memset(rr, 0, (size_t)W * 8);
+-    for (int y = 0; y < H; y++) {
++    for (int y = 0; y < ylim; y++) {
+         int32_t *rc = rr + (size_t)(y & 1) * W, *ru = rr + (size_t)(~y & 1) * W;
+         uint16_t *cr = c + (size_t)y * W;
+         const uint16_t *a1 = p1 ? p1 + (size_t)y * W : nullptr, *a2 = p2 ? p2 + (size_t)y * W : nullptr;
+@@ -310,15 +312,19 @@ static int dec_frame(const uint8_t *s, size_t len, uint16_t *c, const uint16_t *
+             cr[xx] = (uint16_t)v, rc[xx] = r;
+         }
+     }
+-    return x == RL && p == pe ? 0 : -1;
++    return ylim < H || (x == RL && p == pe) ? 0 : -1;
+ }
+ 
+-int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16)
++/* frames 0 .. upto-1 into f32 / u16 (full frames), or with r1 > r0 only rows [r0, r1) of each frame into f32 (frame stride (r1 - r0) W) */
++static int decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16, int r0, int r1)
+ {
+     int H, W, n;
+     float step;
+     if (pc_info(s, len, &H, &W, &n, &step) || upto > n) return -1;
+     const size_t N = (size_t)H * W;
++    const int band = r1 > r0;
++    if (band && (r0 < 0 || r1 > H || u16)) return -1;
++    const size_t i0 = band ? (size_t)r0 * W : 0, i1 = band ? (size_t)r1 * W : N, NO = i1 - i0;
+     const int lossy = s[5] == 1;
+     int32_t w[3][NT];
+     memcpy(w, s + 36, sizeof w);
+@@ -340,25 +346,30 @@ int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16)
+         if (s[5] == 2) {   /* raw fallback */
+             if (b - a != N * 2) { rc = -1; break; }
+             const uint8_t *d = pay + a;
+-            for (size_t i = 0; i < N; i++) {
++            for (size_t i = i0; i < i1; i++) {
+                 const uint16_t v = (uint16_t)(d[2 * i] | d[2 * i + 1] << 8);
+-                if (f32) f32[f * N + i] = v;
+-                if (u16) u16[f * N + i] = v;
++                if (f32) f32[f * NO + i - i0] = v;
++                if (u16) u16[f * NO + i - i0] = v;
+             }
+             continue;
+         }
+         uint16_t *c = ring + (size_t)(f % 3) * N, *p1 = f ? ring + (size_t)((f + 2) % 3) * N : nullptr, *p2 = f > 1 ? ring + (size_t)((f + 1) % 3) * N : nullptr;
+-        rc = dec_frame(pay + a, b - a, c, p1, p2, H, W, w[f < 2 ? f : 2], qmax, rr);
+-        for (size_t i = 0; !rc && i < N; i++) {
++        /* a band: frame f's row y predicts from row y + 1 of frame f - 1, so frame f needs rows below r1 + (upto - 1 - f) only */
++        const int ylim = band && r1 + (upto - f) < H ? r1 + (upto - f) : H;
++        rc = dec_frame(pay + a, b - a, c, p1, p2, H, W, w[f < 2 ? f : 2], qmax, rr, ylim);
++        for (size_t i = i0; !rc && i < i1; i++) {
+             const float v = lossy ? cell[c[i]] : c[i];
+-            if (f32) f32[f * N + i] = v;
+-            if (u16) u16[f * N + i] = lossy ? (uint16_t)lrintf(fminf(fmaxf(v, 0), 65535)) : c[i];
++            if (f32) f32[f * NO + i - i0] = v;
++            if (u16) u16[f * NO + i - i0] = lossy ? (uint16_t)lrintf(fminf(fmaxf(v, 0), 65535)) : c[i];
+         }
+     }
+     free(ring), free(rr), free(cell);
+     return rc;
+ }
+ 
++int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16) { return decode(s, len, upto, f32, u16, 0, 0); }
++int pc_decode_rows(const uint8_t *s, size_t len, int upto, int r0, int r1, float *f32) { return r1 > r0 ? decode(s, len, upto, f32, nullptr, r0, r1) : -1; }
++
+ /* ---------- noise model ---------- */
+ static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+ pc_noise pc_measure(const uint16_t *dark, int nd, const uint16_t *flat, int nf, int H, int W)
+@@ -517,3 +528,34 @@ static int test_pcodec_noise(void)
+     return 0;
+ }
+ ULTRA_TEST(pcodec_noise);
++
++/* a row band decodes to the same values as the full frames */
++static int test_pcodec_rows(void)
++{
++    const int H = 37, W = 53, n = 5;
++    uint16_t *fr = malloc(sizeof *fr * (size_t)H * W * n);
++    const uint16_t *fp[5];
++    uint64_t s = 99;
++    for (int i = 0; i < H * W * n; i++) {
++        s = s * 6364136223846793005ull + 1442695040888963407ull;
++        fr[i] = (uint16_t)(3000 + (i % W) * 40 + (s >> 58));
++    }
++    for (int f = 0; f < n; f++) fp[f] = fr + (size_t)f * H * W;
++    const pc_noise m = {1.5f, 290.0f, 23.0f};
++    int bad = 0;
++    for (int lossy = 0; lossy < 2; lossy++) {
++        uint8_t *e = malloc(pc_bound(H, W, n));
++        const size_t len = pc_encode(fp, n, H, W, lossy ? 1.0f : 0.0f, &m, e);
++        float *full = malloc(sizeof(float) * H * W * n), *band = malloc(sizeof(float) * H * W * n);
++        bad |= pc_decode(e, len, n, full, nullptr) != 0;
++        const int r0 = 5, r1 = 19;
++        bad |= pc_decode_rows(e, len, n, r0, r1, band) != 0;
++        for (int f = 0; f < n && !bad; f++)
++            for (int r = r0; r < r1; r++)
++                bad |= memcmp(band + ((size_t)f * (r1 - r0) + r - r0) * W, full + ((size_t)f * H + r) * W, sizeof(float) * W) != 0;
++        free(e), free(full), free(band);
++    }
++    free(fr);
++    return bad;
++}
++ULTRA_TEST(pcodec_rows);
+diff --git a/src/pcodec.h b/src/pcodec.h
+index ed55ce2..f4939ab 100644
+--- a/src/pcodec.h
++++ b/src/pcodec.h
+@@ -27,6 +27,9 @@ int pc_info(const uint8_t *s, size_t len, int *H, int *W, int *n, float *step);
+ /* decode frames 0 .. upto-1 (upto <= n) into f32 (lossy: the cell means; lossless: exact) and/or u16 (rounded); either may be nullptr.
+    0 ok, -1 corrupt (CRC, bounds) */
+ int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16);
++/* the same, only rows [r0, r1) of each frame into f32 (upto x (r1 - r0) x W): the decoder still runs over whole frames, the memory
++   is the band's (recon) */
++int pc_decode_rows(const uint8_t *s, size_t len, int upto, int r0, int r1, float *f32);
+ /* noise model from dark frames and flat frames (u16, nd and nf frames of H x W): median per-pixel temporal read variance, dark level
+    (median of the per-pixel dark means), gain = median over pixels of (flat variance - dark variance) / flat mean, with each flat frame
+    scaled to the mean beam intensity first */
+diff --git a/src/proj.c b/src/proj.c
+index 9051f36..38ee50a 100644
+--- a/src/proj.c
++++ b/src/proj.c
+@@ -2,6 +2,7 @@
+    HDF5, and the codec measurement (docs/PCODEC.md) */
+ #include "h5.h"
+ #include "pcodec.h"
++#include "upc.h"
+ #include "ultra.h"
+ #include "json.h"
+ #include "zarr.h"
+@@ -265,24 +266,7 @@ static int pack(const obj *o, const uint8_t *b, int kind, float step, const pc_n
+     return kind;
+ }
+ /* the text value of key in a container */
+-static int field(const uint8_t *c, size_t n, const char *key, char *out, size_t cap)
+-{
+-    if (n < 8 || memcmp(c, "UPF1", 4)) return -1;
+-    uint32_t tl;
+-    memcpy(&tl, c + 4, 4);
+-    if (tl > n - 8) return -1;
+-    const size_t kl = strlen(key);
+-    for (const char *p = (const char *)c + 8, *e = p + tl; p < e;) {
+-        const char *nl = memchr(p, '\n', (size_t)(e - p));
+-        if (!nl) break;
+-        if ((size_t)(nl - p) > kl && !strncmp(p, key, kl) && p[kl] == ' ') {
+-            snprintf(out, cap, "%.*s", (int)(nl - p - (ptrdiff_t)kl - 1), p + kl + 1);
+-            return 0;
+-        }
+-        p = nl + 1;
+-    }
+-    return -1;
+-}
++static int field(const uint8_t *c, size_t n, const char *key, char *out, size_t cap) { return upc_field(c, n, key, out, cap); }
+ static int container_ok(const uint8_t *c, size_t n) { uint32_t v; return n >= 16 && !memcmp(c + n - 4, "UPFE", 4) && (memcpy(&v, c + n - 8, 4), v == (uint32_t)crc32(0, c, (uInt)(n - 8))); }
+ /* rebuild the source file (out != nullptr) or only check the container (out == nullptr); *lossless = every frame matched its stored
+    CRC (then the rebuilt bytes are the source's). f32 != nullptr: also the frames' float decode (the cell values a reconstruction should
+diff --git a/src/upc.c b/src/upc.c
+new file mode 100644
+index 0000000..8686e42
+--- /dev/null
++++ b/src/upc.c
+@@ -0,0 +1,107 @@
++/* Reader for the projection containers (.upc) written by the ingest (format: ultra docs/PCODEC.md, "Container .upc"; this is the
++   float-decoding half of src/proj.c unpack, reading whole frames or row bands; used by the reconstruction project). "UPF1" | u32 text length | text header | u64 zl | zstd HDF5 skeleton | u32 nf |
++   u64 frame offsets[nf] | u32 frame CRC-32s[nf] | u64 stream length | pcodec stream | u32 CRC-32 of everything before | "UPFE". */
++#include "upc.h"
++#include "pcodec.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++#include <zlib.h>
++#include <zstd.h>
++
++static int container_ok(const uint8_t *c, size_t n)
++{
++    uint32_t v;
++    return n >= 16 && !memcmp(c, "UPF1", 4) && !memcmp(c + n - 4, "UPFE", 4) && (memcpy(&v, c + n - 8, 4), v == (uint32_t)crc32(0, c, (uInt)(n - 8)));
++}
++
++int upc_field(const uint8_t *c, size_t n, const char *key, char *out, size_t cap)
++{
++    if (n < 8 || memcmp(c, "UPF1", 4)) return -1;
++    uint32_t tl;
++    memcpy(&tl, c + 4, 4);
++    if (tl > n - 8) return -1;
++    const size_t kl = strlen(key);
++    for (const char *p = (const char *)c + 8, *e = p + tl; p < e;) {
++        const char *nl = memchr(p, '\n', (size_t)(e - p));
++        if (!nl) break;
++        if ((size_t)(nl - p) > kl && !strncmp(p, key, kl) && p[kl] == ' ') {
++            snprintf(out, cap, "%.*s", (int)(nl - p - (ptrdiff_t)kl - 1), p + kl + 1);
++            return 0;
++        }
++        p = nl + 1;
++    }
++    return -1;
++}
++
++uint8_t *upc_skeleton(const uint8_t *c, size_t n, size_t *len)
++{
++    if (!container_ok(c, n)) return nullptr;
++    uint32_t tl;
++    uint64_t zl;
++    memcpy(&tl, c + 4, 4);
++    size_t p = 8 + tl;
++    memcpy(&zl, c + p, 8), p += 8;
++    if (zl > n - p) return nullptr;
++    const unsigned long long sl = ZSTD_getFrameContentSize(c + p, zl);
++    if (sl == ZSTD_CONTENTSIZE_ERROR || sl == ZSTD_CONTENTSIZE_UNKNOWN || sl > (1ull << 34)) return nullptr;
++    uint8_t *s = malloc(sl + 1);
++    if (!s || ZSTD_decompress(s, sl, c + p, zl) != sl) return free(s), nullptr;
++    s[sl] = 0;
++    *len = sl;
++    return s;
++}
++
++int upc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
++{
++    memset(F, 0, sizeof *F);
++    if (!container_ok(c, n)) return -1;
++    uint32_t tl, nf;
++    uint64_t zl, el;
++    memcpy(&tl, c + 4, 4);
++    size_t p = 8 + tl;
++    memcpy(&zl, c + p, 8), p += 8;
++    if (zl > n - p) return -1;
++    p += zl;
++    memcpy(&nf, c + p, 4), p += 4;
++    if ((uint64_t)nf * 12 + 8 > n - p) return -1;
++    p += (size_t)nf * 12;
++    memcpy(&el, c + p, 8), p += 8;
++    float step;
++    int H, W, nn;
++    if (!nf || el > n - p || pc_info(c + p, el, &H, &W, &nn, &step) || nn != (int)nf) return -1;
++    if (upto <= 0 || upto > nn) upto = nn;
++    const int band = r1 > r0;
++    if (band && (r0 < 0 || r1 > H)) return -1;
++    const int rows = band ? r1 - r0 : H;
++    F->f = malloc((size_t)upto * rows * W * sizeof(float));
++    if (!F->f || (band ? pc_decode_rows(c + p, el, upto, r0, r1, F->f) : pc_decode(c + p, el, upto, F->f, nullptr)))
++        return free(F->f), F->f = nullptr, -1;
++    F->n = upto, F->H = rows, F->W = W, F->step = step, F->Hfull = H;
++    return 0;
++}
++
++static uint8_t *load(const char *path, size_t *n)
++{
++    FILE *f = fopen(path, "rb");
++    if (!f) return nullptr;
++    uint8_t *b = nullptr;
++    if (!fseeko(f, 0, SEEK_END)) {
++        const off_t sz = ftello(f);
++        if (sz >= 0 && !fseeko(f, 0, SEEK_SET) && (b = malloc((size_t)sz + 1)) && fread(b, 1, (size_t)sz, f) != (size_t)sz) free(b), b = nullptr;
++        if (b) b[sz] = 0, *n = (size_t)sz;
++    }
++    fclose(f);
++    return b;
++}
++
++int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
++{
++    size_t n;
++    uint8_t *c = load(path, &n);
++    if (!c) return memset(F, 0, sizeof *F), -1;
++    const int rc = upc_decode(c, n, F, upto, r0, r1);
++    free(c);
++    return rc;
++}
+diff --git a/src/upc.h b/src/upc.h
+new file mode 100644
+index 0000000..68dd476
+--- /dev/null
++++ b/src/upc.h
+@@ -0,0 +1,13 @@
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++/* frames of one projection container: n frames of H x W float32 (lossy: the unbiased cell values; lossless: exact), dataset order */
++typedef struct { float *f; int n, H, W, Hfull; float step; } upc_frames;   /* H: rows held (a band), Hfull: the frame's */
++/* decode frames 0 .. upto-1 (upto <= 0: all) of a container in memory / on disk, all rows (r1 <= r0) or rows [r0, r1).
++   0 ok, -1 corrupt or unreadable. Caller frees F->f. */
++int upc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1);
++int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1);
++/* text header value of key ("kind", "step", "source", ...). 0 / -1 */
++int upc_field(const uint8_t *c, size_t n, const char *key, char *out, size_t cap);
++/* the stored HDF5 skeleton (for frame files) or the whole file (for masters and other non-detector files); caller frees */
++uint8_t *upc_skeleton(const uint8_t *c, size_t n, size_t *len);

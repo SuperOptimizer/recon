@@ -1,0 +1,369 @@
+/* recon roi: reconstruct a box of slices from the projection containers, CPU reference path.
+   Every frame that sees a slice of the box is read once (only the detector rows the box needs plus the filters' margins), flat
+   fielded per part, stitched, phase retrieved, filtered and backprojected into the box. Frames are processed file by file on all
+   worker threads, each with its own accumulator. */
+#include "acq.h"
+#include "calib.h"
+#include "gpipe.h"
+#include "fbp.h"
+#include "prep.h"
+#include "recon.h"
+#include "rctx.h"
+#include "upc.h"
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const acq *A;
+    const prep *P;
+    const fbp_geo *G;
+    const fbp_roi *R;
+    const float *S;
+    const uint8_t *need;
+    int *jscan, *jfile;   /* jobs: (projection scan index, file) */
+    int64_t *kbase;       /* global index of each projection scan's frame 0 */
+    int nacc;
+    float **acc;
+    int *free_acc, nfree;
+    pthread_mutex_t mu;
+    _Atomic int64_t done_frames, bytes;
+    _Atomic int bad;
+    int norm, air0, air1;  /* per-frame beam normalisation (prep_norm) */
+    gpipe *gpu;           /* phase retrieval, filter and backprojection on the device, else on the CPU into per-thread accumulators */
+    _Atomic int64_t ns[5];   /* thread time per stage, ns: decode, flat + stitch, phase, filter, backprojection */
+    double t0;
+    int64_t total;
+} roijob;
+
+static float *take_acc(roijob *J, int *id)
+{
+    pthread_mutex_lock(&J->mu);
+    *id = J->free_acc[--J->nfree];
+    pthread_mutex_unlock(&J->mu);
+    return J->acc[*id];
+}
+static void give_acc(roijob *J, int id)
+{
+    pthread_mutex_lock(&J->mu);
+    J->free_acc[J->nfree++] = id;
+    pthread_mutex_unlock(&J->mu);
+}
+
+static void tick(roijob *J, int st, double *t)
+{
+    const double n = now_s();
+    J->ns[st] += (int64_t)((n - *t) * 1e9);
+    *t = n;
+}
+
+static void do_file(void *u, int64_t ji)
+{
+    roijob *J = u;
+    if (J->bad) return;
+    const acq *A = J->A;
+    const prep *P = J->P;
+    const fbp_geo *G = J->G;
+    const int si = J->jscan[ji], fj = J->jfile[ji], fpf = A->p[0].fpf;
+    const acq_scan *S0 = acq_find(&A->p[0], ACQ_PROJ, si);
+    const int f0 = fj * fpf, f1 = f0 + fpf < S0->n ? f0 + fpf : S0->n;
+    const int64_t kb = J->kbase[si];
+    /* rows the file's frames need, and the band to decode around them */
+    int R0 = P->H, R1 = 0, last = -1;
+    for (int f = f0; f < f1; f++) {
+        if (!J->need[kb + f]) continue;
+        int r0, r1;
+        fbp_rows(G, J->R, (int)(kb + f), &r0, &r1);
+        if (r1 > r0) R0 = r0 < R0 ? r0 : R0, R1 = r1 > R1 ? r1 : R1, last = f;
+    }
+    if (last < 0) return;
+    const int m = P->pm + P->ur, A0 = R0 - m < 0 ? 0 : R0 - m, A1 = R1 + m > P->H ? P->H : R1 + m, na = A1 - A0, nr = R1 - R0;
+    upc_frames F[ACQ_MAXPART];
+    double tm = now_s();
+    for (int p = 0; p < A->np; p++) {
+        char path[1200];
+        acq_file(&A->p[p], acq_find(&A->p[p], ACQ_PROJ, si), fj, path, sizeof path);
+        if (upc_read(path, &F[p], last - f0 + 1, A0, A1)) {
+            fprintf(stderr, "roi: cannot read %s\n", path);
+            J->bad = 1;
+            for (int q = 0; q < p; q++) free(F[q].f);
+            return;
+        }
+    }
+    tick(J, 0, &tm);
+    int aid = -1;
+    float *acc = J->gpu ? nullptr : take_acc(J, &aid);
+    const int Ws = P->Wst;
+    float *st[2], *ph[2], *q = xmalloc(sizeof(float) * (size_t)nr * G->Wo), *row = xmalloc(sizeof(float) * (G->Wo + 2));
+    for (int i = 0; i < 2; i++) st[i] = xmalloc(sizeof(float) * (size_t)na * Ws), ph[i] = xmalloc(sizeof(float) * (size_t)nr * Ws);
+    cf *scr = xmalloc(sizeof(cf) * 2 * G->nfft);
+    int pend[2], np_ = 0;
+    for (int f = f0; f <= last + 1; f++) {
+        if (f <= last && J->need[kb + f]) {   /* flat field and stitch into the next free slot */
+            const float *parts[ACQ_MAXPART];
+            for (int p = 0; p < A->np; p++) {
+                const acq_scan *Sp = acq_find(&A->p[p], ACQ_PROJ, si);
+                float *x = F[p].f + (size_t)(f - f0) * na * P->W;
+                prep_flat(P, p, Sp->t[f], A0, A1, x);
+                parts[p] = x;
+            }
+            if (J->norm) prep_norm(P, (float *const *)parts, na, J->air0, J->air1);
+            prep_stitch(P, parts, na, st[np_]);
+            pend[np_++] = f;
+            tick(J, 1, &tm);
+        }
+        if ((np_ == 2 || (f == last + 1 && np_ > 0)) && J->gpu) {   /* the device: two frames at once, rows [R0, R1) for both */
+            if (gpipe_frames(J->gpu, st[0], np_ > 1 ? st[1] : nullptr, A0, A1, R0, R1, (int)(kb + pend[0]), np_ > 1 ? (int)(kb + pend[1]) : -1)) J->bad = 1;
+            tick(J, 4, &tm);
+            J->done_frames += np_;
+            np_ = 0;
+        }
+        if (np_ == 2 || (f == last + 1 && np_ > 0)) {   /* two frames per phase retrieval */
+            prep_phase(P, st[0], np_ > 1 ? st[1] : nullptr, A0, A1, R0, R1, ph[0], np_ > 1 ? ph[1] : nullptr);
+            tick(J, 2, &tm);
+            for (int i = 0; i < np_; i++) {
+                const int k = (int)(kb + pend[i]);
+                int r0, r1;
+                fbp_rows(G, J->R, k, &r0, &r1);
+                fbp_filter_rows(G, ph[i] + (size_t)(r0 - R0) * Ws, r1 - r0, q, scr);
+                tick(J, 3, &tm);
+                fbp_backproject(G, J->R, J->S, k, q, r0, r1 - r0, acc, row);
+                tick(J, 4, &tm);
+            }
+            J->done_frames += np_;
+            np_ = 0;
+        }
+    }
+    if (!J->gpu) give_acc(J, aid);
+    for (int p = 0; p < A->np; p++) free(F[p].f);
+    for (int i = 0; i < 2; i++) free(st[i]), free(ph[i]);
+    free(q), free(row), free(scr);
+    const int64_t d = J->done_frames;
+    static _Atomic int64_t lastp;
+    const double t = now_s() - J->t0;
+    if (t - lastp > 30) {
+        lastp = (int64_t)t;
+        fprintf(stderr, "roi: %lld / %lld frames, %.0f s, %.1f frames/s\n", (long long)d, (long long)J->total, t, d / t);
+    }
+}
+
+void rctx_free(rctx *X)
+{
+    free(X->th), free(X->zeta);
+    prep_free(&X->P), acq_free(&X->A);
+}
+
+int rctx_open(rctx *X, const opts *o)
+{
+    memset(X, 0, sizeof *X);
+    const char *dir = opt_s(o, "scroll", nullptr), *cal = opt_s(o, "calib", nullptr);
+    if (!dir || !cal) return fprintf(stderr, "recon: --scroll and --calib are needed\n"), -1;
+    acq *A = &X->A;
+    prep *P = &X->P;
+    calib *C = &X->C;
+    if (acq_open(dir, A) || prep_open(P, A, opt_s(o, "cache", nullptr))) return -1;
+    if (calib_read(cal, A, C)) return fprintf(stderr, "recon: cannot read the calibration %s\n", cal), -1;
+    for (int p = 0; p < A->np; p++) P->off[p] = C->off[p];
+    X->rpm = opt_f(o, "rows-per-mm", C->rows_per_mm);   /* the scale of stage z on the detector: measured (calib) unless given */
+    double omax = 0;
+    for (int p = 0; p < A->np; p++) omax = fmax(omax, P->off[p]);
+    P->Wst = (int)ceil(omax) + P->W;
+    prep_phase_params(P, &A->p[0], opt_f(o, "delta-beta", 1000), opt_f(o, "usigma", 1.2), opt_f(o, "ucoef", 4));
+    /* frames: every projection scan of part 0, the other parts paired by scan and index */
+    while (acq_find(&A->p[0], ACQ_PROJ, X->nscan)) X->nscan++;
+    for (int s = 0; s < X->nscan; s++) {
+        X->kbase[s] = X->nf;
+        X->nf += acq_find(&A->p[0], ACQ_PROJ, s)->n;
+        for (int p = 1; p < A->np; p++) {
+            const acq_scan *a = acq_find(&A->p[0], ACQ_PROJ, s), *b = acq_find(&A->p[p], ACQ_PROJ, s);
+            if (!b || b->n != a->n) return fprintf(stderr, "recon: part %s does not pair with %s\n", A->p[p].name, A->p[0].name), -1;
+        }
+    }
+    X->th = xmalloc(sizeof *X->th * X->nf), X->zeta = xmalloc(sizeof *X->zeta * X->nf);
+    X->zref = acq_find(&A->p[0], ACQ_PROJ, 0)->z[0];
+    double dzmax = 0, damax = 0;
+    for (int s = 0; s < X->nscan; s++)
+        for (int f = 0; f < acq_find(&A->p[0], ACQ_PROJ, s)->n; f++) {
+            double a = 0, z = 0;
+            for (int p = 0; p < A->np; p++) {
+                const acq_scan *S = acq_find(&A->p[p], ACQ_PROJ, s);
+                a += S->ang[f] / A->np, z += S->z[f] / A->np;
+                dzmax = fmax(dzmax, fabs(S->z[f] - acq_find(&A->p[0], ACQ_PROJ, s)->z[f]));
+                damax = fmax(damax, fabs(S->ang[f] - acq_find(&A->p[0], ACQ_PROJ, s)->ang[f]));
+            }
+            /* the stage moving down moves features to higher rows */
+            X->th[X->kbase[s] + f] = a * M_PI / 180, X->zeta[X->kbase[s] + f] = -(z - X->zref) * X->rpm;
+        }
+    printf("recon: %lld frames in %d scans; parts differ by up to %.2g deg and %.2g mm (%.3f rows)\n", (long long)X->nf, X->nscan, damax, dzmax,
+           dzmax * X->rpm);
+    /* the taper: rows the helix sees twice per turn (H - pitch); pitch in rows from the helical scan */
+    for (int s = 0; s < X->nscan; s++) {
+        const acq_scan *S = acq_find(&A->p[0], ACQ_PROJ, s);
+        if (S->helical) X->pitch = fabs(S->z[S->n - 1] - S->z[0]) / ((S->ang[S->n - 1] - S->ang[0]) / 360) * X->rpm;
+    }
+    X->axis = opt_f(o, "axis", C->axis);
+    X->tilt = opt_f(o, "tilt", 0);
+    X->rot = opt_f(o, "rot", 0);
+    X->theta = opt_f(o, "theta", 0);
+    X->gpm = (int)opt_i(o, "gpm", 0);
+    X->thetaw = (int)opt_i(o, "theta-wiener", 0), X->thetan = opt_f(o, "theta-noise", 0);
+    X->split = (int)opt_i(o, "split", 1), X->part = (int)opt_i(o, "part", 0);
+    X->norm = (int)opt_i(o, "norm", 1), X->air0 = (int)opt_i(o, "air0", 20), X->air1 = (int)opt_i(o, "air1", 200);
+    return 0;
+}
+
+int rctx_geo(const rctx *X, double dx, fbp_geo *G)
+{
+    const int H = X->P.H;
+    *G = (fbp_geo){.H = H, .W = X->P.Wst, .c = X->axis, .nf = (int)X->nf, .th = X->th, .zeta = X->zeta,
+                   .taper = X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .thetaw = X->thetaw, .thetan = X->thetan};
+    return fbp_init(G);
+}
+
+int rctx_complete(const rctx *X, const fbp_geo *G, double *zlo, double *zhi)
+{
+    /* every slice that some frame reaches, checked in blocks; complete = every angular bin has weight */
+    double vmin = 1e300, vmax = -1e300;
+    for (int64_t k = 0; k < X->nf; k++) vmin = fmin(vmin, -G->zeta[k]), vmax = fmax(vmax, X->P.H - 1 - G->zeta[k]);
+    const int B = 256;
+    float *S = xmalloc(sizeof *S * (size_t)G->nbin * B);
+    *zlo = 1e300, *zhi = -1e300;
+    for (double Z0 = floor(vmin); Z0 <= vmax; Z0 += B) {
+        fbp_norm(G, Z0, B, S);
+        for (int i = 0; i < B; i++) {
+            int ok = 1;
+            for (int b = 0; b < G->nbin && ok; b++) ok = S[(size_t)b * B + i] > 0;
+            if (ok) *zlo = fmin(*zlo, Z0 + i), *zhi = fmax(*zhi, Z0 + i);
+        }
+    }
+    free(S);
+    return *zhi >= *zlo ? 0 : -1;
+}
+
+int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st)
+{
+    const acq *A = &X->A;
+    const prep *P = &X->P;
+    const int64_t nf = X->nf;
+    float *S = xmalloc(sizeof *S * (size_t)G->nbin * R->nz);
+    fbp_norm(G, R->Z0, R->nz, S);
+    int64_t incomplete = 0;
+    for (int i = 0; i < R->nz; i++) {
+        int miss = 0;
+        for (int b = 0; b < G->nbin; b++) miss += !(S[(size_t)b * R->nz + i] > 0);
+        incomplete += miss > 0;
+    }
+    if (incomplete) printf("recon: WARNING %lld of %d slices lack some angles (outside the scanned range?)\n", (long long)incomplete, R->nz);
+    uint8_t *need = xmalloc((size_t)nf);
+    int64_t nneed = fbp_frames(G, R, need);
+    if (X->split > 1) {   /* Noise2Inverse: only the angular bins b with b mod split = part (all turns of each) */
+        nneed = 0;
+        for (int64_t k = 0; k < nf; k++) need[k] = need[k] && G->bin[k] % X->split == X->part, nneed += need[k];
+    }
+    if (bo->verbose) {   /* sinogram modes put each frame at its bin's centre angle: how far that moves the box's farthest point */
+        double dev = 0, rmax = 0;
+        for (int64_t k = 0; k < nf; k++)
+            if (need[k]) dev = fmax(dev, fabs(remainder(X->th[k] - (G->ph + G->bin[k] * 2 * M_PI / G->nbin), 2 * M_PI)));
+        for (int c = 0; c < 4; c++) rmax = fmax(rmax, hypot(R->x0 + (c & 1) * (R->nx - 1) * R->dx, R->y0 + (c >> 1) * (R->ny - 1) * R->dx));
+        printf("recon: frames sit within %.3g rad of their bin centres: up to %.3f px at the box's farthest point (%.0f px from the axis)\n", dev,
+               dev * rmax, rmax);
+    }
+    const int nscan = X->nscan;
+    int njob = 0, *jscan = xmalloc(sizeof(int) * (size_t)(nf / A->p[0].fpf + nscan)), *jfile = xmalloc(sizeof(int) * (size_t)(nf / A->p[0].fpf + nscan));
+    for (int s = 0; s < nscan; s++) {
+        const int n = acq_find(&A->p[0], ACQ_PROJ, s)->n, fpf = A->p[0].fpf;
+        for (int j = 0; j * fpf < n; j++) {
+            int any = 0;
+            for (int f = j * fpf; f < n && f < (j + 1) * fpf; f++) any |= need[X->kbase[s] + f];
+            if (any) jscan[njob] = s, jfile[njob++] = j;
+        }
+    }
+    const int T = recon_threads();
+    if (bo->verbose)
+        printf("recon: box %d x %d x %d at Z0 %.1f (dx %.2f), %lld frames from %d files per part, %d threads\n", R->nz, R->ny, R->nx, R->Z0, R->dx,
+               (long long)nneed, njob, T);
+    const size_t nv = (size_t)R->nz * R->ny * R->nx;
+    int64_t kbase[ACQ_MAXSCAN];
+    memcpy(kbase, X->kbase, sizeof kbase);
+    roijob J = {.norm = X->norm, .air0 = X->air0, .air1 = X->air1, .A = A, .P = P, .G = G, .R = R, .S = S, .need = need, .jscan = jscan, .jfile = jfile, .kbase = kbase, .nacc = T,
+                .mu = PTHREAD_MUTEX_INITIALIZER, .t0 = now_s(), .total = nneed};
+    J.acc = xcalloc((size_t)T, sizeof(float *)), J.free_acc = xmalloc(sizeof(int) * T);
+    int rc = 0;
+    if (bo->gpu) {   /* the device: CUDA_VISIBLE_DEVICES */
+        if (!(J.gpu = gpipe_new(P, G, R, S, P->H, bo->batch, bo->bp))) rc = 1;
+        J.acc[0] = vol;
+        J.nacc = 1;
+    } else {
+        J.acc[0] = vol, memset(vol, 0, sizeof(float) * nv);
+        for (int i = 1; i < T; i++) J.acc[i] = xcalloc(nv, sizeof(float));
+        for (int i = 0; i < T; i++) J.free_acc[i] = i;
+        J.nfree = T;
+    }
+    if (!rc) {
+        par_for(njob, do_file, &J);
+        rc = J.bad;
+        if (J.gpu) rc |= gpipe_read(J.gpu, vol);
+    }
+    const double el = now_s() - J.t0;
+    if (bo->verbose) {
+        printf("recon: thread seconds: decode %.1f, flat + stitch %.1f, phase %.1f, filter %.1f, backprojection %.1f%s\n", J.ns[0] * 1e-9, J.ns[1] * 1e-9,
+               J.ns[2] * 1e-9, J.ns[3] * 1e-9, J.ns[4] * 1e-9, J.gpu ? " (device: phase, filter, backprojection)" : "");
+        if (J.gpu) printf("recon: device busy %.1f s of %.1f\n", gpipe_seconds(J.gpu), el);
+    }
+    if (!rc) {
+        const float scale = (float)(1e4 / A->p[0].pix_um * (X->split > 1 ? X->split : 1));   /* per pixel -> per cm, as ESRF's volumes; a split has 1 / split of the angles */
+        for (int i = 1; i < J.nacc; i++)
+            for (size_t v = 0; v < nv; v++) vol[v] += J.acc[i][v];
+        for (size_t v = 0; v < nv; v++) vol[v] *= scale;
+    }
+    if (st) st->frames = nneed, st->seconds = el, st->decode_s = J.ns[0] * 1e-9;
+    for (int i = 1; i < T; i++) free(J.acc[i]);
+    gpipe_free(J.gpu);
+    free(J.acc), free(J.free_acc), free(need), free(jscan), free(jfile), free(S);
+    return rc != 0;
+}
+
+static int cmd_roi(int argc, char **argv)
+{
+    static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
+                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "rows-per-mm", nullptr};
+    const opts o = {argc, argv, known};
+    const char *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
+                      "[--delta-beta 1000 --usigma 1.2 --ucoef 4] [--axis C] [--tilt px/row] [--rot px/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--gpu 1 --batch 16 --bp 0|1|2]") ||
+        !out)
+        return 2;
+    rctx X;
+    if (rctx_open(&X, &o)) return 1;
+    const double dx = opt_f(&o, "dx", 1);
+    fbp_geo G;
+    if (rctx_geo(&X, dx, &G)) return fprintf(stderr, "roi: bad geometry\n"), 1;
+    printf("roi: %d bins per turn, pitch %.2f rows, taper %.1f rows, axis %.2f, stitched width %d, filtered width %d (FFT %d), Paganin margin %d rows\n",
+           G.nbin, X.pitch, G.taper, G.c, X.P.Wst, G.Wo, G.nfft, X.P.pm);
+    fbp_roi R = {.Z0 = opt_f(&o, "z0", 0), .nz = (int)opt_i(&o, "nz", 1), .dx = dx, .nx = (int)opt_i(&o, "nx", (int)(2 * X.axis / dx)),
+                 .ny = (int)opt_i(&o, "ny", (int)(2 * X.axis / dx))};
+    R.x0 = opt_f(&o, "x0", -(R.nx - 1) * dx / 2), R.y0 = opt_f(&o, "y0", -(R.ny - 1) * dx / 2);
+    const rbox_opt bo = {.gpu = (int)opt_i(&o, "gpu", 0), .batch = (int)opt_i(&o, "batch", 16), .bp = (int)opt_i(&o, "bp", 2), .verbose = 1};
+    const size_t nv = (size_t)R.nz * R.ny * R.nx;
+    float *vol = xmalloc(sizeof(float) * nv);
+    rbox_stat st = {0};
+    int rc = rctx_box(&X, &G, &R, &bo, vol, &st);
+    if (!rc) {
+        rc = write_all(out, vol, nv * 4);
+        char hp[1200], hb[2048];
+        snprintf(hp, sizeof hp, "%s.txt", out);
+        const int n = snprintf(hb, sizeof hb, "shape %d %d %d (z y x, float32, 1/cm)\nZ0 %.3f\nx0 %.3f\ny0 %.3f\ndx %.4f\naxis %.4f\nrows_per_mm %.6f\nzref_mm %.6f\n"
+                               "delta_beta %g\nusigma %g\nucoef %g\nframes %lld\nseconds %.1f\n",
+                               R.nz, R.ny, R.nx, R.Z0, R.x0, R.y0, dx, G.c, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef,
+                               (long long)st.frames, st.seconds);
+        rc |= write_all(hp, hb, (size_t)n);
+        printf("roi: %lld frames in %.1f s (%.1f frames/s, %.3g voxel updates/s); wrote %s\n", (long long)st.frames, st.seconds, st.frames / st.seconds,
+               (double)st.frames * nv / st.seconds, out);
+    }
+    free(vol), fbp_free(&G), rctx_free(&X);
+    return rc != 0;
+}
+RECON_CMD(roi, cmd_roi, "reconstruct a box of slices (CPU, or --gpu 1): roi --scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--nx --ny --x0 --y0 --dx] [--cache DIR]");

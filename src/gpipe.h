@@ -1,0 +1,32 @@
+#pragma once
+#ifdef __cplusplus   /* the CUDA C sources (.cu) compile as C++ */
+extern "C" {
+#endif
+#include "fbp.h"
+#include "prep.h"
+/* The device half of a reconstruction: from stitched transmission rows to the backprojected box, all on the GPU.
+
+   Per call, two frames (packed as the real and imaginary parts of one complex array, as prep_phase does on the CPU): Paganin phase
+   retrieval with edge padding (2-D FFT), unsharp mask, -log (prep_phase); half-acquisition weights and the ramp filter
+   (fbp_filter_rows); the filtered bands stay on the device in a batch of slots with their per-slice weights and rows (fbp_slice_w),
+   and a full batch is backprojected into the device box (linear in v and U, as fbp_backproject). One lock around each call: any
+   number of threads may call. The device is the process's (CUDA_VISIBLE_DEVICES). */
+typedef struct gpipe gpipe;
+/* maxin: the most input rows one call passes; cap: frames per backprojection batch. nullptr (with a message) on failure */
+/* mode 0: backproject each batch of frames into the box; 1: collect per-slice sinograms (frames of one angular bin from all turns
+   add into one row: their angles agree to the encoder jitter) and backproject each at the end, directly; 2: the same, two-level
+   (hbp.h) */
+gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float *S, int maxin, int cap, int mode);
+/* stitched transmissions of frames ka and kb (kb < 0: b unused), rows [a0, a1) of P->Wst floats each (host memory); the frames'
+   rows [r0, r1) are filtered and queued. 0 ok */
+int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, int ka, int kb);
+/* the device stage of prep_phase alone, for tests: oa / ob receive rows [r0, r1) of Wst floats (host) */
+int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, float *oa, float *ob);
+/* backproject what is queued and copy the box (nz x ny x nx) to the host. 0 ok */
+int gpipe_read(gpipe *g, float *vol);
+void gpipe_free(gpipe *g);
+/* seconds of device work so far (each call's span, measured on the host) */
+double gpipe_seconds(const gpipe *g);
+#ifdef __cplusplus
+}
+#endif

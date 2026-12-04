@@ -11,15 +11,16 @@
 #include <string.h>
 
 /* frame 0 of file j of scan S of part p: flat-fielded, -log, high-passed along rows (minus a 31-px running mean) */
-float *frame0(const prep *P, const acq *A, int p, const acq_scan *S, int j)
+float *framek(const prep *P, const acq *A, int p, const acq_scan *S, int j, int k)
 {
     const acq_part *Q = &A->p[p];
     char path[1200];
     acq_file(Q, S, j, path, sizeof path);
     upc_frames F;
-    if (upc_read(path, &F, 1, 0, 0)) return fprintf(stderr, "calib: cannot read %s\n", path), nullptr;
+    if (upc_read(path, &F, k + 1, 0, 0) || F.n <= k) return fprintf(stderr, "calib: cannot read %s\n", path), nullptr;
     const int H = P->H, W = P->W;
-    prep_flat(P, p, S->t[(size_t)j * Q->fpf], 0, H, F.f);
+    if (k) memmove(F.f, F.f + (size_t)k * H * W, sizeof(float) * H * W);
+    prep_flat(P, p, S->t[(size_t)j * Q->fpf + k], 0, H, F.f);
     float *cs = xmalloc(sizeof(float) * (W + 1));
     for (int r = 0; r < H; r++) {
         float *x = F.f + (size_t)r * W;
@@ -34,6 +35,7 @@ float *frame0(const prep *P, const acq *A, int p, const acq_scan *S, int j)
     free(cs);
     return F.f;
 }
+float *frame0(const prep *P, const acq *A, int p, const acq_scan *S, int j) { return framek(P, A, p, S, j, 0); }
 
 typedef struct { double sa, sb, saa, sbb, sab, n; } corr;
 static void cadd(corr *c, double a, double b) { c->sa += a, c->sb += b, c->saa += a * a, c->sbb += b * b, c->sab += a * b, c->n += 1; }
@@ -63,7 +65,14 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
     const acq_scan *s0 = acq_find(&A->p[0], ACQ_PROJ, 0);
     if (!s0) return -1;
     const int fpf = A->p[0].fpf, files = s0->n / fpf;
-    /* 1. offsets: frame 0 of evenly spaced files of the first projection scan, each part against the part left of it */
+    /* the scan for the offsets: the helix (its middle sees the object's full height, where the static scans at its ends may see only an
+       edge or air, as in PHerc0125), else the first projection scan */
+    int sidx = 0;
+    for (int k = 0; acq_find(&A->p[0], ACQ_PROJ, k); k++)
+        if (acq_find(&A->p[0], ACQ_PROJ, k)->helical) sidx = k;
+    const int hfiles = acq_find(&A->p[0], ACQ_PROJ, sidx)->n / fpf;
+    /* 1. offsets: 10 frames each of evenly spaced files in the middle half of that scan, each part against the part left of it, the
+       correlation pooled over all of them (single frames of a photon-poor scan are noise-dominated in a narrow overlap) */
     int order[ACQ_MAXPART];
     for (int p = 0; p < A->np; p++) order[p] = p;
     for (int i = 0; i < A->np; i++)
@@ -74,21 +83,24 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
         const double pred = P->off[pr] - P->off[pl];
         enum { R = 12 };
         double y[2 * R + 1] = {0};
+        corr cs[2 * R + 1];
+        memset(cs, 0, sizeof cs);
         int used = 0;
         for (int q = 0; q < pairs; q++) {
-            const int j = (int)((long)q * files / pairs);
-            float *a = frame0(P, A, pl, acq_find(&A->p[pl], ACQ_PROJ, 0), j), *b = frame0(P, A, pr, acq_find(&A->p[pr], ACQ_PROJ, 0), j);
-            if (!a || !b) { free(a), free(b); return -1; }
-            for (int k = 0; k <= 2 * R; k++) {   /* b's column u sits at a's column u + s */
-                const int s = (int)lrint(pred) - R + k;
-                corr c = {0};
-                for (int r = 50; r < H - 50; r += 2)
-                    for (int u = 20; u + s < W - 20; u++)
-                        if (u + s >= 20) cadd(&c, a[(size_t)r * W + u + s], b[(size_t)r * W + u]);
-                y[k] += cval(&c) / pairs;
+            const int j = hfiles / 4 + (int)((long)q * (hfiles / 2) / pairs);
+            for (int fk = 0; fk < fpf; fk += fpf / 10 > 0 ? fpf / 10 : 1) {
+                float *a = framek(P, A, pl, acq_find(&A->p[pl], ACQ_PROJ, sidx), j, fk), *b = framek(P, A, pr, acq_find(&A->p[pr], ACQ_PROJ, sidx), j, fk);
+                if (!a || !b) { free(a), free(b); return -1; }
+                for (int k = 0; k <= 2 * R; k++) {   /* b's column u sits at a's column u + s */
+                    const int s = (int)lrint(pred) - R + k;
+                    for (int r = 50; r < H - 50; r += 2)
+                        for (int u = 20; u + s < W - 20; u++)
+                            if (u + s >= 20) cadd(&cs[k], a[(size_t)r * W + u + s], b[(size_t)r * W + u]);
+                }
+                free(a), free(b), used++;
             }
-            free(a), free(b), used++;
         }
+        for (int k = 0; k <= 2 * R; k++) y[k] = cval(&cs[k]);
         double pk;
         const double s = refine(y, 2 * R + 1, lrint(pred) - R, 1, &pk);
         C->off[pr] = C->off[pl] + s;
@@ -137,9 +149,9 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
             turn++;
             const int tf = turn / fpf;
             for (int q = 0; q < pairs && tf > 0; q++) {
-                const int j = (int)((long)q * (nfile - tf) / pairs);
+                const int j = nfile / 4 + (int)((long)q * (nfile / 2 - tf > 1 ? nfile / 2 - tf : 1) / pairs);   /* the middle of the helix */
                 const double dz = S->z[(size_t)j * fpf] - S->z[(size_t)(j + tf) * fpf];   /* stage moves: rows move by dz * rows/mm */
-                const double pred = fabs(dz) * C->rows_per_mm;
+                const double pred = fabs(dz) * C->rows_per_mm;   /* dz > 0: features move down the detector, dz < 0: up */
                 enum { R = 15 };
                 double y[2 * R + 1];
                 float *a = frame0(P, A, 0, S, j), *b = frame0(P, A, 0, S, j + tf);
@@ -147,8 +159,9 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
                 for (int k = 0; k <= 2 * R; k++) {
                     const int s = (int)lrint(pred) - R + k;
                     corr c = {0};
-                    for (int r = 0; r + s < H; r++)   /* a's row r is b's row r + s when the stage moved down */
-                        for (int u = 40; u < W - 40; u += 2) cadd(&c, a[(size_t)r * W + u], dz > 0 ? b[(size_t)(r + s) * W + u] : b[(size_t)r * W + u]);
+                    for (int r = 0; r + s < H; r++)   /* stage down: a's row r is b's row r + s; up: b's row r is a's row r + s */
+                        for (int u = 40; u < W - 40; u += 2)
+                            cadd(&c, dz > 0 ? a[(size_t)r * W + u] : a[(size_t)(r + s) * W + u], dz > 0 ? b[(size_t)(r + s) * W + u] : b[(size_t)r * W + u]);
                     y[k] = cval(&c);
                 }
                 free(a), free(b);

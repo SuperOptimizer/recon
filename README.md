@@ -73,3 +73,12 @@ the convention of the machine they were written on; change or remove that if you
 ## Licence
 
 MIT, see `LICENSE`.
+
+## Tried, not in the default
+
+Each judged by eye against the default on the same crops, with split-half checks where a step could invent structure.
+
+- `recon mbir` (SIRT, smoothed TV with the weight chosen by angular cross-validation, exposure-blur model) on a box: no gain on held-out
+  angles over the FBP, no visible difference, about 200x the FBP's time
+- learned blurry-direction sharpening (a filter fitted from split halves): the learned gain stays within 0.96-1.06, so nothing beyond `--theta`
+- `--rot` (resampling rotation correction): its apparent gain was resampling blur

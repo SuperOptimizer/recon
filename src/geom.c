@@ -187,3 +187,189 @@ static int cmd_flatchk(int argc, char **argv)
     return 0;
 }
 RECON_CMD(flatchk, cmd_flatchk, "static flat-field quality in the air at the detector's far edge along the helix: flatchk --scroll DIR --calib FILE [--cache DIR]");
+
+/* recon stripes: the fixed-pattern column offsets of each part's -log transmission (what becomes rings): over frame 0 of every k-th
+   helix file, the per-column mean of -log T over all rows, high-passed along columns (minus a 31-column running mean); the object
+   averages out over the many angles, a detector defect does not. Printed: its rms, the correlation between the two halves of the
+   frames (a fixed pattern is stable), the largest offsets. --out FILE: one line per part, the stripe (W values) for --destripe. */
+static int cmd_stripes(int argc, char **argv)
+{
+    static const char *const known[] = {"scroll", "cache", "calib", "every", "out", nullptr};
+    const opts o = {argc, argv, known};
+    const char *dir = opt_s(&o, "scroll", nullptr), *cal = opt_s(&o, "calib", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--scroll DIR --calib FILE [--cache DIR] [--every 4] [--out stripes.txt]") || !dir || !cal) return 2;
+    acq A;
+    prep P;
+    calib C;
+    if (acq_open(dir, &A) || prep_open(&P, &A, opt_s(&o, "cache", nullptr)) || calib_read(cal, &A, &C)) return 1;
+    const int H = P.H, W = P.W, every = (int)opt_i(&o, "every", 4);
+    FILE *fo = out ? fopen(out, "w") : nullptr;
+    for (int p = 0; p < A.np; p++) {
+        const acq_scan *S = nullptr;
+        for (int s = 0; acq_find(&A.p[p], ACQ_PROJ, s); s++)
+            if (acq_find(&A.p[p], ACQ_PROJ, s)->helical) S = acq_find(&A.p[p], ACQ_PROJ, s);
+        if (!S) continue;
+        const int fpf = A.p[p].fpf, nfile = S->n / fpf;
+        double *m[2] = {xcalloc(W, sizeof(double)), xcalloc(W, sizeof(double))};
+        int cnt[2] = {0, 0};
+        for (int j = 0; j < nfile; j += every) {
+            char path[1200];
+            acq_file(&A.p[p], S, j, path, sizeof path);
+            upc_frames F;
+            if (upc_read(path, &F, 1, 0, 0)) return fprintf(stderr, "stripes: cannot read %s\n", path), 1;
+            prep_flat(&P, p, S->t[(size_t)j * fpf], 0, H, F.f);
+            const int half = j * 2 >= nfile;
+            for (int r = 0; r < H; r++)
+                for (int u = 0; u < W; u++) m[half][u] += -log(fmax(F.f[(size_t)r * W + u], 1e-6)) / H;
+            cnt[half]++;
+            free(F.f);
+        }
+        double *hp[3];
+        for (int k = 0; k < 3; k++) hp[k] = xcalloc(W, sizeof(double));
+        for (int k = 0; k < 3; k++) {   /* 0, 1: the halves; 2: all frames */
+            double *v = xmalloc(sizeof(double) * W);
+            for (int u = 0; u < W; u++) v[u] = k < 2 ? m[k][u] / cnt[k] : (m[0][u] + m[1][u]) / (cnt[0] + cnt[1]);
+            for (int u = 0; u < W; u++) {
+                const int a = u - 15 < 0 ? 0 : u - 15, b = u + 16 > W ? W : u + 16;
+                double s = 0;
+                for (int i = a; i < b; i++) s += v[i];
+                hp[k][u] = v[u] - s / (b - a);
+            }
+            free(v);
+        }
+        double s0 = 0, s1 = 0, s01 = 0, s2 = 0, mx = 0;
+        int umx = 0;
+        for (int u = 16; u < W - 16; u++) {
+            s0 += hp[0][u] * hp[0][u], s1 += hp[1][u] * hp[1][u], s01 += hp[0][u] * hp[1][u], s2 += hp[2][u] * hp[2][u];
+            if (fabs(hp[2][u]) > mx) mx = fabs(hp[2][u]), umx = u;
+        }
+        int big = 0;
+        for (int u = 16; u < W - 16; u++) big += fabs(hp[2][u]) > 5 * sqrt(s2 / (W - 32));
+        printf("stripes: part %s, %d frames: column-offset rms %.3g (-log units), halves correlate %.3f, largest %.3g at column %d, %d columns beyond 5 rms\n",
+               A.p[p].name, cnt[0] + cnt[1], sqrt(s2 / (W - 32)), s01 / sqrt(s0 * s1), mx, umx, big);
+        if (fo) {
+            fprintf(fo, "%s", A.p[p].name);
+            for (int u = 0; u < W; u++) fprintf(fo, " %.6g", hp[2][u]);
+            fprintf(fo, "\n");
+        }
+        for (int k = 0; k < 3; k++) free(hp[k]);
+        free(m[0]), free(m[1]);
+    }
+    if (fo) fclose(fo);
+    prep_free(&P), acq_free(&A);
+    return 0;
+}
+RECON_CMD(stripes, cmd_stripes, "fixed-pattern column offsets (rings) of each part's -log transmission: stripes --scroll DIR --calib FILE [--cache DIR] [--out FILE]");
+
+/* recon survey: measurements for the defect survey.
+   beam: per sampled helix file (frame 0), TA's air level (columns 20..200) and the HA / TA ratio over their overlap (each row's
+         mean, then the median over rows), plus the sd of the per-row ratio across rows (the vertical profile left after a scalar
+         normalisation); printed as a table for fitting a decay-and-refill model;
+   zingers: per sampled file, frames 1..n-2 of the first 8 frames: pixels of the flat-fielded transmission that differ from the median
+         of the same pixel in the previous and next frame by more than 8 noise sd (the noise from the pixel's own counts: the flat
+         level over the gain, Poisson) and from their 4 spatial neighbours' median likewise; rate per Mpx per frame;
+   afterglow: the flat series right after the last projection scan: the mean of frames 0..9 against frames 100..399, inside the
+         object's last shadow (the last projection's transmission < 0.7) and outside it. */
+static int cmd_survey(int argc, char **argv)
+{
+    static const char *const known[] = {"scroll", "cache", "calib", "every", nullptr};
+    const opts o = {argc, argv, known};
+    const char *dir = opt_s(&o, "scroll", nullptr), *cal = opt_s(&o, "calib", nullptr);
+    if (opt_check(&o, "--scroll DIR --calib FILE [--cache DIR] [--every 20]") || !dir || !cal) return 2;
+    acq A;
+    prep P;
+    calib C;
+    if (acq_open(dir, &A) || prep_open(&P, &A, opt_s(&o, "cache", nullptr)) || calib_read(cal, &A, &C)) return 1;
+    for (int p = 0; p < A.np; p++) P.off[p] = C.off[p];
+    const int H = P.H, W = P.W, every = (int)opt_i(&o, "every", 20);
+    int pl = 0, pr = 0;
+    for (int p = 0; p < A.np; p++) { if (C.off[p] < C.off[pl]) pl = p; if (C.off[p] > C.off[pr]) pr = p; }
+    const int s = (int)lrint(C.off[pr] - C.off[pl]);
+    const acq_scan *SL = nullptr, *SR = nullptr;
+    for (int k = 0; acq_find(&A.p[pl], ACQ_PROJ, k); k++)
+        if (acq_find(&A.p[pl], ACQ_PROJ, k)->helical) SL = acq_find(&A.p[pl], ACQ_PROJ, k), SR = acq_find(&A.p[pr], ACQ_PROJ, k);
+    if (!SL || !SR) return fprintf(stderr, "survey: no helix\n"), 1;
+    const int fpf = A.p[pl].fpf, nfile = SL->n / fpf;
+    printf("survey beam: file t_TA(s) t_HA(s) TA_air HA/TA_overlap rowratio_sd zinger_per_Mpx_frame\n");
+    double *rr = xmalloc(sizeof(double) * H);
+    for (int j = 0; j < nfile; j += every) {
+        char pa[1200], pb[1200];
+        acq_file(&A.p[pl], SL, j, pa, sizeof pa), acq_file(&A.p[pr], SR, j, pb, sizeof pb);
+        upc_frames FL, FR;
+        if (upc_read(pa, &FL, 8, 0, 0) || upc_read(pb, &FR, 8, 0, 0)) return fprintf(stderr, "survey: cannot read %s\n", pa), 1;
+        for (int f = 0; f < 8; f++) prep_flat(&P, pl, SL->t[(size_t)j * fpf + f], 0, H, FL.f + (size_t)f * H * W), prep_flat(&P, pr, SR->t[(size_t)j * fpf + f], 0, H, FR.f + (size_t)f * H * W);
+        const float *L = FL.f, *Rr = FR.f;
+        double air = 0;
+        for (int r = 0; r < H; r++)
+            for (int u = 20; u < 200; u++) air += L[(size_t)r * W + u];
+        air /= (double)H * 180;
+        for (int r = 0; r < H; r++) {
+            double a = 0, b = 0;
+            for (int u = s + 20; u < W - 20; u++) a += L[(size_t)r * W + u], b += Rr[(size_t)r * W + u - s];
+            rr[r] = b / a;
+        }
+        double sm = 0, sm2 = 0;
+        for (int r = 0; r < H; r++) sm += rr[r], sm2 += rr[r] * rr[r];
+        const double rm = sm / H, rsd = sqrt(fmax(sm2 / H - rm * rm, 0));
+        /* zingers in the TA part, frames 1..6 */
+        long z = 0;
+        for (int f = 1; f < 7; f++) {
+            const float *a = L + (size_t)(f - 1) * H * W, *b = L + (size_t)f * H * W, *c = L + (size_t)(f + 1) * H * W;
+            for (int r = 1; r < H - 1; r++)
+                for (int u = 1; u < W - 1; u++) {
+                    const size_t i = (size_t)r * W + u;
+                    const float tm = fminf(fmaxf(a[i], c[i]), fmaxf(fminf(a[i], c[i]), b[i]));   /* median of a, b, c */
+                    const float n4[4] = {b[i - 1], b[i + 1], b[i - W], b[i + W]};
+                    float lo = fminf(fminf(n4[0], n4[1]), fminf(n4[2], n4[3])), hi = fmaxf(fmaxf(n4[0], n4[1]), fmaxf(n4[2], n4[3]));
+                    const float sp = (n4[0] + n4[1] + n4[2] + n4[3] - lo - hi) / 2;   /* median of the 4 neighbours */
+                    /* noise of a transmission T from Poisson counts: T / sqrt(counts), counts ~ 10,000 x T behind air level 1 */
+                    const float sd = sqrtf(fmaxf(b[i], 0.05f) / 10000.0f);
+                    z += fabsf(b[i] - tm) > 8 * sd && fabsf(b[i] - sp) > 8 * sd;
+                }
+        }
+        printf("survey beam: %d %.1f %.1f %.5f %.5f %.5f %.3f\n", j, SL->t[(size_t)j * fpf] - SL->t[0], SR->t[(size_t)j * fpf] - SR->t[0], air, rm, rsd,
+               z / (6.0 * (H - 2) * (W - 2) / 1e6));
+        fflush(stdout);
+        free(FL.f), free(FR.f);
+    }
+    /* afterglow: for each part, the flat series after the last projection scan */
+    for (int p = 0; p < A.np; p++) {
+        const acq_scan *last = nullptr, *flat = nullptr;
+        for (int k = 0; k < A.p[p].ns; k++) {
+            const acq_scan *S = &A.p[p].sc[k];
+            if (S->kind == ACQ_PROJ) last = S, flat = nullptr;
+            else if (S->kind == ACQ_FLAT && last && !flat) flat = S;
+        }
+        if (!last || !flat) continue;
+        char pp[1200];
+        acq_file(&A.p[p], last, (last->n - 1) / A.p[p].fpf, pp, sizeof pp);
+        upc_frames LP;
+        if (upc_read(pp, &LP, 0, 0, 0)) continue;
+        float *lp = LP.f + (size_t)(LP.n - 1) * H * W;   /* the last projection frame */
+        prep_flat(&P, p, last->t[last->n - 1], 0, H, lp);
+        double e[2][2] = {{0, 0}, {0, 0}};
+        long cnt[2][2] = {{0, 0}, {0, 0}};
+        for (int k = 0; k * A.p[p].fpf < flat->n && k < 4; k++) {   /* flat files 0..3: frames 0..399 */
+            acq_file(&A.p[p], flat, k, pp, sizeof pp);
+            upc_frames FF;
+            if (upc_read(pp, &FF, 0, 0, 0)) break;
+            for (int f = 0; f < FF.n; f++) {
+                const int idx = k * A.p[p].fpf + f, early = idx < 10, late = idx >= 100;
+                if (!early && !late) continue;
+                const float *x = FF.f + (size_t)f * H * W, *d = P.dark[p];
+                for (size_t i = 0; i < (size_t)H * W; i += 7) {
+                    const int in = lp[i] < 0.7f;
+                    e[in][late] += x[i] - d[i], cnt[in][late]++;
+                }
+            }
+            free(FF.f);
+        }
+        const double si = e[1][0] / cnt[1][0] / (e[1][1] / cnt[1][1]), so = e[0][0] / cnt[0][0] / (e[0][1] / cnt[0][1]);
+        printf("survey afterglow: part %s: flats 0..9 / flats 100..399 inside the last projection's shadow %.5f, outside %.5f; difference %.2g\n", A.p[p].name, si,
+               so, si - so);
+        free(LP.f);
+    }
+    free(rr), prep_free(&P), acq_free(&A);
+    return 0;
+}
+RECON_CMD(survey, cmd_survey, "defect survey measurements: beam (HA / TA overlap vs TA air), zingers, afterglow: survey --scroll DIR --calib FILE [--cache DIR]");

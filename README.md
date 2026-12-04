@@ -22,6 +22,7 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 | `recon info --scroll DIR` | the acquisition as the BLISS masters describe it (parts, scans, angles, z, timing) |
 | `recon calib --scroll DIR --out calib.txt` | part offsets, rotation axis and z scale (detector rows per mm of stage travel), measured from the projections |
 | `recon geom --scroll DIR --calib calib.txt` | axis column per detector-row band (tilt) in the static scans; drift between helix frames one turn apart |
+| `recon stripes --scroll DIR --calib calib.txt --cache DIR --out DIR/stripes.txt` | fixed-pattern column offsets (rings) of each part, for the default ring removal |
 | `recon flatchk --scroll DIR --calib calib.txt` | flat-field quality in the air columns along the helix (beam decay, refills, vertical-profile drift) |
 | `recon roi --scroll DIR --calib calib.txt --out box.f32 --z0 Z --nz N [--x0 --y0 --nx --ny] --gpu 1` | a box of slices (float32, 1/cm) |
 | `recon vol ... --out X.zarr [--slab 32] [--minutes M]` | a volume or box as an 8-bit zarr, slab by slab, resumable |
@@ -43,6 +44,8 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
 - z scale measured from the data (`recon calib`), not the nominal pixel size
 - `--theta 0.909`: the exposure sweeps 0.909 angular bins (the masters' encoder deltas over the angular step)
 - `--norm 1`: per-frame and per-row beam normalisation (storage-ring decay and refills; flats exist only at the start and end)
+- ring removal: each part's fixed-pattern column offsets, measured once per scan with `recon stripes --out <cache>/stripes.txt`,
+  removed from the flat-fielded projections (on by default when that file exists; `--destripe none` turns it off)
 - then, on the 8-bit volume (`tools/ink/denoise_void.py`, `tools/ink/void2.py`): a linear Noise2Inverse filter fitted on the
   even / odd angular halves plus a bilateral filter at twice the measured noise, and void zeroing that keeps every connected
   material component larger than the largest cluster pure noise makes at the same threshold, with a 2-voxel margin around it.

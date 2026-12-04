@@ -33,6 +33,7 @@ typedef struct {
     _Atomic int64_t done_frames, bytes;
     _Atomic int bad;
     int norm, air0, air1;  /* per-frame beam normalisation (prep_norm) */
+    const float *stripe[ACQ_MAXPART];   /* per part: exp(column offset), or nullptr */
     gpipe *gpu;           /* phase retrieval, filter and backprojection on the device, else on the CPU into per-thread accumulators */
     _Atomic int64_t ns[5];   /* thread time per stage, ns: decode, flat + stitch, phase, filter, backprojection */
     double t0;
@@ -108,6 +109,9 @@ static void do_file(void *u, int64_t ji)
                 const acq_scan *Sp = acq_find(&A->p[p], ACQ_PROJ, si);
                 float *x = F[p].f + (size_t)(f - f0) * na * P->W;
                 prep_flat(P, p, Sp->t[f], A0, A1, x);
+                if (J->stripe[p])   /* fixed-pattern column offsets (recon stripes) removed in the -log domain: T * exp(offset) */
+                    for (int r = 0; r < A1 - A0; r++)
+                        for (int u = 0; u < P->W; u++) x[(size_t)r * P->W + u] *= J->stripe[p][u];
                 parts[p] = x;
             }
             if (J->norm) prep_norm(P, (float *const *)parts, na, J->air0, J->air1);
@@ -153,6 +157,7 @@ static void do_file(void *u, int64_t ji)
 void rctx_free(rctx *X)
 {
     free(X->th), free(X->zeta);
+    for (int p = 0; p < ACQ_MAXPART; p++) free(X->stripe[p]);
     prep_free(&X->P), acq_free(&X->A);
 }
 
@@ -211,6 +216,37 @@ int rctx_open(rctx *X, const opts *o)
     X->gpm = (int)opt_i(o, "gpm", 0);
     X->thetaw = (int)opt_i(o, "theta-wiener", 0), X->thetan = opt_f(o, "theta-noise", 0);
     X->split = (int)opt_i(o, "split", 1), X->part = (int)opt_i(o, "part", 0);
+    {   /* --destripe FILE: lines "PART v0 v1 ... v(W-1)" from recon stripes */
+        /* default: <cache>/stripes.txt when it exists (recon stripes --out there); --destripe none turns it off */
+        char dflt[1200] = "";
+        const char *cache = opt_s(o, "cache", nullptr);
+        if (cache) snprintf(dflt, sizeof dflt, "%s/stripes.txt", cache);
+        const char *ds = opt_s(o, "destripe", nullptr);
+        if (!ds && dflt[0]) {
+            FILE *t = fopen(dflt, "r");
+            if (t) fclose(t), ds = dflt;
+            else fprintf(stderr, "recon: no %s: rings are not removed (make it with recon stripes --out %s)\n", dflt, dflt);
+        }
+        if (ds && !strcmp(ds, "none")) ds = nullptr;
+        FILE *f = ds ? fopen(ds, "r") : nullptr;
+        if (ds && !f) return fprintf(stderr, "recon: cannot read %s\n", ds), -1;
+        if (f) printf("recon: destripe from %s\n", ds);
+        char name[64];
+        while (f && fscanf(f, "%63s", name) == 1) {
+            int p = -1;
+            for (int q = 0; q < A->np; q++)
+                if (!strcmp(A->p[q].name, name)) p = q;
+            float *s = xmalloc(sizeof(float) * P->W);
+            for (int u = 0; u < P->W; u++) {
+                double v = 0;
+                if (fscanf(f, "%lf", &v) != 1) v = 0;
+                s[u] = (float)exp(v);
+            }
+            if (p >= 0) X->stripe[p] = s;
+            else free(s);
+        }
+        if (f) fclose(f);
+    }
     X->norm = (int)opt_i(o, "norm", 1), X->air0 = (int)opt_i(o, "air0", 20), X->air1 = (int)opt_i(o, "air1", 200);
     return 0;
 }
@@ -288,7 +324,7 @@ int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *
     const size_t nv = (size_t)R->nz * R->ny * R->nx;
     int64_t kbase[ACQ_MAXSCAN];
     memcpy(kbase, X->kbase, sizeof kbase);
-    roijob J = {.norm = X->norm, .air0 = X->air0, .air1 = X->air1, .A = A, .P = P, .G = G, .R = R, .S = S, .need = need, .jscan = jscan, .jfile = jfile, .kbase = kbase, .nacc = T,
+    roijob J = {.stripe = {X->stripe[0], X->stripe[1], X->stripe[2], X->stripe[3]}, .norm = X->norm, .air0 = X->air0, .air1 = X->air1, .A = A, .P = P, .G = G, .R = R, .S = S, .need = need, .jscan = jscan, .jfile = jfile, .kbase = kbase, .nacc = T,
                 .mu = PTHREAD_MUTEX_INITIALIZER, .t0 = now_s(), .total = nneed};
     J.acc = xcalloc((size_t)T, sizeof(float *)), J.free_acc = xmalloc(sizeof(int) * T);
     int rc = 0;
@@ -305,7 +341,12 @@ int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *
     if (!rc) {
         par_for(njob, do_file, &J);
         rc = J.bad;
-        if (J.gpu) rc |= gpipe_read(J.gpu, vol);
+        if (J.gpu && bo->bp == 3 && bo->sino) {
+            int nb, W;
+            const int *off;
+            float *s = gpipe_sinograms(J.gpu, &nb, &W, &off);
+            bo->sino(bo->u, s, nb, W, G, R);
+        } else if (J.gpu) rc |= gpipe_read(J.gpu, vol);
     }
     const double el = now_s() - J.t0;
     if (bo->verbose) {
@@ -329,11 +370,11 @@ int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *
 static int cmd_roi(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
-                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "rows-per-mm", nullptr};
+                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
-                      "[--delta-beta 1000 --usigma 1.2 --ucoef 4] [--axis C] [--tilt px/row] [--rot px/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--gpu 1 --batch 16 --bp 0|1|2]") ||
+                      "[--delta-beta 1000 --usigma 1.2 --ucoef 4] [--axis C] [--tilt px/row] [--rot px/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--gpu 1 --batch 16 --bp 0|1|2]") ||
         !out)
         return 2;
     rctx X;

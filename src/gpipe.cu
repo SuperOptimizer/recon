@@ -330,13 +330,14 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         const int nbin = G->nbin;
         g->Wsn = (int)ceil(R->dx * hypot(R->nx, R->ny)) + 6;
         if (g->Wsn > G->Wo) g->Wsn = G->Wo;
+        if (mode == 3) g->Wsn = G->W;   /* raw sinograms: the stitched detector's columns, U = j + uoff */
         int *off = (int *)xmalloc(sizeof(int) * nbin);
         double *th = (double *)xmalloc(sizeof(double) * nbin), *u0 = (double *)xmalloc(sizeof(double) * nbin);
         const double xc = R->x0 + 0.5 * (R->nx - 1) * R->dx, yc = R->y0 + 0.5 * (R->ny - 1) * R->dx;
         for (int b = 0; b < nbin; b++) {
             th[b] = G->ph + b * 2 * M_PI / nbin;
             const double uc = G->c + G->uoff + xc * cos(th[b]) + yc * sin(th[b]);
-            off[b] = g->Wsn == G->Wo ? 0 : (int)floor(uc) - g->Wsn / 2;
+            off[b] = mode == 3 ? G->uoff : g->Wsn == G->Wo ? 0 : (int)floor(uc) - g->Wsn / 2;
             u0[b] = G->c + G->uoff - off[b];
         }
         const size_t ns = (size_t)R->nz * nbin * g->Wsn;
@@ -346,12 +347,19 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         bad = ck(cudaMalloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
               ck(cudaMalloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
               ck(cudaMalloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(cudaMalloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
-              !(g->hb = hbp_new(&hg, th, u0, 32, 0.2, 2));
+              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, 32, 0.2, 2)));
+        if (mode == 3 && !bad) {   /* unit weights in place of the half-acquisition ones: rows go to the sinograms unfiltered */
+            float *one = (float *)xmalloc(sizeof(float) * G->W);
+            for (int u = 0; u < G->W; u++) one[u] = 1;
+            cudaMemcpy(g->d_wh, one, sizeof(float) * G->W, cudaMemcpyHostToDevice);
+            free(one);
+        }
         if (!bad) cudaMemcpy(g->d_off, off, sizeof(int) * nbin, cudaMemcpyHostToDevice);
         g->h_fb = (int *)xmalloc(sizeof(int) * cap);
         if (!bad) printf("gpipe: %d slices of %d x %d sinogram rows (%.2f GB), %s backprojection%s\n", R->nz, nbin, g->Wsn, ns * 4e-9,
                          mode == 2 ? "two-level" : "direct", mode == 2 ? "" : " from the sinograms");
         if (mode == 2 && !bad) printf("gpipe: two-level: tiles 32, groups of %d angles\n", hbp_groups(g->hb));
+        if (mode == 3 && !bad) printf("gpipe: raw (unfiltered) sinograms over the stitched detector for iterative reconstruction\n");
         free(off), free(th), free(u0);
         if (bad) return gpipe_free(g), nullptr;
     }
@@ -455,9 +463,11 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
         }
         phase(g, b && kb >= 0, a0, a1, r0, r1);
         zpad_k<<<nb((long)nr * N), 256>>>(g->d_ph, nr, G->W, g->d_wh, G->uoff, N, g->d_z);
-        gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 0);
-        hf_k<<<nb((long)nr * N), 256>>>(g->d_z, nr, N, g->d_hf);
-        gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 1);
+        if (g->mode != 3) {   /* mode 3 keeps the -log rows unfiltered */
+            gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 0);
+            hf_k<<<nb((long)nr * N), 256>>>(g->d_z, nr, N, g->d_hf);
+            gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 1);
+        }
         if (g->n + 2 > g->cap) flush(g);
         const int fa = g->n, fb = kb >= 0 ? g->n + 1 : -1;
         split_k<<<nb((long)nr * G->Wo), 256>>>(g->d_z, nr, N, G->Wo, g->d_q + (size_t)fa * g->slot, fb >= 0 ? g->d_q + (size_t)fb * g->slot : nullptr);
@@ -499,7 +509,7 @@ int gpipe_read(gpipe *g, float *vol)
     flush(g);
     const fbp_roi *R = g->R;
     const double t0 = now_s();
-    for (int iz = 0; g->mode && iz < R->nz; iz++) {
+    for (int iz = 0; g->mode && g->mode != 3 && iz < R->nz; iz++) {
         const float *sn = g->d_sino + (size_t)iz * g->G->nbin * g->Wsn;
         if (g->G->theta > 0 && g->G->thetaw) {
             if (!g->d_taps) {   /* design once, from the middle slice */
@@ -533,6 +543,16 @@ int gpipe_read(gpipe *g, float *vol)
 }
 
 double gpipe_seconds(const gpipe *g) { return g->sec; }
+
+float *gpipe_sinograms(gpipe *g, int *nbin, int *W, const int **off)
+{
+    pthread_mutex_lock(&g->mu);
+    flush(g);
+    cudaDeviceSynchronize();
+    pthread_mutex_unlock(&g->mu);
+    *nbin = g->G->nbin, *W = g->Wsn, *off = g->d_off;
+    return g->d_sino;
+}
 
 void gpipe_free(gpipe *g)
 {

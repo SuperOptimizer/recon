@@ -6,7 +6,8 @@ TOOLS=_os.path.dirname(_os.path.abspath(__file__))
 os=_os
 import sys, os, numpy as np
 fs=sys.argv[1:]
-nz,ny,nx,x0,y0=128,512,512,-3600,600
+import os as _o
+nz,ny,nx=128,512,512; x0,y0=[int(t) for t in _o.environ.get("BOXXY","-3600,600").split(",")]
 P=64; fy=np.fft.fftfreq(P)[:,None]; fx=np.fft.fftfreq(P)[None,:]; fr=np.hypot(fx,fy); win=np.outer(np.hanning(P),np.hanning(P))
 bands=[(0.1,0.2),(0.2,0.3),(0.3,0.45)]
 res={}

@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __cplusplus   /* the CUDA C sources (.cu) compile as C++ */
+extern "C" {
+#endif
 #include "acq.h"
 #include "calib.h"
 #include "fbp.h"
@@ -18,9 +21,15 @@ typedef struct {
     int thetaw;                       /* the angular filter as a Wiener filter */
     double thetan;                    /* its noise power (0: from the data) */
     int split, part;                  /* reconstruct from the angular bins b with b mod split = part (Noise2Inverse); 1: all */
+    float *stripe[ACQ_MAXPART];       /* exp(fixed-pattern column offset) per part (--destripe), or nullptr */
     int norm, air0, air1;             /* per-frame beam normalisation from the leftmost part's air columns [air0, air1) */   /* z of frame 0 (mm); helix pitch (rows per turn); axis column, its tilt (px per row); rows per mm */
 } rctx;
-typedef struct { int gpu, batch, bp, verbose; } rbox_opt;
+typedef struct {
+    int gpu, batch, bp, verbose;
+    /* bp 3 (raw sinograms): called with the device sinograms (nz x nbin x W) before the pipeline is freed */
+    void (*sino)(void *u, float *d_sino, int nbin, int W, const fbp_geo *G, const fbp_roi *R);
+    void *u;
+} rbox_opt;
 typedef struct { int64_t frames; double seconds, decode_s; } rbox_stat;
 
 int rctx_open(rctx *X, const opts *o);
@@ -30,3 +39,6 @@ int rctx_geo(const rctx *X, double dx, fbp_geo *G);   /* fbp_init for output spa
 int rctx_complete(const rctx *X, const fbp_geo *G, double *zlo, double *zhi);
 /* reconstruct box R into vol (nz x ny x nx floats, 1/cm). 0 ok */
 int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st);
+#ifdef __cplusplus
+}
+#endif

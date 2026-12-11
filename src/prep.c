@@ -139,9 +139,57 @@ static inline float cubic(const float *r, int n, double x)
     return p[1] + 0.5f * t * (p[2] - p[0] + t * (2 * p[0] - 5 * p[1] + 4 * p[2] - p[3] + t * (3 * (p[1] - p[2]) + p[3] - p[0])));
 }
 
-void prep_stitch(const prep *P, const float *const *parts, int nr, float *out)
+/* part p's rows moved by roff[p] (Catmull-Rom in v, clamped at the band's ends) and its columns by shear[p] per row */
+static void stitch_general(const prep *P, const float *const *parts, int a0, int nr, float *out)
 {
     const int W = P->W, Ws = P->Wst;
+    const double vc = 0.5 * (P->H - 1);
+    const float *src[ACQ_MAXPART];
+    float *tmp[ACQ_MAXPART] = {0};
+    for (int p = 0; p < P->np; p++) {
+        src[p] = parts[p];
+        if (P->roff[p] == 0) continue;
+        tmp[p] = xmalloc(sizeof(float) * (size_t)nr * W);
+        for (int r = 0; r < nr; r++) {
+            const double x = r + P->roff[p];
+            const int i = (int)floor(x);
+            const float t = (float)(x - i);
+            const float *q[4];
+            for (int k = 0; k < 4; k++) {
+                const int j = i - 1 + k;
+                q[k] = parts[p] + (size_t)(j < 0 ? 0 : j >= nr ? nr - 1 : j) * W;
+            }
+            float *o = tmp[p] + (size_t)r * W;
+            for (int u = 0; u < W; u++) {
+                const float p0 = q[0][u], p1 = q[1][u], p2 = q[2][u], p3 = q[3][u];
+                o[u] = p1 + 0.5f * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
+            }
+        }
+        src[p] = tmp[p];
+    }
+    for (int r = 0; r < nr; r++) {
+        const double dv = a0 + r - vc;
+        for (int U = 0; U < Ws; U++) {
+            double wsum = 0, s = 0;
+            for (int p = 0; p < P->np; p++) {
+                const double u = U - P->off[p] - P->shear[p] * dv;
+                if (u < -1e-6 || u > W - 1 + 1e-6) continue;
+                const double w = fmax(fmin(u, W - 1 - u), 0) + 0.5;
+                const float *row = src[p] + (size_t)r * W;
+                s += w * (fabs(u - rint(u)) < 1e-6 ? row[(int)rint(u) < 0 ? 0 : (int)rint(u) >= W ? W - 1 : (int)rint(u)] : cubic(row, W, u));
+                wsum += w;
+            }
+            out[(size_t)r * Ws + U] = wsum > 0 ? (float)(s / wsum) : 1.0f;
+        }
+    }
+    for (int p = 0; p < P->np; p++) free(tmp[p]);
+}
+
+void prep_stitch(const prep *P, const float *const *parts, int a0, int nr, float *out)
+{
+    const int W = P->W, Ws = P->Wst;
+    for (int p = 0; p < P->np; p++)
+        if (P->shear[p] != 0 || P->roff[p] != 0) return stitch_general(P, parts, a0, nr, out);
     for (int U = 0; U < Ws; U++) {
         double wsum = 0, wp[ACQ_MAXPART] = {0}, up[ACQ_MAXPART];
         for (int p = 0; p < P->np; p++) {
@@ -308,10 +356,24 @@ static int test_prep_stitch(void)
     for (int r = 0; r < 3; r++)
         for (int u = 0; u < 100; u++) a[r * 100 + u] = (float)sin(0.05 * u + r), b[r * 100 + u] = (float)sin(0.05 * (u + 63.4) + r);
     const float *parts[2] = {a, b};
-    prep_stitch(&P, parts, 3, o);
+    prep_stitch(&P, parts, 0, 3, o);
     double err = 0;
     for (int r = 0; r < 3; r++)
         for (int U = 0; U < 163; U++) err = fmax(err, fabs(o[r * P.Wst + U] - sin(0.05 * U + r)));
+    /* the general path: part 1 sheared (its column 0 at 63.4 + 0.3 (v - vc)) and moved 0.4 rows, on a field smooth in both u and v */
+    enum { H2 = 40 };
+    P.H = H2, P.shear[1] = 0.3, P.roff[1] = 0.4;
+    float *a2 = xmalloc(sizeof(float) * H2 * 100), *b2 = xmalloc(sizeof(float) * H2 * 100), *o2 = xmalloc(sizeof(float) * H2 * (P.Wst + 8));
+    P.Wst += 8;
+    const double vc = 0.5 * (H2 - 1);
+    for (int r = 0; r < H2; r++)
+        for (int u = 0; u < 100; u++)
+            a2[r * 100 + u] = (float)sin(0.05 * u + 0.11 * r), b2[r * 100 + u] = (float)sin(0.05 * (u + 63.4 + 0.3 * (r - 0.4 - vc)) + 0.11 * (r - 0.4));
+    const float *parts2[2] = {a2, b2};
+    prep_stitch(&P, parts2, 0, H2, o2);
+    for (int r = 3; r < H2 - 3; r++)
+        for (int U = 0; U < 155; U++) err = fmax(err, fabs(o2[r * P.Wst + U] - sin(0.05 * U + 0.11 * r)));   /* part 1 ends at 157.6 on the top rows */
+    free(a2), free(b2), free(o2);
     free(a), free(b), free(o);
     if (err > 2e-4) printf("prep_stitch: max error %.3g\n", err);
     return err > 2e-4;

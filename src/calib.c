@@ -81,10 +81,12 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
     for (int i = 1; i < A->np; i++) {
         const int pl = order[i - 1], pr = order[i];
         const double pred = P->off[pr] - P->off[pl];
-        enum { R = 12 };
+        enum { R = 12, DY = 2, NB = 6 };   /* NB row bands, row shifts -DY..DY: the right part's shear and row offset */
         double y[2 * R + 1] = {0};
         corr cs[2 * R + 1];
         memset(cs, 0, sizeof cs);
+        corr *c2 = xcalloc((size_t)NB * (2 * DY + 1) * (2 * R + 1), sizeof *c2);
+        const int bh = (H - 100 - 2 * DY) / NB;
         int used = 0;
         for (int q = 0; q < pairs; q++) {
             const int j = hfiles / 4 + (int)((long)q * (hfiles / 2) / pairs);
@@ -96,6 +98,13 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
                     for (int r = 50; r < H - 50; r += 2)
                         for (int u = 20; u + s < W - 20; u++)
                             if (u + s >= 20) cadd(&cs[k], a[(size_t)r * W + u + s], b[(size_t)r * W + u]);
+                    for (int bb = 0; bb < NB; bb++)   /* a's row r, column u + s against b's row r + dy, column u */
+                        for (int dy = -DY; dy <= DY; dy++) {
+                            corr *c = &c2[((size_t)bb * (2 * DY + 1) + dy + DY) * (2 * R + 1) + k];
+                            for (int r = 50 + DY + bb * bh; r < 50 + DY + (bb + 1) * bh; r += 2)
+                                for (int u = 20; u + s < W - 20; u++)
+                                    if (u + s >= 20) cadd(c, a[(size_t)r * W + u + s], b[(size_t)(r + dy) * W + u]);
+                        }
                 }
                 free(a), free(b), used++;
             }
@@ -106,6 +115,32 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
         C->off[pr] = C->off[pl] + s;
         printf("calib: %s at %.2f columns right of %s (stage positions say %.2f), correlation %.3f over %d frames\n", A->p[pr].name, s, A->p[pl].name,
                pred, pk, used);
+        /* per row band: the peak over (row shift, column shift), each refined by a parabola; then column = s0 + shear (v - vc) and the
+           mean row shift, weighted by the peak correlation */
+        double sw = 0, sv = 0, svv = 0, ss = 0, svs = 0, sdy = 0;
+        printf("calib: %s per band of %d rows (row: column shift, row shift, correlation):", A->p[pr].name, bh);
+        for (int bb = 0; bb < NB; bb++) {
+            double z[(2 * DY + 1) * (2 * R + 1)];
+            int bi = 0;
+            for (int i = 0; i < (2 * DY + 1) * (2 * R + 1); i++)
+                if ((z[i] = cval(&c2[(size_t)bb * (2 * DY + 1) * (2 * R + 1) + i])) > z[bi]) bi = i;
+            const int iy = bi / (2 * R + 1), ix = bi % (2 * R + 1);
+            double col[2 * R + 1], row[2 * DY + 1], p1, p2;
+            for (int i = 0; i <= 2 * R; i++) col[i] = z[iy * (2 * R + 1) + i];
+            for (int i = 0; i <= 2 * DY; i++) row[i] = z[i * (2 * R + 1) + ix];
+            const double sb = refine(col, 2 * R + 1, lrint(pred) - R, 1, &p1), db = refine(row, 2 * DY + 1, -DY, 1, &p2);
+            const double v = 50 + DY + (bb + 0.5) * bh - 0.5 * (H - 1), w = p1 > 0 ? p1 * p1 : 0;
+            printf(" %.0f: %.3f %+.3f %.3f", v + 0.5 * (H - 1), sb, db, p1);
+            sw += w, sv += w * v, svv += w * v * v, ss += w * sb, svs += w * v * sb, sdy += w * db;
+        }
+        free(c2);
+        const double den = sw * svv - sv * sv;
+        if (sw > 0 && den > 0) {
+            const double sh = (sw * svs - sv * ss) / den, s0 = (ss - sh * sv) / sw;
+            C->off[pr] = C->off[pl] + s0, C->shear[pr] = C->shear[pl] + sh, C->roff[pr] = C->roff[pl] + sdy / sw;
+            printf("\ncalib: %s at %.3f columns right of %s at the middle row, shear %.3e columns per row (%.2f over the height), row offset %+.3f\n",
+                   A->p[pr].name, s0, A->p[pl].name, sh, sh * H, sdy / sw);
+        } else printf("\n");
     }
     /* 2. axis: frames half a turn apart in the part with the axis (the rightmost part: half acquisition with the axis near its right edge) */
     {
@@ -133,6 +168,10 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
         const double c2 = refine(y, nc, lrint(2 * lo), 1, &pk);
         C->axis = C->off[pa] + c2 / 2;
         printf("calib: axis at column %.2f of %s, %.2f on the stitched detector, correlation %.3f\n", c2 / 2, A->p[pa].name, C->axis, pk);
+        /* the part with the axis is the reference: shearing it would tilt the axis on the stitched detector (PHerc0306B outer box,
+           tangential split-half S/N at 0.08-0.13 cyc/px: 30.3 -> 24.5 with HA sheared) */
+        const double sh0 = C->shear[pa], ro0 = C->roff[pa];
+        for (int p = 0; p < A->np; p++) C->shear[p] -= sh0, C->roff[p] -= ro0;
         free(y);
     }
     /* 3. rows per mm: helix frames one turn apart */
@@ -181,7 +220,12 @@ int calib_write(const char *path, const acq *A, const calib *C)
     char b[4096];
     int n = 0;
     for (int p = 0; p < A->np; p++) n += snprintf(b + n, sizeof b - n, "offset %s %.4f\n", A->p[p].name, C->off[p]);
+    for (int p = 0; p < A->np; p++)
+        if (C->shear[p] != 0 || C->roff[p] != 0)   /* measured, kept as a comment: applying them gave no gain (RESULTS, villa idea 1) */
+            n += snprintf(b + n, sizeof b - n, "%sshear %s %.4e\n%srowoff %s %.4f\n", C->apply ? "" : "# ", A->p[p].name, C->shear[p], C->apply ? "" : "# ",
+                          A->p[p].name, C->roff[p]);
     n += snprintf(b + n, sizeof b - n, "axis %.4f\nrows_per_mm %.6f\n", C->axis, C->rows_per_mm);
+    if (C->rowtime != 0) n += snprintf(b + n, sizeof b - n, "row_time %.4e\n", C->rowtime);
     return write_all(path, b, (size_t)n);
 }
 
@@ -199,9 +243,13 @@ int calib_read(const char *path, const acq *A, calib *C)
         if (sscanf(l, "offset %63s %lf", nm, &v) == 2) {
             for (int p = 0; p < A->np; p++)
                 if (!strcmp(A->p[p].name, nm)) C->off[p] = v, got |= 1 << p;
+        } else if (sscanf(l, "shear %63s %lf", nm, &v) == 2 || sscanf(l, "rowoff %63s %lf", nm, &v) == 2) {
+            for (int p = 0; p < A->np; p++)
+                if (!strcmp(A->p[p].name, nm)) *(l[0] == 's' ? &C->shear[p] : &C->roff[p]) = v;
         } else if (sscanf(l, "%63s %lf", k, &v) == 2) {
             if (!strcmp(k, "axis")) C->axis = v, got |= 1 << 8;
             if (!strcmp(k, "rows_per_mm")) C->rows_per_mm = v, got |= 1 << 9;
+            if (!strcmp(k, "row_time")) C->rowtime = v;
         }
     }
     free(b);
@@ -210,10 +258,10 @@ int calib_read(const char *path, const acq *A, calib *C)
 
 static int cmd_calib(int argc, char **argv)
 {
-    static const char *const known[] = {"scroll", "cache", "out", "pairs", nullptr};
+    static const char *const known[] = {"scroll", "cache", "out", "pairs", "shear", nullptr};
     const opts o = {argc, argv, known};
     const char *dir = opt_s(&o, "scroll", nullptr), *out = opt_s(&o, "out", nullptr);
-    if (opt_check(&o, "--scroll DIR [--cache DIR] [--out calib.txt] [--pairs 16]") || !dir) return 2;
+    if (opt_check(&o, "--scroll DIR [--cache DIR] [--out calib.txt] [--pairs 16] [--shear 0|1]") || !dir) return 2;
     acq A;
     prep P;
     calib C;
@@ -221,6 +269,7 @@ static int cmd_calib(int argc, char **argv)
     const double t0 = now_s();
     int rc = calib_measure(&A, &P, &C, (int)opt_i(&o, "pairs", 16));
     printf("calib: %.1f s\n", now_s() - t0);
+    C.apply = (int)opt_i(&o, "shear", 0);
     if (!rc && out) rc = calib_write(out, &A, &C);
     prep_free(&P), acq_free(&A);
     return rc != 0;

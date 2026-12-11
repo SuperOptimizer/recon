@@ -8,8 +8,11 @@ extern "C" {
 typedef struct {
     int np;
     double off[ACQ_MAXPART];   /* stitched column of each part's column 0 */
+    double shear[ACQ_MAXPART], roff[ACQ_MAXPART];   /* optional lines shear / rowoff NAME: see prep.h */
+    int apply;                 /* calib_write: the shear and row offset as live lines (else comments) */
     double axis;               /* rotation axis column on the stitched detector */
     double rows_per_mm;        /* detector rows per mm of stage z */
+    double rowtime;            /* rolling shutter, frames per detector row (optional line row_time; 0: none) */
 } calib;
 /* measure from `pairs` frame pairs per quantity. 0 ok */
 int calib_measure(const acq *A, const prep *P, calib *C, int pairs);

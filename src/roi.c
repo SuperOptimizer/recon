@@ -120,7 +120,7 @@ static void do_file(void *u, int64_t ji)
                 parts[p] = x;
             }
             if (J->norm) prep_norm(P, (float *const *)parts, na, J->air0, J->air1);
-            prep_stitch(P, parts, na, st[np_]);
+            prep_stitch(P, parts, A0, na, st[np_]);
             pend[np_++] = f;
             tick(J, 1, &tm);
         }
@@ -176,7 +176,7 @@ int rctx_open(rctx *X, const opts *o)
     calib *C = &X->C;
     if (acq_open(dir, A) || prep_open(P, A, opt_s(o, "cache", nullptr))) return -1;
     if (calib_read(cal, A, C)) return fprintf(stderr, "recon: cannot read the calibration %s\n", cal), -1;
-    for (int p = 0; p < A->np; p++) P->off[p] = C->off[p];
+    for (int p = 0; p < A->np; p++) P->off[p] = C->off[p], P->shear[p] = C->shear[p], P->roff[p] = C->roff[p];
     X->rpm = opt_f(o, "rows-per-mm", C->rows_per_mm);   /* the scale of stage z on the detector: measured (calib) unless given */
     double omax = 0;
     for (int p = 0; p < A->np; p++) omax = fmax(omax, P->off[p]);
@@ -231,6 +231,7 @@ int rctx_open(rctx *X, const opts *o)
     }
     X->axis = opt_f(o, "axis", C->axis);
     X->tilt = opt_f(o, "tilt", 0);
+    X->rowtime = opt_f(o, "row-time", C->rowtime);   /* frames per detector row (calib: row_time) */
     X->rot = opt_f(o, "rot", 0);
     X->theta = opt_f(o, "theta", 0);
     X->gpm = (int)opt_i(o, "gpm", 0);
@@ -278,7 +279,7 @@ int rctx_geo(const rctx *X, double dx, fbp_geo *G)
 {
     const int H = X->P.H;
     *G = (fbp_geo){.H = H, .W = X->P.Wst, .c = X->axis, .nf = (int)X->nf, .th = X->th, .zeta = X->zeta,
-                   .taper = X->taper > 0 ? X->taper : X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .thetaw = X->thetaw, .thetan = X->thetan,
+                   .taper = X->taper > 0 ? X->taper : X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rowtime = X->rowtime, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .thetaw = X->thetaw, .thetan = X->thetan,
                    .interp = X->interp, .hbp_err = X->hbp_err, .hbp_os = X->hbp_os, .split = X->split, .part = X->part};
     return fbp_init(G);
 }
@@ -413,11 +414,11 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
 static int cmd_roi(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
-                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", nullptr};
+                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
-                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--gpu 1 --batch 16 --bp 0|1|2]") ||
+                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--gpu 1 --batch 16 --bp 0|1|2]") ||
         !out)
         return 2;
     rctx X;

@@ -16,7 +16,7 @@ typedef struct {
     int nscan;
     int64_t nf, kbase[ACQ_MAXSCAN];   /* frames; each projection scan's first frame */
     double *th, *zeta;                /* per frame: radians, rows */
-    double zref, pitch, axis, tilt, rot, theta, rpm;
+    double zref, pitch, axis, tilt, rot, theta, rpm, rowtime;
     int gpm;                          /* the generalised Paganin method */
     int thetaw;                       /* the angular filter as a Wiener filter */
     double thetan;                    /* its noise power (0: from the data) */

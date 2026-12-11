@@ -10,6 +10,8 @@ extern "C" {
 typedef struct {
     int np, H, W, Wst;           /* parts, rows and columns of each part, stitched columns */
     double off[ACQ_MAXPART];     /* column of each part's column 0 on the stitched detector */
+    double shear[ACQ_MAXPART];   /* ... on stitched row v it sits at off + shear (v - (H - 1) / 2) (calib: the parts' relative in-plane shear) */
+    double roff[ACQ_MAXPART];    /* stitched row v reads the part's row v + roff (calib: the parts' vertical offset) */
     float *dark[ACQ_MAXPART], *flat0[ACQ_MAXPART], *flat1[ACQ_MAXPART];   /* H x W; flats with the dark subtracted */
     double tf0[ACQ_MAXPART], tf1[ACQ_MAXPART];                             /* the flat series' mid times */
     double flatw;                                                          /* >= 0: fixed weight of the end flats (check only) */
@@ -28,8 +30,8 @@ void prep_free(prep *P);
 void prep_phase_params(prep *P, const acq_part *A0, double delta_beta, double usigma, double ucoef);
 /* flat-field rows [a0, a1) of one part's frame taken at time t: raw (a1 - a0) x W in place becomes the transmission */
 void prep_flat(const prep *P, int part, double t, int a0, int a1, float *raw);
-/* stitch the transmissions of all parts (rows [0, nr) of W each) into nr rows of Wst, blending linearly over each overlap */
-void prep_stitch(const prep *P, const float *const *parts, int nr, float *out);
+/* stitch the transmissions of all parts (detector rows [a0, a0 + nr), W each) into nr rows of Wst, blending linearly over each overlap */
+void prep_stitch(const prep *P, const float *const *parts, int a0, int nr, float *out);
 /* per-frame beam normalisation of flat-fielded parts (rows [0, nr) of W each, in place), row by row: the leftmost part's air columns
    [air0, air1) to 1, each next part to the one left of it over their overlap (parts at the same angle and z see the same object;
    the parts may be recorded hours apart, so the beam differs). Undoes the storage ring's decay and refills and the drift of the

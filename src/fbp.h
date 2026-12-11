@@ -42,6 +42,9 @@ typedef struct {
     double rot;           /* the detector rotated in its plane: lab point (U, V) is seen at (U + rot (V - vc), V - rot (U - c)), vc = (H - 1) / 2;
                              the device path resamples each projection back before phase retrieval */
     double tilt;          /* the axis column at detector row v is c + tilt (v - (H - 1) / 2): its tilt in the detector plane (device paths) */
+    double rowtime;       /* rolling shutter: detector row v is exposed rowtime (v - (H - 1) / 2) frames after the frame's recorded angle, so it
+                             sees angle th_k + rowtime (v - vc) * the angular step (device paths: the sinogram modes put each frame's row
+                             between its two nearest bins, the direct mode moves U exactly) */
     double fcut;          /* > 0: Hann apodisation of the ramp to 0 at fcut cycles per pixel (for a coarse output grid) */
     /* derived by fbp_init */
     int *bin;

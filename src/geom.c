@@ -138,11 +138,60 @@ static int cmd_geom(int argc, char **argv)
             sdx += dx, sdx2 += dx * dx, n++;
         }
         if (n) printf("geom: column shift over one turn: mean %+.3f, sd %.3f px (%d pairs)\n", sdx / n, sqrt(fmax(sdx2 / n - sdx * sdx / n / n, 0)), n);
+        /* 3. the rolling shutter: the same point one turn apart sits ~pitch rows away; if detector rows are exposed at different times,
+           the best-matching frame of the second file is off the recorded angle by row_time x pitch frames (villa
+           vc_tomography's row time, here from turn pairs; PHerc0306B also from the refill injection dips: -5.35e-4) */
+        enum { K = 7 };
+        double *rts = xmalloc(sizeof(double) * (size_t)(nfile / (every * 2) + 2));
+        int no = 0;
+        const double step = (S->ang[S->n - 1] - S->ang[0]) / (S->n - 1);
+        for (int j = 0; j + tf < nfile && fpf >= K; j += every * 2) {
+            const double dz = S->z[(size_t)j * fpf] - S->z[(size_t)(j + tf) * fpf];
+            const int sy = (int)lrint(fabs(dz) * C.rows_per_mm);
+            if (sy <= 0 || sy >= H - 50) continue;
+            float *a = framek(&P, &A, 0, S, j, K / 2);
+            if (!a) return 1;
+            double y[K];
+            for (int k = 0; k < K; k++) {
+                float *b = framek(&P, &A, 0, S, j + tf, k);
+                if (!b) return free(a), 1;
+                corr c = {0};
+                for (int r = 0; r + sy < H; r += 2)
+                    for (int u = 40; u < W - 40; u += 2)
+                        if (dz > 0) cadd(&c, a[(size_t)r * W + u], b[(size_t)(r + sy) * W + u]);
+                        else cadd(&c, a[(size_t)(r + sy) * W + u], b[(size_t)r * W + u]);
+                y[k] = cval(&c);
+                free(b);
+            }
+            free(a);
+            int bi;
+            const double d = para(y, K, &bi);
+            /* the frame of the second file at a's recorded angle plus whole turns */
+            const double ta = S->ang[(size_t)j * fpf + K / 2], tb = S->ang[(size_t)(j + tf) * fpf];
+            const double kexp = (ta + 360.0 * lround((tb - ta) / 360.0) - tb) / step, off = bi + d - kexp;
+            if (bi == 0 || bi == K - 1) continue;
+            const double rt = -off / sy * (dz > 0 ? 1 : -1);   /* frames per row: positive when later rows are exposed later */
+            printf("geom:   file %4d: best frame %.3f, the recorded angle says %.3f: %+.3f frames over %d rows (row time %+.3e frames per row), "
+                   "correlation %.3f\n", j, bi + d, kexp, off, sy, rt, y[bi]);
+            rts[no++] = rt;
+        }
+        if (no) {   /* the median (the first ~650 s of a helix hold outliers, as for the drift); se from the MAD */
+            for (int i = 1; i < no; i++)
+                for (int k = i; k > 0 && rts[k] < rts[k - 1]; k--) { const double t = rts[k]; rts[k] = rts[k - 1], rts[k - 1] = t; }
+            const double m = no % 2 ? rts[no / 2] : 0.5 * (rts[no / 2 - 1] + rts[no / 2]);
+            for (int i = 0; i < no; i++) rts[i] = fabs(rts[i] - m);
+            for (int i = 1; i < no; i++)
+                for (int k = i; k > 0 && rts[k] < rts[k - 1]; k--) { const double t = rts[k]; rts[k] = rts[k - 1], rts[k - 1] = t; }
+            const double mad = no % 2 ? rts[no / 2] : 0.5 * (rts[no / 2 - 1] + rts[no / 2]);
+            printf("geom: row time (median) %+.3e +- %.1e frames per row (%d pairs; %.2f frames over the detector height): calib line row_time %.3e\n", m,
+                   1.4826 * mad * 1.2533 / sqrt(no), no, m * H, m);
+        }
+        free(rts);
     }
     prep_free(&P), acq_free(&A);
     return 0;
 }
-RECON_CMD(geom, cmd_geom, "axis tilt (per row band) and drift along the helix from the projections: geom --scroll DIR --calib FILE [--cache DIR]");
+RECON_CMD(geom, cmd_geom, "axis tilt (per row band), drift along the helix and the rolling shutter's row time from the projections: geom --scroll DIR --calib FILE [--cache DIR]");
 
 /* recon flatchk: how well the static flats (interpolated in time) flat-field the air at the far edge of the stitched detector
    (columns of the leftmost part beyond the scroll): per sampled helix file, frame 0's mean transmission there, the sd of its column

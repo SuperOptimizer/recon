@@ -21,7 +21,7 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 |---|---|
 | `recon info --scroll DIR` | the acquisition as the BLISS masters describe it (parts, scans, angles, z, timing) |
 | `recon calib --scroll DIR --out calib.txt` | part offsets, rotation axis and z scale (detector rows per mm of stage travel), measured from the projections |
-| `recon geom --scroll DIR --calib calib.txt` | axis column per detector-row band (tilt) in the static scans; drift between helix frames one turn apart |
+| `recon geom --scroll DIR --calib calib.txt` | axis column per detector-row band (tilt) in the static scans; drift between helix frames one turn apart; the rolling shutter's row time (the calib line `row_time`) |
 | `recon stripes --scroll DIR --calib calib.txt --cache DIR --out DIR/stripes.txt` | fixed-pattern column offsets (rings) of each part, for the default ring removal |
 | `recon flatcal --scroll DIR --calib calib.txt --cache DIR --theta 0.909` | the flat state (end-flat weight, or time interpolation) that leaves the smallest ring step at the HA / TA overlap radii, from full slices at three heights; writes `<cache>/flatw.txt` |
 | `recon flatchk --scroll DIR --calib calib.txt` | flat-field quality in the air columns along the helix (beam decay, refills, vertical-profile drift) |
@@ -44,6 +44,12 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
 - phase retrieval: Paganin with delta/beta 250, no unsharp mask (`--delta-beta 250 --ucoef 0`)
 - z scale measured from the data (`recon calib`), not the nominal pixel size
 - `--theta 0.909`: the exposure sweeps 0.909 angular bins (the masters' encoder deltas over the angular step)
+- rolling shutter: detector rows are read out over ~0.65 of a frame, the later rows (larger index) first, so a row's angle is the frame's
+  plus `row_time` x (row - middle) frames. Measured by `recon geom` from turn pairs (PHerc0306B -5.75e-4, PHerc0125 -5.67e-4 frames per
+  row; 0306B's storage-ring injection dips give -5.35e-4 independently) and read from the calib line `row_time` (or `--row-time`).
+  The sinogram modes put each row between its two nearest angular bins and widen `--theta` to cover that split (sqrt(W^2 + 2));
+  `--bp 0` moves each sample exactly. PHerc0306B outer windings (r 3450 px): tangential split-half S/N +7.5 % at 0.08-0.13 cyc/px,
+  noise -6 %; ink box 2 AUC +0.005 (95 % CI +0.001..+0.010), box 1 unchanged
 - `--norm 1`: per-frame and per-row beam normalisation (storage-ring decay and refills; flats exist only at the start and end)
 - ring removal: each part's fixed-pattern column offsets, measured once per scan with `recon stripes --out <cache>/stripes.txt`,
   removed from the flat-fielded projections (on by default when that file exists; `--destripe none` turns it off)
@@ -93,3 +99,7 @@ Each judged by eye against the default on the same crops, with split-half checks
   angles over the FBP, no visible difference, about 200x the FBP's time
 - learned blurry-direction sharpening (a filter fitted from split halves): the learned gain stays within 0.96-1.06, so nothing beyond `--theta`
 - `--rot` (resampling rotation correction): its apparent gain was resampling blur
+- detector distortion (villa's polynomial map): beyond a plane, HA against TA and opposite views agree to 0.07-0.11 px rms, so there is
+  nothing to map. The plane itself, a shear of TA against HA of 1.7e-3 (0306B) / 2.1e-3 (0125) columns per row and a 0.3-row offset, is
+  measured by `recon calib` (written as comments; `--shear 1` makes them live lines that the stitch applies): no split-half gain at the
+  outer windings, and resampling TA costs up to 21 % of its radial signal at 0.25-0.35 cyc/px

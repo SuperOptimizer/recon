@@ -27,6 +27,7 @@ struct gpipe {
     /* mode 1, 2: per-slice sinograms (nz x nbin rows of Wsn columns; row b holds filtered-row columns off[b] .. off[b] + Wsn - 1),
        backprojected at the end, directly (1) or two-level (2) */
     int mode, Wsn, *h_fb, *d_fb, *d_off;
+    float *h_fe, *d_fe;   /* rolling shutter: per frame, the bin shift of its row r0 (in steps of the split's bin grid) */
     float *d_tmp;    /* one slice of sinogram rows (the angular filter) */
     float *d_taps;   /* the Wiener angular filter's taps */
     float *d_sino;
@@ -149,8 +150,8 @@ __global__ void split_k(const float2 *__restrict__ z, int nr, int N, int Wo, flo
 }
 /* thread per voxel: the batch's frames, each a band of filtered rows; par (per frame and slice): weight, first row in the band, the
    fraction toward the next; ang: U at (0, 0) and per ix, per iy */
-__global__ void bpq_k(const float *__restrict__ q, size_t slot, const float4 *__restrict__ par, const float *__restrict__ ang, int n, int nz,
-                      int ny, int nx, int Wo, float *__restrict__ vol)
+__global__ void bpq_k(const float *__restrict__ q, size_t slot, const float4 *__restrict__ par, const float *__restrict__ ang, const float *__restrict__ fe,
+                      float rt, int n, int nz, int ny, int nx, int Wo, float *__restrict__ vol)
 {
     const int ix = blockIdx.x * blockDim.x + threadIdx.x, iy = blockIdx.y * blockDim.y + threadIdx.y, iz = blockIdx.z;
     if (ix >= nx || iy >= ny) return;
@@ -158,7 +159,9 @@ __global__ void bpq_k(const float *__restrict__ q, size_t slot, const float4 *__
     for (int f = 0; f < n; f++) {
         const float4 p = par[(size_t)f * nz + iz];
         if (p.x == 0.0f) continue;
-        const float U = __ldg(ang + 3 * f) + ix * __ldg(ang + 3 * f + 1) + iy * __ldg(ang + 3 * f + 2) + p.w;
+        const float cx = __ldg(ang + 4 * f + 1), cy = __ldg(ang + 4 * f + 2);
+        float U = __ldg(ang + 4 * f) + ix * cx + iy * cy + p.w;
+        if (fe) U += (__ldg(fe + f) + rt * (p.y + p.z)) * (__ldg(ang + 4 * f + 3) - ix * cy + iy * cx);   /* dU/dth = -x sin + y cos */
         if (!(U >= 0.0f && U < (float)(Wo - 1))) continue;
         const int i = (int)U;
         const float t = U - i;
@@ -170,9 +173,26 @@ __global__ void bpq_k(const float *__restrict__ q, size_t slot, const float4 *__
     vol[((size_t)iz * ny + iy) * nx + ix] += acc;
 }
 
-/* thread per (sinogram column j, slice iz): the batch's frames added into their bins' rows, interpolated in v only */
+/* one row of frame f's band at the sinogram row's columns: column j of bin b is detector column off[b] + j (+ the tilt shift w) */
+__device__ static inline int sino_at(const float *qr, int Wo, int U0, float w, float *a0, float *a1)
+{
+    if (w == 0.0f) {   /* no tilt: whole columns */
+        if (U0 < 0 || U0 >= Wo) return 0;
+        *a0 = __ldg(qr + U0), *a1 = __ldg(qr + Wo + U0);
+        return 1;
+    }
+    const float U = U0 + w;   /* the axis at this row sits w columns off: this row's column for the nominal axis, linear in U */
+    if (!(U >= 0.0f && U < (float)(Wo - 1))) return 0;
+    const int i = (int)U;
+    const float t = U - i;
+    *a0 = __ldg(qr + i) + t * (__ldg(qr + i + 1) - __ldg(qr + i)), *a1 = __ldg(qr + Wo + i) + t * (__ldg(qr + Wo + i + 1) - __ldg(qr + Wo + i));
+    return 1;
+}
+/* thread per (sinogram column j, slice iz): the batch's frames added into their bins' rows, interpolated in v. With a rolling shutter
+   (fe) the row a slice takes sees the angle of bin b plus e = fe[f] + rt (row - r0) steps of the split's bin grid (st bins): it goes
+   to bins b + s st and b + (s + 1) st, s = floor(e), linearly */
 __global__ void sino_k(const float *__restrict__ q, size_t slot, const float4 *__restrict__ par, const int *__restrict__ fb, const int *__restrict__ off,
-                       int n, int nz, int nbin, int Wsn, int Wo, float *__restrict__ sino)
+                       const float *__restrict__ fe, float rt, int st, int n, int nz, int nbin, int Wsn, int Wo, float *__restrict__ sino)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, iz = blockIdx.y;
     if (j >= Wsn) return;
@@ -182,18 +202,18 @@ __global__ void sino_k(const float *__restrict__ q, size_t slot, const float4 *_
         const int b = fb[f];
         const float *qr = q + f * slot + (size_t)(int)p.y * Wo;
         float a0, a1;
-        if (p.w == 0.0f) {   /* no tilt: whole columns */
-            const int U = off[b] + j;
-            if (U < 0 || U >= Wo) continue;
-            a0 = __ldg(qr + U), a1 = __ldg(qr + Wo + U);
-        } else {   /* the axis at this row sits p.w columns off: this row's column for the nominal axis, linear in U */
-            const float U = off[b] + j + p.w;
-            if (!(U >= 0.0f && U < (float)(Wo - 1))) continue;
-            const int i = (int)U;
-            const float t = U - i;
-            a0 = __ldg(qr + i) + t * (__ldg(qr + i + 1) - __ldg(qr + i)), a1 = __ldg(qr + Wo + i) + t * (__ldg(qr + Wo + i + 1) - __ldg(qr + Wo + i));
+        if (!fe) {
+            if (sino_at(qr, Wo, off[b] + j, p.w, &a0, &a1)) sino[((size_t)iz * nbin + b) * Wsn + j] += p.x * (a0 + p.z * (a1 - a0));
+            continue;
         }
-        sino[((size_t)iz * nbin + b) * Wsn + j] += p.x * (a0 + p.z * (a1 - a0));
+        const float e = __ldg(fe + f) + rt * (p.y + p.z), fl = floorf(e), t = e - fl;
+        for (int h = 0; h < 2; h++) {
+            const float w = h ? t : 1.0f - t;
+            if (w == 0.0f) continue;
+            int bt = (b + ((int)fl + h) * st) % nbin;
+            if (bt < 0) bt += nbin;
+            if (sino_at(qr, Wo, off[bt] + j, p.w, &a0, &a1)) sino[((size_t)iz * nbin + bt) * Wsn + j] += w * p.x * (a0 + p.z * (a1 - a0));
+        }
     }
 }
 
@@ -317,14 +337,18 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
           ck(cudaMalloc((void **)&g->d_ph, sizeof(float2) * nw), "-log rows") || ck(cudaMalloc((void **)&g->d_z, sizeof(float2) * (size_t)maxin * N), "filter") ||
           ck(cudaMalloc((void **)&g->d_q, sizeof(float) * g->slot * cap), "filtered bands") ||
           ck(cudaMalloc((void **)&g->d_par, sizeof(float4) * (size_t)cap * R->nz), "slice weights") ||
-          ck(cudaMalloc((void **)&g->d_ang, sizeof(float) * 3 * cap), "angles") || ck(cudaMalloc((void **)&g->d_vol, sizeof(float) * vox), "box") ||
+          ck(cudaMalloc((void **)&g->d_ang, sizeof(float) * 4 * cap), "angles") || ck(cudaMalloc((void **)&g->d_vol, sizeof(float) * vox), "box") ||
           ck(cudaMemset(g->d_vol, 0, sizeof(float) * vox), "zero box") || ck(cudaMalloc((void **)&g->d_ukern, sizeof(float) * (2 * g->ur + 1)), "kernel") ||
           ck(cudaMalloc((void **)&g->d_wh, sizeof(float) * G->W), "weights") || ck(cudaMalloc((void **)&g->d_hf, sizeof(float) * N), "ramp");
     if (bad) return gpipe_free(g), nullptr;
     if (g->ur) cudaMemcpy(g->d_ukern, P->ukern, sizeof(float) * (2 * g->ur + 1), cudaMemcpyHostToDevice);
     cudaMemcpy(g->d_wh, G->wh, sizeof(float) * G->W, cudaMemcpyHostToDevice);
     cudaMemcpy(g->d_hf, G->hf, sizeof(float) * N, cudaMemcpyHostToDevice);
-    g->h_par = (float4 *)xmalloc(sizeof(float4) * (size_t)R->nz), g->h_ang = (float *)xmalloc(sizeof(float) * 3 * cap);
+    g->h_par = (float4 *)xmalloc(sizeof(float4) * (size_t)R->nz), g->h_ang = (float *)xmalloc(sizeof(float) * 4 * cap);
+    if (G->rowtime != 0) {
+        g->h_fe = (float *)xmalloc(sizeof(float) * cap);
+        bad = bad || ck(cudaMalloc((void **)&g->d_fe, sizeof(float) * cap), "row times");
+    }
     g->mode = mode;
     if (mode) {
         /* each bin's row: the columns the box can reach at that angle (its diagonal around the centre's column), or all */
@@ -419,10 +443,13 @@ static void flush(gpipe *g)
     if (g->mode) {
         cudaMemcpy(g->d_fb, g->h_fb, sizeof(int) * g->n, cudaMemcpyHostToDevice);
         const dim3 g3 = {(unsigned)((g->Wsn + 255) / 256), (unsigned)R->nz, 1};
-        sino_k<<<g3, 256>>>(g->d_q, g->slot, g->d_par, g->d_fb, g->d_off, g->n, R->nz, g->G->nbin, g->Wsn, g->G->Wo, g->d_sino);
+        const int st = g->G->split > 1 ? g->G->split : 1;
+        if (g->d_fe) cudaMemcpy(g->d_fe, g->h_fe, sizeof(float) * g->n, cudaMemcpyHostToDevice);
+        sino_k<<<g3, 256>>>(g->d_q, g->slot, g->d_par, g->d_fb, g->d_off, g->d_fe, (float)(g->G->rowtime / st), st, g->n, R->nz, g->G->nbin, g->Wsn, g->G->Wo, g->d_sino);
     } else {
-        cudaMemcpy(g->d_ang, g->h_ang, sizeof(float) * 3 * g->n, cudaMemcpyHostToDevice);
-        bpq_k<<<grd, blk>>>(g->d_q, g->slot, g->d_par, g->d_ang, g->n, R->nz, R->ny, R->nx, g->G->Wo, g->d_vol);
+        cudaMemcpy(g->d_ang, g->h_ang, sizeof(float) * 4 * g->n, cudaMemcpyHostToDevice);
+        if (g->d_fe) cudaMemcpy(g->d_fe, g->h_fe, sizeof(float) * g->n, cudaMemcpyHostToDevice);
+        bpq_k<<<grd, blk>>>(g->d_q, g->slot, g->d_par, g->d_ang, g->d_fe, (float)(g->G->rowtime * 2 * M_PI / g->G->nbin), g->n, R->nz, R->ny, R->nx, g->G->Wo, g->d_vol);
     }
     g->n = 0;
 }
@@ -442,7 +469,12 @@ static void queue(gpipe *g, int f, int k, int r0, int nr)
     cudaMemcpy(g->d_par + (size_t)f * R->nz, g->h_par, sizeof(float4) * R->nz, cudaMemcpyHostToDevice);
     if (g->h_fb) g->h_fb[f] = G->bin[k];
     const double th = G->th[k], cs = cos(th), sn = sin(th), u0 = G->c + G->uoff;
-    g->h_ang[3 * f] = (float)(u0 + R->x0 * cs + R->y0 * sn), g->h_ang[3 * f + 1] = (float)(R->dx * cs), g->h_ang[3 * f + 2] = (float)(R->dx * sn);
+    g->h_ang[4 * f] = (float)(u0 + R->x0 * cs + R->y0 * sn), g->h_ang[4 * f + 1] = (float)(R->dx * cs), g->h_ang[4 * f + 2] = (float)(R->dx * sn);
+    g->h_ang[4 * f + 3] = (float)(-R->x0 * sn + R->y0 * cs);
+    if (g->h_fe) {   /* the rolling shutter at row r0: in bins of the split's grid (sinogram modes) or radians (direct) */
+        const double e = G->rowtime * (r0 - 0.5 * (G->H - 1));
+        g->h_fe[f] = (float)(g->mode ? e / (G->split > 1 ? G->split : 1) : e * 2 * M_PI / G->nbin);
+    }
 }
 
 int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, int ka, int kb)
@@ -527,7 +559,11 @@ int gpipe_read(gpipe *g, float *vol)
             sn = g->d_tmp;
         } else if (g->G->theta > 0) {
             const int st = g->G->split > 1 ? g->G->split : 1;
-            const float a = (float)(g->G->theta * g->G->theta / 24 / ((double)st * st));
+            /* the rolling shutter's linear split between bins is one more blur, of variance 1/6 bin^2 on average: the box of width W
+               becomes sqrt(W^2 + 2) bins (PHerc0306B outer box: tangential signal 0.87 -> 0.96 of no row time at 0.08-0.13 cyc/px, the
+               split-half S/N gain kept; split halves use the full volume's filter, as sqrt(W^2 + 2 st^2) there over-sharpened them) */
+            const double w2 = g->G->theta * g->G->theta + (g->G->rowtime != 0 ? 2.0 : 0.0);
+            const float a = (float)(w2 / 24 / ((double)st * st));
             const dim3 gr = {(unsigned)((g->Wsn + 255) / 256), (unsigned)g->G->nbin, 1};
             theta_k<<<gr, 256>>>(sn, g->d_off, g->G->nbin, g->Wsn, a, st, st > 1 ? g->G->part : 0, g->d_tmp);
             sn = g->d_tmp;
@@ -561,12 +597,12 @@ void gpipe_free(gpipe *g)
     if (!g) return;
     gfft_free(g->px), gfft_free(g->pf);
     for (int i = 0; i < g->nplan; i++) gfft_free(g->pyp[i]);
-    float *f[] = {g->d_in, g->d_rin, g->d_ukern, g->d_wh, g->d_hf, g->d_q, g->d_ang, g->d_vol};
+    float *f[] = {g->d_in, g->d_rin, g->d_ukern, g->d_wh, g->d_hf, g->d_q, g->d_ang, g->d_vol, g->d_fe};
     for (size_t i = 0; i < sizeof f / sizeof *f; i++) cudaFree(f[i]);
     float2 *c[] = {g->d_x, g->d_w, g->d_p, g->d_t, g->d_ph, g->d_z};
     for (size_t i = 0; i < sizeof c / sizeof *c; i++) cudaFree(c[i]);
     cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb), free(g->h_fb);
-    free(g->h_par), free(g->h_ang), free(g);
+    free(g->h_par), free(g->h_ang), free(g->h_fe), free(g);
 }
 
 /* against the CPU path: prep_phase alone, then phase + filter + backprojection of a small static scan into a box */

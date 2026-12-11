@@ -85,7 +85,7 @@ static double rms(const double *s, int n)
 static int cmd_flatcal(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "theta", "norm",
-                                        "destripe", "rows-per-mm", "batch", "bp", nullptr};
+                                        "destripe", "rows-per-mm", "batch", "bp", "row-time", nullptr};
     const opts o = {argc, argv, known};
     const char *cdir = opt_s(&o, "cache", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --cache DIR [--out FILE (<cache>/flatw.txt)] [--z Z1,Z2,.. (3 heights)] [--nz 4] [--dx 2] "

@@ -268,3 +268,25 @@ static int cmd_pbconv(int argc, char **argv)
     return J.bad != 0;
 }
 RECON_CMD(pbconv, cmd_pbconv, "projection containers into pband containers, the same tree elsewhere: pbconv --scroll DIR --out DIR [--band 32] [--only SUBSTR] [--list FILE]");
+
+/* recon h5frames: the u16 frames of a raw detector file (HDF5, /entry_0000/instrument/det3/data) as one contiguous file, for evaluation
+   tools (the frames are not contiguous in the HDF5 file) */
+static int cmd_h5frames(int argc, char **argv)
+{
+    static const char *const known[] = {"file", "out", nullptr};
+    const opts o = {argc, argv, known};
+    const char *fn = opt_s(&o, "file", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--file X.h5 --out FRAMES.u16") || !fn || !out) return 2;
+    size_t n;
+    uint8_t *b = read_all(fn, &n);
+    static h5ds D;
+    if (!b || h5_dataset(b, n, "/entry_0000/instrument/det3/data", &D) || D.ndim != 3 || D.esize != 2) return fprintf(stderr, "h5frames: no frames in %s\n", fn), free(b), 1;
+    FILE *f = fopen(out, "wb");
+    int bad = !f;
+    for (uint64_t i = 0; !bad && i < D.dim[0]; i++) bad = !D.ok[i] || fwrite(b + D.frame[i], 1, D.fbytes, f) != D.fbytes;
+    bad |= f && fclose(f) != 0;
+    printf("h5frames: %llu frames of %llu x %llu%s\n", (unsigned long long)D.dim[0], (unsigned long long)D.dim[1], (unsigned long long)D.dim[2], bad ? " (failed)" : "");
+    free(b);
+    return bad;
+}
+RECON_CMD(h5frames, cmd_h5frames, "a raw detector file's u16 frames, contiguous: h5frames --file X.h5 --out FRAMES.u16");

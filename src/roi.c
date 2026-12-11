@@ -77,7 +77,7 @@ static void jobs_of(const rctx *X, const uint8_t *need, int **js, int **jf, int 
 /* the rows [R0, R1) file (si, fj)'s needed frames reach in box R, the band [A0, A1) to decode around them (the filters' margins) and
    the last needed frame. -1: none */
 static int file_band(const acq *A, const prep *P, const fbp_geo *G, const fbp_roi *R, const uint8_t *need, int64_t kb, int si, int fj, int *R0,
-                     int *R1, int *A0, int *A1, int *last)
+                     int *R1, int *A0, int *A1, int *last, int sldfull)
 {
     const int fpf = A->p[0].fpf, n = acq_find(&A->p[0], ACQ_PROJ, si)->n, f0 = fj * fpf, f1 = f0 + fpf < n ? f0 + fpf : n;
     *R0 = P->H, *R1 = 0, *last = -1;
@@ -90,7 +90,7 @@ static int file_band(const acq *A, const prep *P, const fbp_geo *G, const fbp_ro
     if (*last < 0) return -1;
     const int m = P->pm + P->ur;
     *A0 = *R0 - m < 0 ? 0 : *R0 - m, *A1 = *R1 + m > P->H ? P->H : *R1 + m;
-    if (P->sld_f > 0) *A0 = 0, *A1 = P->H;   /* the glare correction reads whole frames */
+    if (sldfull && P->sld_f > 0) *A0 = 0, *A1 = P->H;   /* the glare correction reads whole frames (sldfull 0: the band it leaves) */
     return 0;
 }
 
@@ -106,6 +106,7 @@ struct fcache {
     int *js, *jf;
     _Atomic int bad;
     _Atomic int64_t ns, frames;
+    int sldc;             /* the bands are glare-corrected (prep_sld), trimmed to the rows the box needs */
 };
 
 /* file (si, fj)'s frames 0 .. n-1, rows [a0, a1), copied from the window into F (the caller frees F[p].f, as upc_read's). 1 when the
@@ -132,7 +133,7 @@ static void fc_fill(void *u, int64_t ji)
     const acq *A = &X->A;
     const int si = c->js[ji], fj = c->jf[ji];
     int R0, R1, A0, A1, last;
-    if (file_band(A, &X->P, c->G, c->R, c->need, X->kbase[si], si, fj, &R0, &R1, &A0, &A1, &last)) return;
+    if (file_band(A, &X->P, c->G, c->R, c->need, X->kbase[si], si, fj, &R0, &R1, &A0, &A1, &last, 1)) return;
     const double t = now_s();
     fc_file *e = xcalloc(1, sizeof *e);
     e->a0 = A0, e->a1 = A1, e->n = last - fj * A->p[0].fpf + 1;
@@ -145,6 +146,24 @@ static void fc_fill(void *u, int64_t ji)
             for (int q = 0; q < p; q++) free(e->F[q].f);
             free(e);
             return;
+        }
+        if (c->sldc) {   /* glare removed here, outside the GPU lock (one map per RECON_SLD_STRIDE frames), then the band trimmed */
+            const prep *P = &X->P;
+            const char *sse = getenv("RECON_SLD_STRIDE");
+            const int st = sse && atoi(sse) > 0 ? atoi(sse) : 10, H = P->H, Wd = P->W;
+            float *g = xmalloc(sizeof(float) * (size_t)H * Wd);
+            for (int i = 0; i < e->n; i++) {
+                float *x = e->F[p].f + (size_t)i * H * Wd;
+                if (i % st == 0) prep_sld_map(P, p, x, g);
+                for (size_t k = 0; k < (size_t)H * Wd; k++) x[k] -= g[k];
+            }
+            free(g);
+            int r0, r1, b0, b1, l2;
+            file_band(A, P, c->G, c->R, c->need, X->kbase[si], si, fj, &r0, &r1, &b0, &b1, &l2, 0);
+            float *nb = xmalloc(sizeof(float) * (size_t)e->n * (b1 - b0) * Wd);
+            for (int i = 0; i < e->n; i++) memcpy(nb + (size_t)i * (b1 - b0) * Wd, e->F[p].f + ((size_t)i * H + b0) * Wd, sizeof(float) * (size_t)(b1 - b0) * Wd);
+            free(e->F[p].f), e->F[p].f = nb, e->F[p].H = b1 - b0;
+            e->a0 = b0, e->a1 = b1;
         }
     }
     c->f[(size_t)si * c->nfile + fj] = e;
@@ -173,7 +192,7 @@ double rctx_fcache_bytes(const rctx *X, const fbp_geo *G, const fbp_roi *R)
     double b = 0;
     for (int j = 0; j < nj; j++) {
         int R0, R1, A0, A1, last;
-        if (!file_band(&X->A, &X->P, G, R, c->need, X->kbase[c->js[j]], c->js[j], c->jf[j], &R0, &R1, &A0, &A1, &last))
+        if (!file_band(&X->A, &X->P, G, R, c->need, X->kbase[c->js[j]], c->js[j], c->jf[j], &R0, &R1, &A0, &A1, &last, 0))
             for (int p = 0; p < X->A.np; p++) b += 4.0 * (last - c->jf[j] * X->A.p[0].fpf + 1) * (A1 - A0) * X->P.W;
     }
     rctx_fcache_free(c);
@@ -184,6 +203,7 @@ fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o)
 {
     int nj;
     fcache *c = fc_plan(X, G, R, &nj);
+    c->sldc = X->P.sld_f > 0;
     double io0[4], io1[4];
     upc_io(io0);
     const double t = now_s();
@@ -273,12 +293,14 @@ static void do_file(void *u, int64_t ji)
     const int f0 = fj * fpf;
     const int64_t kb = J->kbase[si];
     int R0, R1, A0, A1, last;
-    if (file_band(A, P, G, J->R, J->need, kb, si, fj, &R0, &R1, &A0, &A1, &last)) return;
-    const int na = A1 - A0, nr = R1 - R0;
+    const int sldfc = J->fc && J->fc->sldc;   /* the window holds glare-corrected bands */
+    if (file_band(A, P, G, J->R, J->need, kb, si, fj, &R0, &R1, &A0, &A1, &last, !sldfc)) return;
     upc_frames F[ACQ_MAXPART];
     double tm = now_s();
-    if (fc_get(J->fc, si, fj, last - f0 + 1, A0, A1, A->np, F)) J->fc_copies++;
-    else
+    int from_fc = fc_get(J->fc, si, fj, last - f0 + 1, A0, A1, A->np, F);
+    if (from_fc) J->fc_copies++;
+    else {
+        if (sldfc) file_band(A, P, G, J->R, J->need, kb, si, fj, &R0, &R1, &A0, &A1, &last, 1);   /* not in the window: whole frames here */
         for (int p = 0; p < A->np; p++) {
             char path[1200];
             acq_file(&A->p[p], acq_find(&A->p[p], ACQ_PROJ, si), fj, path, sizeof path);
@@ -289,6 +311,8 @@ static void do_file(void *u, int64_t ji)
                 return;
             }
         }
+    }
+    const int na = A1 - A0, nr = R1 - R0;
     tick(J, 0, &tm);
     int aid = -1;
     float *acc = J->gpu ? nullptr : take_acc(J, &aid);
@@ -304,7 +328,7 @@ static void do_file(void *u, int64_t ji)
     int ggrp[ACQ_MAXPART];
     const char *sse = getenv("RECON_SLD_STRIDE");
     const int sstride = sse && atoi(sse) > 0 ? atoi(sse) : 10;
-    for (int p = 0; P->sld_f > 0 && p < A->np; p++) gmap[p] = xmalloc(sizeof(float) * (size_t)P->H * P->W), ggrp[p] = -1;
+    for (int p = 0; P->sld_f > 0 && !(from_fc && sldfc) && p < A->np; p++) gmap[p] = xmalloc(sizeof(float) * (size_t)P->H * P->W), ggrp[p] = -1;
     for (int f = f0; f <= last + 1; f++) {
         if (f <= last && J->need[kb + f]) {   /* flat field and stitch into the next free slot */
             const float *parts[ACQ_MAXPART];
@@ -650,11 +674,29 @@ static int cmd_roi(int argc, char **argv)
     fbp_roi R = {.Z0 = opt_f(&o, "z0", 0), .nz = (int)opt_i(&o, "nz", 1), .dx = dx, .nx = (int)opt_i(&o, "nx", (int)(2 * X.axis / dx)),
                  .ny = (int)opt_i(&o, "ny", (int)(2 * X.axis / dx))};
     R.x0 = opt_f(&o, "x0", -(R.nx - 1) * dx / 2), R.y0 = opt_f(&o, "y0", -(R.ny - 1) * dx / 2);
-    const rbox_opt bo = {.gpu = (int)opt_i(&o, "gpu", 0), .batch = (int)opt_i(&o, "batch", 16), .bp = (int)opt_i(&o, "bp", 2), .verbose = 1};
+    rbox_opt bo = {.gpu = (int)opt_i(&o, "gpu", 0), .batch = (int)opt_i(&o, "batch", 16), .bp = (int)opt_i(&o, "bp", 2), .verbose = 1};
     const size_t nv = (size_t)R.nz * R.ny * R.nx;
     float *vol = xmalloc(sizeof(float) * nv);
     rbox_stat st = {0};
+    /* device boxes decode (and glare-correct) every frame first, into memory, when that fits in half of MemAvailable: the GPU lock
+       (RECON_GPU_LOCK) then covers only flat field, stitch and the device's work. RECON_ROI_WINDOW=0: off */
+    fcache *fc = nullptr;
+    const char *rw = getenv("RECON_ROI_WINDOW");
+    if (bo.gpu && X.fine < 1 && !(rw && !strcmp(rw, "0"))) {
+        double kb = 0;
+        char ln[256];
+        FILE *mf = fopen("/proc/meminfo", "r");
+        while (mf && fgets(ln, sizeof ln, mf))
+            if (sscanf(ln, "MemAvailable: %lf", &kb) == 1) break;
+        if (mf) fclose(mf);
+        const double need_b = rctx_fcache_bytes(&X, &G, &R), t0 = now_s();
+        if (need_b <= kb * 1024 * 0.5 && (fc = rctx_fcache(&X, &G, &R, &st.o))) {
+            bo.fc = fc;
+            printf("roi: decoded%s %.1f GB before the device lock in %.1f s\n", X.P.sld_f > 0 ? " and glare-corrected" : "", need_b / 1e9, now_s() - t0);
+        }
+    }
     int rc = rctx_box(&X, &G, &R, &bo, vol, &st);
+    rctx_fcache_free(fc);
     if (!rc) {
         const double tw = now_s();
         rc = write_all(out, vol, nv * 4);

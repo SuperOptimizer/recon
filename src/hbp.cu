@@ -161,7 +161,7 @@ __global__ void decim2_k(hbp_geo g, int T, int D, int PG, int L, float os, int n
    rounding (not bit for bit) */
 template <int HB_J2, int BL>
 __global__ void decim3_k(hbp_geo g, int T, int D, int PG, int L, int ntx, int nty, int t0, int span, const float *__restrict__ sino,
-                         const float4 *__restrict__ cs, float *__restrict__ dec)
+                         const float4 *__restrict__ cs, float *__restrict__ dec, int dbg)
 {
     extern __shared__ float4 sm4[];
     const int a = blockIdx.y, nsx = (ntx + HB_ST - 1) / HB_ST, st = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
@@ -181,9 +181,25 @@ __global__ void decim3_k(hbp_geo g, int T, int D, int PG, int L, int ntx, int nt
         s0[r] = (int)floorf(c.z + fminf(cx0 * c.x, cx1 * c.x) + fminf(cy0 * c.y, cy1 * c.y) - h) - 2;
     }
     __syncthreads();
-    for (int k = tid; k < nd * span; k += nt) {
-        const int r = k / span, col = s0[r] + k % span;
-        sm[k] = col >= 0 && col < g.Wo ? __ldg(sino + (size_t)(i0 + r) * g.Wo + col) : 0.0f;
+    if (dbg & 8) {   /* (the previous staging: an element per thread, a division per element) */
+        for (int k = tid; k < nd * span; k += nt) {
+            const int r = k / span, col = s0[r] + k % span;
+            sm[k] = col >= 0 && col < g.Wo ? __ldg(sino + (size_t)(i0 + r) * g.Wo + col) : 0.0f;
+        }
+    } else if (!(dbg & 1)) {   /* a warp per row, its lanes along the row: no division, coalesced */
+        const int lane = tid & 31, nw = nt >> 5;
+        for (int r = tid >> 5; r < nd; r += nw) {
+            const int c0 = s0[r];
+            const float *src = sino + (size_t)(i0 + r) * g.Wo;
+            float *dst = sm + r * span;
+            if (c0 >= 0 && c0 + span <= g.Wo)
+                for (int c = lane; c < span; c += 32) dst[c] = __ldg(src + c0 + c);
+            else
+                for (int c = lane; c < span; c += 32) {
+                    const int col = c0 + c;
+                    dst[c] = col >= 0 && col < g.Wo ? __ldg(src + col) : 0.0f;
+                }
+        }
     }
     __syncthreads();
     const int ntl = (tx1 - tx0 + 1) * (ty1 - ty0 + 1), NP = (L + 1) / 2, PQ = (NP + HB_J2 - 1) / HB_J2, nout = ntl * PQ;
@@ -195,7 +211,7 @@ __global__ void decim3_k(hbp_geo g, int T, int D, int PG, int L, int ntx, int nt
 #pragma unroll
         for (int m = 0; m < HB_J2; m++) ae[m] = ao[m] = 0;
 
-        for (int r = 0; r < nd; r++) {
+        for (int r = 0; r < ((dbg & 2) ? 0 : nd); r++) {
             const float4 c = c4[r];
             const float b = c.z + cx * c.x + cy * c.y;
             const float *row = sm + r * span - s0[r];
@@ -239,6 +255,7 @@ __global__ void decim3_k(hbp_geo g, int T, int D, int PG, int L, int ntx, int nt
             }
         }
         float *d = dec + ((size_t)(ty * ntx + tx - t0) * PG + a) * L;
+        if ((dbg & 4) && ae[0] != 12345.0f) continue;
 #pragma unroll
         for (int m = 0; m < HB_J2; m++) {
             const int j = 2 * (p0 + m * PQ);
@@ -369,9 +386,11 @@ void hbp_free(hbp *h)
 int hbp_groups(const hbp *h) { return h->D; }
 
 double hbp_ms[2];   /* with hbp_timing set: ms of the decimation and tile kernels (hbpcmp) */
+static int hb_dbg = -1, hb_nt = 256;   /* diagnostics: RECON_HBP_DBG bits (1 no staging, 2 no sums, 4 no writes), RECON_HBP_NT threads */
 int hbp_timing;
 void hbp_run(hbp *h, const float *sino, float *out)
 {
+    if (hb_dbg < 0) hb_dbg = getenv("RECON_HBP_DBG") ? atoi(getenv("RECON_HBP_DBG")) : 0, hb_nt = getenv("RECON_HBP_NT") ? atoi(getenv("RECON_HBP_NT")) : 256;
     const int nt = h->ntx * h->nty;
     cudaEvent_t e[3];
     if (hbp_timing)
@@ -384,10 +403,10 @@ void hbp_run(hbp *h, const float *sino, float *out)
             const int nsx = (h->ntx + HB_ST - 1) / HB_ST, nsy = (n / h->ntx + HB_ST - 1) / HB_ST;
             const dim3 g3 = {(unsigned)(nsx * nsy), (unsigned)h->PG, 1};
             const size_t shm = (size_t)h->D * h->span * 4 + (size_t)h->D * 20;
-            if (h->pairs == 1) decim3_k<2, 0><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
-            else if (h->pairs == 2) decim3_k<2, 1><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
-            else if (h->pairs == 3) decim3_k<4, 0><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
-            else if (h->pairs == 4) decim3_k<4, 1><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
+            if (h->pairs == 1) decim3_k<2, 0><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
+            else if (h->pairs == 2) decim3_k<2, 1><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
+            else if (h->pairs == 3) decim3_k<4, 0><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
+            else if (h->pairs == 4) decim3_k<4, 1><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
             else
             decim2_k<<<g3, 256, (size_t)h->D * h->span * 4 + (size_t)h->D * 20>>>(h->g, h->T, h->D, h->PG, h->L, h->os, h->ntx, h->nty, t0, h->span, sino,
                                                                                 (const float4 *)h->d_cs, h->d_dec, 0);   /* (ffloor is slower here) */

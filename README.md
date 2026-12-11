@@ -46,7 +46,23 @@ pcodec's 2.362 on one file, +0.1 % on others; PHerc0125 2.609 against 2.669. Con
 stream; no HDF5 skeleton (the masters are copied as they are). `upc_read` reads X.h5.pbd where X.h5.upc is absent. `recon pbconv`
 converts a tree, checking every converted file value for value against its source (`--requant K` merges K cells into one: coarser
 steps from a converted tree, for evaluation). PHerc0306B, 128 full slices with `vol`: decode 2072 -> 1003 thread s (the window's
-decode 55.6 -> 19.0 s), box time 160 -> 124 s.
+decode 55.6 -> 19.0 s), box time 160 -> 124 s. `--raw ROOT --step S` codes the raw frames at any step (pcodec's quantiser; at
+the stored step it reproduces the stored cells exactly).
+
+Size against accuracy (PHerc0306B, the 714 projection files of two evaluation regions; split-half S/N of an outer-winding box,
+128 x 512 x 512, relative to 0.25 sigma; the step in noise sigmas of the variance-stabilised domain):
+
+| step | size vs 1 sigma | bits / pixel | S/N 0.03-0.08 cyc/px (tangential / radial) | radial S/N 0.18-0.25 cyc/px |
+|---|---|---|---|---|
+| 0.25 | 178 % | ~4.2 | 1 / 1 | 1 |
+| 0.5 | 138 % | ~3.2 | -0.8 % / -1.0 % | -1.3 % |
+| 1 (stored) | 100 % | 2.34 | -3.2 % / -3.8 % | -6.1 % |
+| 2 | 68 % | ~1.6 | -13 % / -14 % | -21 % |
+| 3 | 53 % | ~1.2 | -25 % / -26 % | -38 % |
+| 4 | 45 % | ~1.05 | -38 % / -38 % | -51 % |
+
+The signal is unchanged at every step (the loss is added noise). An ink model (v8-in) scores every step within +-0.01 AUC: it is
+saturated and does not rank the noise. 0.5 sigma is the step to use for a new ingest; the stored 1 sigma loses 3-7 % of S/N.
 
 ## Pipeline (device path, `--gpu 1`)
 

@@ -26,6 +26,9 @@ int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0
 /* backproject what is queued and copy the box (nz x ny x nx) to the host. 0 ok */
 int gpipe_read(gpipe *g, float *vol);
 void gpipe_free(gpipe *g);
+/* pinned host memory for the rows gpipe_frames uploads (nullptr: none) */
+float *gpipe_host(size_t floats);
+void gpipe_host_free(float *p);
 /* mode 3: the per-slice sinograms of unfiltered -log rows (device, nz x nbin x W; column j of a row is detector column j of the
    stitched detector, every frame of a bin weighted as in mode 1 so the weights of a bin sum to 2 pi / nbin); flushes first. off: device
    offsets (all uoff). The memory stays the pipeline's */

@@ -59,6 +59,36 @@ static void give_acc(roijob *J, int id)
     pthread_mutex_unlock(&J->mu);
 }
 
+/* pinned host rows for the device path, kept for the process (vol's slabs reuse them): npin pairs of pinsz floats, a free list */
+static float **pinbuf;
+static int npin, *pinfree, npinfree;
+static size_t pinsz;
+static pthread_mutex_t pinmu = PTHREAD_MUTEX_INITIALIZER;
+static void pin_pool(int pairs, size_t floats)
+{
+    if (pairs <= npin && floats <= pinsz) return;
+    for (int i = 0; i < 2 * npin; i++) gpipe_host_free(pinbuf[i]);
+    free(pinbuf), free(pinfree);
+    pinbuf = xcalloc((size_t)2 * pairs, sizeof *pinbuf), pinfree = xmalloc(sizeof(int) * pairs), npin = pairs, pinsz = floats, npinfree = 0;
+    for (int i = 0; i < pairs; i++) {
+        if (!(pinbuf[2 * i] = gpipe_host(floats)) || !(pinbuf[2 * i + 1] = gpipe_host(floats))) { npin = i; break; }
+        pinfree[npinfree++] = i;
+    }
+}
+static int pin_take(void)
+{
+    pthread_mutex_lock(&pinmu);
+    const int id = npinfree ? pinfree[--npinfree] : -1;
+    pthread_mutex_unlock(&pinmu);
+    return id;
+}
+static void pin_give(int id)
+{
+    pthread_mutex_lock(&pinmu);
+    pinfree[npinfree++] = id;
+    pthread_mutex_unlock(&pinmu);
+}
+
 static void tick(roijob *J, int st, double *t)
 {
     const double n = now_s();
@@ -104,7 +134,9 @@ static void do_file(void *u, int64_t ji)
     float *acc = J->gpu ? nullptr : take_acc(J, &aid);
     const int Ws = P->Wst;
     float *st[2], *ph[2], *q = xmalloc(sizeof(float) * (size_t)nr * G->Wo), *row = xmalloc(sizeof(float) * (G->Wo + 2));
-    for (int i = 0; i < 2; i++) st[i] = xmalloc(sizeof(float) * (size_t)na * Ws), ph[i] = xmalloc(sizeof(float) * (size_t)nr * Ws);
+    const int pin = J->gpu ? pin_take() : -1;   /* the device path uploads from pinned host rows (a DMA, no staging copy) */
+    for (int i = 0; i < 2; i++)
+        st[i] = pin >= 0 ? pinbuf[2 * pin + i] : xmalloc(sizeof(float) * (size_t)na * Ws), ph[i] = J->gpu ? nullptr : xmalloc(sizeof(float) * (size_t)nr * Ws);
     cf *scr = xmalloc(sizeof(cf) * 2 * G->nfft);
     int pend[2], np_ = 0;
     for (int f = f0; f <= last + 1; f++) {
@@ -148,7 +180,11 @@ static void do_file(void *u, int64_t ji)
     }
     if (!J->gpu) give_acc(J, aid);
     for (int p = 0; p < A->np; p++) free(F[p].f);
-    for (int i = 0; i < 2; i++) free(st[i]), free(ph[i]);
+    for (int i = 0; i < 2; i++) {
+        if (pin < 0) free(st[i]);
+        free(ph[i]);
+    }
+    if (pin >= 0) pin_give(pin);
     free(q), free(row), free(scr);
     const int64_t d = J->done_frames;
     static _Atomic int64_t lastp;
@@ -376,6 +412,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
     upc_io(io0);
     if (bo->gpu) {   /* the device: CUDA_VISIBLE_DEVICES */
         if (!(J.gpu = gpipe_new(P, G, R, S, P->H, bo->batch, bo->bp))) rc = 1;
+        else pin_pool(T, (size_t)P->H * P->Wst);
         J.acc[0] = vol;
         J.nacc = 1;
     } else {

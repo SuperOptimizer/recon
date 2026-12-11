@@ -12,6 +12,7 @@
 #include <string.h>
 
 enum { GP_PLANS = 16 };
+enum { GP_RING = 4 };
 struct gpipe {
     const fbp_geo *G;
     const fbp_roi *R;
@@ -36,8 +37,16 @@ struct gpipe {
     pthread_mutex_t mu;
     double sec;
     /* the run report (obs.h): per stage device ms (upload, phase, filter, sino or direct bp, final) and its floor's bytes, idle gaps */
-    cudaEvent_t ev[5];
-    double ms[5], fbytes[5], fflops[5], last_end, idle, idle_max, final_s;
+    /* overlap: uploads on their own stream into two input buffers (inb), each call's compute on the default stream after its upload;
+       the call returns once its upload is done (the caller's host rows are free), not its compute. A ring of GP_RING calls' events:
+       per call c0..c3 (compute start, after phase, after filter, end) and u0, u1 (upload), harvested GP_RING calls later; that also
+       bounds how far the device lags. Per-frame parameters go up once per batch from two pinned host sets (hset) */
+    cudaStream_t sup;
+    float *inb[2];
+    cudaEvent_t ev[GP_RING][6], evfree[2], evh[2];
+    int freed[2], hset, hused[2];
+    int64_t ncall, nharv;
+    double ms[5], fbytes[5], fflops[5], idle, idle_max, final_s;
     int64_t gaps, qpairs;
     int err;
 };
@@ -330,14 +339,17 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
     g->G = G, g->R = R, g->S = S, g->Ws = P->Wst, g->pm = P->pm, g->ur = P->ur, g->alpha = (float)P->alpha, g->ucoef = (float)P->ucoef;
     g->maxin = maxin, g->cap = cap;
     pthread_mutex_init(&g->mu, nullptr);
-    for (int i = 0; i < 5; i++) cudaEventCreate(&g->ev[i]);
+    for (int r = 0; r < GP_RING; r++)
+        for (int i = 0; i < 6; i++) cudaEventCreate(&g->ev[r][i]);
+    for (int i = 0; i < 2; i++) cudaEventCreate(&g->evfree[i]), cudaEventCreate(&g->evh[i]);
+    cudaStreamCreateWithFlags(&g->sup, cudaStreamNonBlocking);
     g->nx = fft_good(g->Ws + 2 * g->pm);
     const int nymax = fft_good(maxin + 2 * g->pm), N = G->nfft;
     g->px = gfft_new(g->nx), g->pf = gfft_new(N);
     g->slot = (size_t)maxin * G->Wo;
     const size_t nxy = (size_t)nymax * g->nx, nw = (size_t)maxin * g->Ws, vox = (size_t)R->nz * R->ny * R->nx;
     int bad = !g->px || !g->pf || (G->W != g->Ws && fprintf(stderr, "gpipe: filter width %d is not the stitched width %d\n", G->W, g->Ws));
-    bad = bad || ck(cudaMalloc((void **)&g->d_in, sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->d_rin, sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->d_x, sizeof(float2) * nxy), "Paganin") ||
+    bad = bad || ck(cudaMalloc((void **)&g->inb[0], sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->inb[1], sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->d_x, sizeof(float2) * nxy), "Paganin") ||
           ck(cudaMalloc((void **)&g->d_w, sizeof(float2) * (nxy > (size_t)maxin * N ? nxy : (size_t)maxin * N)), "FFT scratch") ||
           ck(cudaMalloc((void **)&g->d_p, sizeof(float2) * nw), "phase") || ck(cudaMalloc((void **)&g->d_t, sizeof(float2) * nw), "unsharp") ||
           ck(cudaMalloc((void **)&g->d_ph, sizeof(float2) * nw), "-log rows") || ck(cudaMalloc((void **)&g->d_z, sizeof(float2) * (size_t)maxin * N), "filter") ||
@@ -350,9 +362,11 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
     if (g->ur) cudaMemcpy(g->d_ukern, P->ukern, sizeof(float) * (2 * g->ur + 1), cudaMemcpyHostToDevice);
     cudaMemcpy(g->d_wh, G->wh, sizeof(float) * G->W, cudaMemcpyHostToDevice);
     cudaMemcpy(g->d_hf, G->hf, sizeof(float) * N, cudaMemcpyHostToDevice);
-    g->h_par = (float4 *)xmalloc(sizeof(float4) * (size_t)R->nz), g->h_ang = (float *)xmalloc(sizeof(float) * 4 * cap);
+    g->d_in = g->inb[0], g->d_rin = g->inb[1];
+    bad = bad || ck(cudaMallocHost((void **)&g->h_par, sizeof(float4) * 2 * (size_t)cap * R->nz), "pinned weights") ||
+          ck(cudaMallocHost((void **)&g->h_ang, sizeof(float) * 2 * 4 * cap), "pinned angles");
     if (G->rowtime != 0) {
-        g->h_fe = (float *)xmalloc(sizeof(float) * cap);
+        bad = bad || ck(cudaMallocHost((void **)&g->h_fe, sizeof(float) * 2 * cap), "pinned row times");
         bad = bad || ck(cudaMalloc((void **)&g->d_fe, sizeof(float) * cap), "row times");
     }
     g->mode = mode;
@@ -386,7 +400,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
             free(one);
         }
         if (!bad) cudaMemcpy(g->d_off, off, sizeof(int) * nbin, cudaMemcpyHostToDevice);
-        g->h_fb = (int *)xmalloc(sizeof(int) * cap);
+        if (!bad && ck(cudaMallocHost((void **)&g->h_fb, sizeof(int) * 2 * cap), "pinned bins")) bad = 1;
         if (!bad) printf("gpipe: %d slices of %d x %d sinogram rows (%.2f GB), %s backprojection%s\n", R->nz, nbin, g->Wsn, ns * 4e-9,
                          mode == 2 ? "two-level" : "direct", mode == 2 ? "" : " from the sinograms");
         if (mode == 2 && !bad) printf("gpipe: two-level: tiles 32, groups of %d angles\n", hbp_groups(g->hb));
@@ -451,18 +465,23 @@ static void flush(gpipe *g)
     if (g->mode) g->fbytes[3] += 16.0 * g->qpairs * g->Wsn;
     else g->fflops[3] += 8.0 * g->qpairs * R->ny * R->nx;
     g->qpairs = 0;
+    const int hs = g->hset, cap = g->cap;
+    cudaMemcpyAsync(g->d_par, g->h_par + (size_t)hs * cap * R->nz, sizeof(float4) * g->n * R->nz, cudaMemcpyHostToDevice, 0);
+    if (g->d_fe) cudaMemcpyAsync(g->d_fe, g->h_fe + (size_t)hs * cap, sizeof(float) * g->n, cudaMemcpyHostToDevice, 0);
     if (g->mode) {
-        cudaMemcpy(g->d_fb, g->h_fb, sizeof(int) * g->n, cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(g->d_fb, g->h_fb + (size_t)hs * cap, sizeof(int) * g->n, cudaMemcpyHostToDevice, 0);
         const dim3 g3 = {(unsigned)((g->Wsn + 255) / 256), (unsigned)R->nz, 1};
         const int st = g->G->split > 1 ? g->G->split : 1;
-        if (g->d_fe) cudaMemcpy(g->d_fe, g->h_fe, sizeof(float) * g->n, cudaMemcpyHostToDevice);
         sino_k<<<g3, 256>>>(g->d_q, g->slot, g->d_par, g->d_fb, g->d_off, g->d_fe, (float)(g->G->rowtime / st), st, g->n, R->nz, g->G->nbin, g->Wsn, g->G->Wo, g->d_sino);
     } else {
-        cudaMemcpy(g->d_ang, g->h_ang, sizeof(float) * 4 * g->n, cudaMemcpyHostToDevice);
-        if (g->d_fe) cudaMemcpy(g->d_fe, g->h_fe, sizeof(float) * g->n, cudaMemcpyHostToDevice);
+        cudaMemcpyAsync(g->d_ang, g->h_ang + (size_t)hs * 4 * cap, sizeof(float) * 4 * g->n, cudaMemcpyHostToDevice, 0);
         bpq_k<<<grd, blk>>>(g->d_q, g->slot, g->d_par, g->d_ang, g->d_fe, (float)(g->G->rowtime * 2 * M_PI / g->G->nbin), g->n, R->nz, R->ny, R->nx, g->G->Wo, g->d_vol);
     }
     g->n = 0;
+    /* the other host set is next: wait for its last copy (two batches back) before writing it */
+    cudaEventRecord(g->evh[hs], 0);
+    g->hused[hs] = 1, g->hset ^= 1;
+    if (g->hused[g->hset]) cudaEventSynchronize(g->evh[g->hset]);
 }
 
 /* queue frame k, whose filtered rows [r0, r0 + nr) are in slot f */
@@ -470,21 +489,37 @@ static void queue(gpipe *g, int f, int k, int r0, int nr)
 {
     const fbp_geo *G = g->G;
     const fbp_roi *R = g->R;
+    const int cap = g->cap;
+    float4 *hp = g->h_par + ((size_t)g->hset * cap + f) * R->nz;
+    float *ha = g->h_ang + (size_t)g->hset * 4 * cap;
     for (int iz = 0; iz < R->nz; iz++) {
         float wgt, fv;
         int iv;
-        g->h_par[iz] = make_float4(0, 0, 0, 0);
+        hp[iz] = make_float4(0, 0, 0, 0);
         if (fbp_slice_w(G, R, g->S, k, iz, &wgt, &iv, &fv) && iv - r0 >= 0 && iv - r0 + 1 < nr)   /* w: the axis shift at this row */
-            g->h_par[iz] = make_float4(wgt, (float)(iv - r0), fv, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1)))), g->qpairs++;
+            hp[iz] = make_float4(wgt, (float)(iv - r0), fv, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1)))), g->qpairs++;
     }
-    cudaMemcpy(g->d_par + (size_t)f * R->nz, g->h_par, sizeof(float4) * R->nz, cudaMemcpyHostToDevice);
-    if (g->h_fb) g->h_fb[f] = G->bin[k];
+    if (g->h_fb) g->h_fb[(size_t)g->hset * cap + f] = G->bin[k];
     const double th = G->th[k], cs = cos(th), sn = sin(th), u0 = G->c + G->uoff;
-    g->h_ang[4 * f] = (float)(u0 + R->x0 * cs + R->y0 * sn), g->h_ang[4 * f + 1] = (float)(R->dx * cs), g->h_ang[4 * f + 2] = (float)(R->dx * sn);
-    g->h_ang[4 * f + 3] = (float)(-R->x0 * sn + R->y0 * cs);
+    ha[4 * f] = (float)(u0 + R->x0 * cs + R->y0 * sn), ha[4 * f + 1] = (float)(R->dx * cs), ha[4 * f + 2] = (float)(R->dx * sn);
+    ha[4 * f + 3] = (float)(-R->x0 * sn + R->y0 * cs);
     if (g->h_fe) {   /* the rolling shutter at row r0: in bins of the split's grid (sinogram modes) or radians (direct) */
         const double e = G->rowtime * (r0 - 0.5 * (G->H - 1));
-        g->h_fe[f] = (float)(g->mode ? e / (G->split > 1 ? G->split : 1) : e * 2 * M_PI / G->nbin);
+        g->h_fe[(size_t)g->hset * cap + f] = (float)(g->mode ? e / (G->split > 1 ? G->split : 1) : e * 2 * M_PI / G->nbin);
+    }
+}
+
+/* the stage times of the call in ring slot s, and the device's idle gap before the next call's compute (next: it exists) */
+static void harvest(gpipe *g, int s, int next)
+{
+    float e;
+    cudaEventSynchronize(g->ev[s][3]);
+    if (cudaEventElapsedTime(&e, g->ev[s][4], g->ev[s][5]) == cudaSuccess) g->ms[0] += e;
+    for (int i = 0; i < 3; i++)
+        if (cudaEventElapsedTime(&e, g->ev[s][i], g->ev[s][i + 1]) == cudaSuccess) g->ms[i + 1] += e;
+    const int t = (s + 1) % GP_RING;
+    if (next && cudaEventSynchronize(g->ev[t][0]) == cudaSuccess && cudaEventElapsedTime(&e, g->ev[s][3], g->ev[t][0]) == cudaSuccess && e > 0) {
+        g->idle += e * 1e-3, g->gaps += e > 5, g->idle_max = e * 1e-3 > g->idle_max ? e * 1e-3 : g->idle_max;
     }
 }
 
@@ -494,53 +529,58 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
     if (nin > g->maxin || nr < 1 || r0 < a0 || r1 > a1) return fprintf(stderr, "gpipe: rows [%d, %d) of [%d, %d) exceed %d\n", r0, r1, a0, a1, g->maxin), -1;
     pthread_mutex_lock(&g->mu);
     const double t0 = now_s();
-    if (g->last_end > 0) {   /* the device idled since the previous call */
-        const double gap = t0 - g->last_end;
-        g->idle += gap, g->gaps += gap > 5e-3, g->idle_max = gap > g->idle_max ? gap : g->idle_max;
-    }
-    const int two = b && kb >= 0;
-    cudaEventRecord(g->ev[0], 0);
-    int bad = upload(g, a, two ? b : nullptr, nin);
-    cudaEventRecord(g->ev[1], 0);
+    const fbp_geo *G = g->G;
+    const int two = b && kb >= 0, s = (int)(g->ncall % GP_RING), rot = G->rot != 0 && nin > 1;
+    int k = (int)(g->ncall & 1);
+    if (g->ncall >= GP_RING) harvest(g, s, 1), g->nharv++;
+    if (rot) cudaDeviceSynchronize(), k = 0;   /* the rotation resamples into the other buffer: no overlap */
+    float *din = g->inb[k];
+    const size_t n = (size_t)nin * g->Ws;
+    if (g->freed[k]) cudaStreamWaitEvent(g->sup, g->evfree[k], 0);   /* the compute that read this buffer last */
+    cudaEventRecord(g->ev[s][4], g->sup);
+    int bad = ck(cudaMemcpyAsync(din, a, sizeof(float) * n, cudaMemcpyHostToDevice, g->sup), "upload") ||
+              (two && ck(cudaMemcpyAsync(din + (size_t)g->maxin * g->Ws, b, sizeof(float) * n, cudaMemcpyHostToDevice, g->sup), "upload"));
+    cudaEventRecord(g->ev[s][5], g->sup);
+    cudaStreamWaitEvent(0, g->ev[s][5], 0);
+    cudaEventRecord(g->ev[s][0], 0);
     if (!bad) {
-        const fbp_geo *G = g->G;
         const int N = G->nfft;
-        if (G->rot != 0 && nin > 1) {   /* both frames, then the input buffers swap */
-            for (int i = 0; i < (b && kb >= 0 ? 2 : 1); i++)
+        g->d_in = din, g->d_rin = g->inb[1 - k];
+        if (rot) {   /* both frames, then the input buffers swap */
+            for (int i = 0; i < (two ? 2 : 1); i++)
                 unrot_k<<<nb((long)nin * g->Ws), 256>>>(g->d_in + (size_t)i * g->maxin * g->Ws, nin, g->Ws, a0, (float)G->rot, (float)G->c,
                                                      0.5f * (G->H - 1), g->d_rin + (size_t)i * g->maxin * g->Ws);
             float *t = g->d_in;
             g->d_in = g->d_rin, g->d_rin = t;
         }
-        phase(g, b && kb >= 0, a0, a1, r0, r1);
-        cudaEventRecord(g->ev[2], 0);
+        phase(g, two, a0, a1, r0, r1);
+        cudaEventRecord(g->ev[s][1], 0);
         zpad_k<<<nb((long)nr * N), 256>>>(g->d_ph, nr, G->W, g->d_wh, G->uoff, N, g->d_z);
         if (g->mode != 3) {   /* mode 3 keeps the -log rows unfiltered */
             gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 0);
             hf_k<<<nb((long)nr * N), 256>>>(g->d_z, nr, N, g->d_hf);
             gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 1);
         }
-        cudaEventRecord(g->ev[3], 0);
+        cudaEventRecord(g->ev[s][2], 0);
         if (g->n + 2 > g->cap) flush(g);
-        const int fa = g->n, fb = kb >= 0 ? g->n + 1 : -1;
+        const int fa = g->n, fb = two ? g->n + 1 : -1;
         split_k<<<nb((long)nr * G->Wo), 256>>>(g->d_z, nr, N, G->Wo, g->d_q + (size_t)fa * g->slot, fb >= 0 ? g->d_q + (size_t)fb * g->slot : nullptr);
         queue(g, fa, ka, r0, nr);
         if (fb >= 0) queue(g, fb, kb, r0, nr);
         g->n += fb >= 0 ? 2 : 1;
         if (g->n + 2 > g->cap) flush(g);
-        cudaEventRecord(g->ev[4], 0);
-        bad = ck(cudaDeviceSynchronize(), "frames");
-        float e;
-        for (int i = 0; i < 4; i++)
-            if (cudaEventElapsedTime(&e, g->ev[i], g->ev[i + 1]) == cudaSuccess) g->ms[i] += e;
         /* the floors' bytes (obs.h): the upload; the Paganin 2-D FFT pair, complex, >= 2 passes each plus the elementwise filter and -log
-           (6 x 8 B a padded pixel); the ramp FFT pair likewise per padded row sample; the sinogram rows' read-modify-write */
+           (6 x 8 B a padded pixel); the ramp FFT pair likewise per padded row sample, and split_k's complex read and two float writes */
         const int ny = fft_good(nin + 2 * g->pm);
         g->fbytes[0] += 4.0 * (two ? 2 : 1) * nin * g->Ws, g->fbytes[1] += 48.0 * ny * g->nx;
-        g->fbytes[2] += (g->mode != 3 ? 48.0 : 16.0) * nr * N;
+        g->fbytes[2] += (g->mode != 3 ? 48.0 : 16.0) * nr * N, g->fbytes[3] += 16.0 * nr * G->Wo;
     }
-    g->last_end = now_s();
-    g->sec += g->last_end - t0;
+    cudaEventRecord(g->evfree[k], 0), g->freed[k] = 1;
+    cudaEventRecord(g->ev[s][3], 0);
+    bad = bad || ck(cudaEventSynchronize(g->ev[s][5]), "upload") || ck(cudaGetLastError(), "frames");   /* the caller's rows are free again */
+    if (rot) bad = bad || ck(cudaDeviceSynchronize(), "frames");
+    g->ncall++;
+    g->sec += now_s() - t0;
     g->err |= bad;
     pthread_mutex_unlock(&g->mu);
     return bad;
@@ -570,6 +610,7 @@ int gpipe_read(gpipe *g, float *vol)
 {
     pthread_mutex_lock(&g->mu);
     flush(g);
+    for (; g->nharv < g->ncall; g->nharv++) harvest(g, (int)(g->nharv % GP_RING), g->nharv + 1 < g->ncall);
     const fbp_roi *R = g->R;
     const double t0 = now_s();
     for (int iz = 0; g->mode && g->mode != 3 && iz < R->nz; iz++) {
@@ -675,17 +716,29 @@ float *gpipe_sinograms(gpipe *g, int *nbin, int *W, const int **off)
     return g->d_sino;
 }
 
+float *gpipe_host(size_t floats)
+{
+    void *p = nullptr;
+    return cudaMallocHost(&p, sizeof(float) * floats) == cudaSuccess ? (float *)p : nullptr;
+}
+void gpipe_host_free(float *p) { cudaFreeHost(p); }
+
 void gpipe_free(gpipe *g)
 {
     if (!g) return;
     gfft_free(g->px), gfft_free(g->pf);
     for (int i = 0; i < g->nplan; i++) gfft_free(g->pyp[i]);
-    float *f[] = {g->d_in, g->d_rin, g->d_ukern, g->d_wh, g->d_hf, g->d_q, g->d_ang, g->d_vol, g->d_fe};
+    float *f[] = {g->inb[0], g->inb[1], g->d_ukern, g->d_wh, g->d_hf, g->d_q, g->d_ang, g->d_vol, g->d_fe};
     for (size_t i = 0; i < sizeof f / sizeof *f; i++) cudaFree(f[i]);
     float2 *c[] = {g->d_x, g->d_w, g->d_p, g->d_t, g->d_ph, g->d_z};
     for (size_t i = 0; i < sizeof c / sizeof *c; i++) cudaFree(c[i]);
-    cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb), free(g->h_fb);
-    free(g->h_par), free(g->h_ang), free(g->h_fe), free(g);
+    cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb);
+    cudaFreeHost(g->h_fb), cudaFreeHost(g->h_par), cudaFreeHost(g->h_ang), cudaFreeHost(g->h_fe);
+    for (int r = 0; r < GP_RING; r++)
+        for (int i = 0; i < 6; i++) cudaEventDestroy(g->ev[r][i]);
+    for (int i = 0; i < 2; i++) cudaEventDestroy(g->evfree[i]), cudaEventDestroy(g->evh[i]);
+    if (g->sup) cudaStreamDestroy(g->sup);
+    free(g);
 }
 
 /* against the CPU path: prep_phase alone, then phase + filter + backprojection of a small static scan into a box */

@@ -50,21 +50,26 @@ steps from a converted tree, for evaluation). PHerc0306B, 128 full slices with `
 decode 55.6 -> 19.0 s), box time 160 -> 124 s. `--raw ROOT --step S` codes the raw frames at any step (pcodec's quantiser; at
 the stored step it reproduces the stored cells exactly).
 
-Size against accuracy (PHerc0306B, the 714 projection files of two evaluation regions; split-half S/N of a box at r 3450 px,
-128 x 512 x 512 (it lies on the sample holder's wall, not on papyrus: see Tools), relative to 0.25 sigma; the step in noise sigmas of the variance-stabilised domain):
+Size against accuracy (PHerc0306B, the 692 projection files the two evaluation boxes need; split halves of the outer papyrus box,
+r 2640, 128 x 512 x 512 at Z0 -7064 (the z range the evaluation trees cover), and of the ink box, r 1430; S/N relative to 0.25 sigma;
+the step in noise sigmas of the variance-stabilised domain; 3-D S/N in shells of 0.05-0.10 and 0.15-0.20 cyc/px, radial in-plane
+0.18-0.25 cyc/px; dice: the winding surface model's split-half sheet agreement on the ink box, paired against 0.25 sigma):
 
-| step | size vs 1 sigma | bits / pixel | S/N 0.03-0.08 cyc/px (tangential / radial) | radial S/N 0.18-0.25 cyc/px |
-|---|---|---|---|---|
-| 0.25 | 178 % | ~4.2 | 1 / 1 | 1 |
-| 0.5 | 138 % | ~3.2 | -0.8 % / -1.0 % | -1.3 % |
-| 1 (stored) | 100 % | 2.34 | -3.2 % / -3.8 % | -6.1 % |
-| 2 | 68 % | ~1.6 | -13 % / -14 % | -21 % |
-| 3 | 53 % | ~1.2 | -25 % / -26 % | -38 % |
-| 4 | 45 % | ~1.05 | -38 % / -38 % | -51 % |
+| step | size vs 1 sigma | bits / pixel | outer 3-D S/N | outer radial 0.18-0.25 | ink 3-D S/N | ink radial 0.18-0.25 | dice |
+|---|---|---|---|---|---|---|---|
+| 0.25 | 178 % (115.6 GB) | ~4.2 | 1 / 1 | 1 | 1 / 1 | 1 | 0.9712 |
+| 0.5 | 138 % (89.8 GB) | ~3.2 | -0.6 % / -0.7 % | -1.3 % | -0.5 % / -0.9 % | -1.0 % | -0.0003 |
+| 1 (stored) | 100 % (65.1 GB) | 2.34 | -3.5 % / -3.6 % | -6.4 % | -3.1 % / -4.2 % | -4.6 % | -0.0004 |
+| 2 | 68 % (44.0 GB) | ~1.6 | -13 % / -14 % | -22 % | -13 % / -15 % | -17 % | -0.0014 |
+| 3 | 53 % | ~1.2 | (holder box: -25 % / -26 % tangential / radial at 0.03-0.08, -38 % radial at 0.18-0.25) | | | | |
+| 4 | 45 % | ~1.05 | (holder box: -38 % / -38 %, -51 %) | | | | |
 
-The signal is unchanged at every step (the loss is added noise). An ink model (v8-in) scores every step within +-0.01 AUC: it is
-saturated and does not rank the noise. New ingests use 0.5 sigma (the default of `pbconv --raw`; user decision, 2026-12-11): -1 % of
-S/N for +38 % of storage against 1 sigma. Trees already stored at 1 sigma stay as they are (they lose 3-7 % of S/N).
+The papyrus curve matches the one first measured on the sample holder's wall (r 3450: 0.5 sigma -0.8 % to -1.6 %, 1 sigma -3.1 % to
+-7.1 %). The signal is unchanged at every step (the loss is added noise). An ink model (v8-in) scores 0.25, 0.5, 1 and 2 sigma within
++-0.0011 AUC of each other on the ink box (all CIs include 0): it is saturated and does not rank the noise; the winding model's sheet
+agreement moves only from 2 sigma. New ingests use 0.5 sigma (the default of `pbconv --raw`; user decision, 2026-12-11, confirmed on
+papyrus): -0.5 to -1.3 % of S/N for +38 % of storage against 1 sigma, where 0.25 sigma would buy back that last 1 % for +29 % more.
+Trees already stored at 1 sigma stay as they are (they lose 3-6 % of S/N).
 
 ## Pipeline (device path, `--gpu 1`)
 
@@ -83,8 +88,11 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   plus `row_time` x (row - middle) frames. Measured by `recon geom` from turn pairs (PHerc0306B -5.75e-4, PHerc0125 -5.67e-4 frames per
   row; 0306B's storage-ring injection dips give -5.35e-4 independently) and read from the calib line `row_time` (or `--row-time`).
   The sinogram modes put each row between its two nearest angular bins and widen `--theta` to cover that split (sqrt(W^2 + 2));
-  `--bp 0` moves each sample exactly. PHerc0306B box at r 3450 px (the sample holder's wall): tangential split-half S/N +7.5 % at 0.08-0.13 cyc/px,
-  noise -6 %; ink box 2 AUC +0.005 (95 % CI +0.001..+0.010), box 1 unchanged
+  `--bp 0` moves each sample exactly. The gain grows with the radius (the angular error moves a voxel by r x angle). Outer papyrus
+  box (r 2640) against `--row-time 0`: tangential split-half S/N +6 % at 0.08-0.13 cyc/px and +28 % at 0.13-0.18, 3-D S/N +21 % at
+  0.15-0.20, noise -8 %, the winding model's split-half dice +0.0019 +- 0.0004 and phase error -0.0022 +- 0.0006 (9 cubes). Ink box
+  (r 1430): S/N within +-3 %, noise -1 %, winding and v8-in unchanged (AUC -0.0004, 95 % CI -0.0023..+0.0014). First measured on the
+  holder's wall at r 3450: tangential S/N +7.5 % at 0.08-0.13, noise -6 %
 - `--norm 1`: per-frame and per-row beam normalisation (storage-ring decay and refills; flats exist only at the start and end)
 - ring removal: each part's fixed-pattern column offsets, measured once per scan with `recon stripes --out <cache>/stripes.txt`,
   removed from the flat-fielded projections (on by default when that file exists; `--destripe none` turns it off)
@@ -149,8 +157,8 @@ the convention of the machine they were written on; change or remove that if you
 
 Evaluation boxes (PHerc0306B): the ink box (First Letters, r 1430 px) and an outer papyrus box (x0 -2350, y0 1350, Z0 -7096, 192 x
 512 x 512, r 2640: the outer wraps and the scroll's edge). The box at x0 -3600, y0 600 (r 3450) used before 2026-12-11 for the codec
-curve, the row time and the villa A/B tests lies on the sample holder's wall: those comparisons hold for a homogeneous material at
-that radius, not for papyrus.
+curve, the row time and the villa A/B tests lies on the sample holder's wall; the codec curve and the row time were measured again on
+the papyrus boxes (above) and hold there.
 
 `tools/ultra-*.diff` are changes recon needed in ultra; both are merged there and in `src/ultra`.
 

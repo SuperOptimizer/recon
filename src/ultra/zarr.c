@@ -1338,13 +1338,16 @@ static int vc_check(const char *root, int i, const char *cache, int64_t cap) { r
 
 int test_zarr_volcomp(void)
 {
-    if (access("/vesuvius/nas/volcomp/" VC343, F_OK)) {
-        printf("  skip: /vesuvius/nas/volcomp/%s absent\n", VC343);
+    const char *vd = getenv("RECON_VOLCOMP_DIR");   /* a local copy of the volcomp test volumes; unset: skip */
+    char vp[1024];
+    snprintf(vp, sizeof vp, "%s/%s", vd ? vd : "", VC343);
+    if (!vd || !*vd || access(vp, F_OK)) {
+        printf("  skip: RECON_VOLCOMP_DIR unset or without %s\n", VC343);
         return ULTRA_SKIP;
     }
-    for (int i = 0; i < 4; i++) CHECK(!vc_check("/vesuvius/nas/volcomp", i, nullptr, 0));
+    for (int i = 0; i < 4; i++) CHECK(!vc_check(vd, i, nullptr, 0));
     zarr_cache_cap(0);   /* nothing decoded whole above may serve the partial reads */
-    for (int i = 0; i < 4; i++) CHECK(!vc_check2("/vesuvius/nas/volcomp", i, nullptr, 0, 1));
+    for (int i = 0; i < 4; i++) CHECK(!vc_check2(vd, i, nullptr, 0, 1));
     zarr_cache_cap((int64_t)2 << 30);
     return 0;
 }

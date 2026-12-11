@@ -37,7 +37,7 @@ static long v1_cpus(const char *dir)
 
 /* Worker threads: the CPUs this process may really use, the smallest of the affinity mask, the cgroup v2 cpu.max quota of this
    cgroup and each ancestor (rounded up), and the cgroup v1 cfs quota; at least 1. sysconf(_SC_NPROCESSORS_ONLN) counts the host:
-   256 on a RunPod pod whose cgroup allows 6.8 CPUs (2026-12-01). */
+   256 on a cloud container whose cgroup allows 6.8 CPUs (2026-12-01). */
 int ultra_threads(void)
 {
     static _Atomic int memo;

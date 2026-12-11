@@ -4,6 +4,7 @@
    "hcrc <8 hex digits>": CRC-32 of the text before that line and of the bytes from the skeleton length through the stream length. */
 #include "upc.h"
 #include "pcodec.h"
+#include "pband.h"   /* recon: the pband container (PBC1), read through the same calls */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +20,7 @@ static int container_ok(const uint8_t *c, size_t n)
 
 int upc_field(const uint8_t *c, size_t n, const char *key, char *out, size_t cap)
 {
-    if (n < 8 || memcmp(c, "UPF1", 4)) return -1;
+    if (n < 8 || (memcmp(c, "UPF1", 4) && memcmp(c, "PBC1", 4))) return -1;   /* recon: PBC1 carries the same text header */
     uint32_t tl;
     memcpy(&tl, c + 4, 4);
     if (tl > n - 8) return -1;
@@ -107,9 +108,33 @@ int upc_hcrc(const uint8_t *c, size_t n)
    CRC and each decoded frame's CRC. A container from before the header CRC has only the whole-container CRC, a second pass over the file:
    checked on a whole decode (measured on a 97.6 MB PHerc0306B container: 0.6 % of the decode), not on a band or a frame prefix (3.7 % of a
    64-row band); `ultra unproj --check 1` verifies such a container whole. */
+/* recon's pband container: "PBC1" | u32 text length | text header (the .upc's, without its hcrc line, plus "codec pband") | pband
+   stream (pband.h: its own header CRC and a CRC per band) */
+static int pbc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
+{
+    uint32_t tl;
+    memcpy(&tl, c + 4, 4);
+    if (tl > n - 8) return -1;
+    const uint8_t *s = c + 8 + tl;
+    const size_t sl = n - 8 - tl;
+    int H, W, nn, B;
+    if (pb_info(s, sl, &H, &W, &nn, &B)) return -1;
+    if (upto <= 0 || upto > nn) upto = nn;
+    const int band = r1 > r0;
+    if (band && (r0 < 0 || r1 > H)) return -1;
+    const int rows = band ? r1 - r0 : H;
+    F->f = malloc((size_t)upto * rows * W * sizeof(float));
+    if (!F->f || pb_decode(s, sl, upto, band ? r0 : 0, band ? r1 : H, F->f, nullptr)) return free(F->f), F->f = nullptr, -1;
+    float step;
+    memcpy(&step, s + 24, 4);
+    F->n = upto, F->H = rows, F->W = W, F->step = step, F->Hfull = H;
+    return 0;
+}
+
 int upc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
 {
     memset(F, 0, sizeof *F);
+    if (n >= 8 && !memcmp(c, "PBC1", 4)) return pbc_decode(c, n, F, upto, r0, r1);
     uint32_t tl, nf;
     uint64_t el;
     size_t pel, p;
@@ -149,6 +174,12 @@ int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
 {
     size_t n;
     uint8_t *c = load(path, &n);
+    const size_t pl = strlen(path);
+    if (!c && pl > 4 && pl < 4096 && !strcmp(path + pl - 4, ".upc")) {   /* recon: a converted tree holds X.h5.pbd for X.h5.upc */
+        char alt[4096];
+        memcpy(alt, path, pl - 4), memcpy(alt + pl - 4, ".pbd", 5);
+        c = load(alt, &n);
+    }
     if (!c) return memset(F, 0, sizeof *F), -1;
     const int rc = upc_decode(c, n, F, upto, r0, r1);
     free(c);
@@ -165,12 +196,13 @@ static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t
 /* A real container from before the header CRC (decodes, upc_hcrc 0) and the same rewritten with one: decodes to the same floats, and a
    flipped bit in the text header, the skeleton or the frame tables is refused (in the old form only by a whole decode). Prints the decode times (full and a 64-row band) with and
    without the header check and what a whole-container CRC pass would cost. */
-#define UPC_SAMPLE "/data/recon-upc-cache/~home~forrest~nas~ultra-proj~PHerc0306B~HA~SCROLLS_TA_HEL_4.320um_1.0m_116keV_binmean_2_PHerc0306B_HA_0001~scan0005~det3_0654.h5.upc"
+/* the sample container: RECON_UPC_SAMPLE (a pre-CRC .h5.upc projection container); unset: the test skips */
 int test_upc_hcrc(void)
 {
     size_t n;
-    uint8_t *c = load(UPC_SAMPLE, &n);
-    if (!c) { printf("  skip: %s absent\n", UPC_SAMPLE); return ULTRA_SKIP; }
+    const char *sample = getenv("RECON_UPC_SAMPLE");
+    uint8_t *c = sample && *sample ? load(sample, &n) : nullptr;
+    if (!c) { printf("  skip: RECON_UPC_SAMPLE unset or unreadable\n"); return ULTRA_SKIP; }
     uint32_t tl, nf, tl2, v;
     size_t pel, ps;
     int bad = layout(c, n, &tl, &nf, &pel, &ps) || upc_hcrc(c, n) != 0;

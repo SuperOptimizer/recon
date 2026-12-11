@@ -28,9 +28,25 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 | `recon flatchk --scroll DIR --calib calib.txt` | flat-field quality in the air columns along the helix (beam decay, refills, vertical-profile drift) |
 | `recon roi --scroll DIR --calib calib.txt --out box.f32 --z0 Z --nz N [--x0 --y0 --nx --ny] --gpu 1` | a box of slices (float32, 1/cm) |
 | `recon vol ... --out X.zarr [--slab 32] [--minutes M]` | a volume or box as an 8-bit zarr, slab by slab, resumable |
-| `recon bpbench`, `recon hbpcmp`, `recon decbench` | backprojection and decode benchmarks |
+| `recon need --scroll DIR --calib calib.txt --z0 Z --nz N` | the container files a box reads, and every dark and flat file |
+| `recon pbconv --scroll DIR --out DIR [--band 32] [--list FILE]` | the scroll's projection tree in recon's own codec (pband, below); point `--scroll` at the new tree |
+| `recon bpbench`, `recon hbpcmp`, `recon decbench`, `recon pbtest`, `recon pbbench` | backprojection, decode and codec benchmarks |
 
 `--scroll DIR` is a scroll's projection directory as `ultra proj` writes it (one sub-directory per acquisition part, e.g. `HA`, `TA`).
+
+## Projection codec (pband)
+
+`src/pband.c`: the stored projections are pcodec cells (ultra's ingest kept them at a step of 1 noise sigma in the variance-stabilised
+domain, not the raw u16). pband codes the same cells losslessly (every value decodes to the stored float), cut into independent bands
+of 32 rows: a box decodes only the bands its rows reach, so a band costs in proportion to its rows (a 64-row band: 0.46-0.70 ns per
+pixel of the whole frame wherever it sits, against 0.7-6.0 ns with pcodec, whose rows chain to the top of the frame). Per band: MED
+on frame 0, then a least-squares predictor over 12 causal taps of the frame and the two before (weights per band), 56 residual tokens
+coded with 4-way interleaved rANS under 16 residual contexts, one table per context per band. Size: PHerc0306B 2.342 bpp against
+pcodec's 2.362 on one file, +0.1 % on others; PHerc0125 2.609 against 2.669. Containers (PBC1): the .upc's text header and the pband
+stream; no HDF5 skeleton (the masters are copied as they are). `upc_read` reads X.h5.pbd where X.h5.upc is absent. `recon pbconv`
+converts a tree, checking every converted file value for value against its source (`--requant K` merges K cells into one: coarser
+steps from a converted tree, for evaluation). PHerc0306B, 128 full slices with `vol`: decode 2072 -> 1003 thread s (the window's
+decode 55.6 -> 19.0 s), box time 160 -> 124 s.
 
 ## Pipeline (device path, `--gpu 1`)
 

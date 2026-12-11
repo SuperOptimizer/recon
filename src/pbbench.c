@@ -83,10 +83,11 @@ static void taps(const uint16_t *Q, size_t P, size_t i, int W, double *t)
 
 static int cmd_pbbench(int argc, char **argv)
 {
-    static const char *const known[] = {"file", "band", "frames", nullptr};
+    static const char *const known[] = {"file", "band", "frames", "ctx", nullptr};
     const opts o = {argc, argv, known};
     const char *fn = opt_s(&o, "file", nullptr);
-    if (opt_check(&o, "--file X.h5.upc [--band 32] [--frames 100]") || !fn) return 2;
+    if (opt_check(&o, "--file X.h5.upc [--band 32] [--frames 100] [--ctx 0|1]") || !fn) return 2;
+    const int cup = (int)opt_i(&o, "ctx", 0);   /* 1: the context from the row above only (|r_NW| + 2 |r_N| + |r_NE| + |r_NN|) / 2 */
     size_t n;
     uint8_t *c = read_all(fn, &n);
     if (!c) return fprintf(stderr, "pbbench: cannot read %s\n", fn), 1;
@@ -123,7 +124,7 @@ static int cmd_pbbench(int argc, char **argv)
        4 the same without W and WW (a whole row predicts at once: SIMD); 5 the 12 taps + SW SE NE of frame - 1, W E N S of frame - 2 */
     enum { NP = 6 };
     hist *h = xcalloc(NP, sizeof(hist));
-    int32_t *res = xmalloc(sizeof(int32_t) * (size_t)(W + 4) * 2 * NP);
+    int32_t *res = xmalloc(sizeof(int32_t) * (size_t)(W + 4) * 3 * NP);
     for (int b0 = 0; b0 < H; b0 += B) {
         const int b1 = b0 + B < H ? b0 + B : H;
         /* least squares fit for this band */
@@ -152,7 +153,7 @@ static int cmd_pbbench(int argc, char **argv)
         }
         for (int f = 0; f < N; f++) {
             const uint16_t *Q = q + (size_t)f * P, *Q1 = f ? Q - P : nullptr, *Q2 = f > 1 ? Q - 2 * P : nullptr;
-            memset(res, 0, sizeof(int32_t) * (size_t)(W + 4) * 2 * NP);
+            memset(res, 0, sizeof(int32_t) * (size_t)(W + 4) * 3 * NP);
             for (int y = b0; y < b1; y++) {
                 const int yy = y - b0;
                 for (int x = 0; x < W; x++) {
@@ -179,9 +180,11 @@ static int cmd_pbbench(int argc, char **argv)
                         }
                     } else pr[0] = pr[2] = pr[3] = pr[4] = pr[5] = pr[1] = med(cW, cN, cNW);
                     for (int p = 0; p < NP; p++) {
-                        int32_t *ra = res + (size_t)p * 2 * (W + 4) + 2, *rc = ra + (yy & 1) * (W + 4), *ru = ra + (~yy & 1) * (W + 4);
+                        int32_t *ra = res + (size_t)p * 3 * (W + 4) + 2, *rc = ra + (yy % 3) * (W + 4), *ru = ra + ((yy + 2) % 3) * (W + 4),
+                                *ruu = ra + ((yy + 1) % 3) * (W + 4);
                         const int32_t r = (int32_t)Q[i] - pr[p];
-                        const int ctx = ctx_of(abs(x ? rc[x - 1] : 0) + abs(yy ? ru[x] : 0) + ((abs(yy ? ru[x - 1] : 0) + abs(yy ? ru[x + 1] : 0)) >> 1));
+                        const int ctx = cup ? ctx_of((abs(yy ? ru[x - 1] : 0) + 2 * abs(yy ? ru[x] : 0) + abs(yy ? ru[x + 1] : 0) + abs(yy > 1 ? ruu[x] : 0)) >> 1)
+                                            : ctx_of(abs(x ? rc[x - 1] : 0) + abs(yy ? ru[x] : 0) + ((abs(yy ? ru[x - 1] : 0) + abs(yy ? ru[x + 1] : 0)) >> 1));
                         hadd(&h[p], ctx, r);
                         rc[x] = r;
                     }
@@ -195,3 +198,81 @@ static int cmd_pbbench(int argc, char **argv)
     return 0;
 }
 RECON_CMD(pbbench, cmd_pbbench, "the band codec's design numbers on one container: pbbench --file X.h5.upc [--band 32] [--frames 100]");
+
+#include "pband.h"
+/* recon pbtest: a pcodec container through pband: cells exact, values equal, ratio, speeds (whole and row bands) */
+static int cmd_pbtest(int argc, char **argv)
+{
+    static const char *const known[] = {"file", "band", "frames", nullptr};
+    const opts o = {argc, argv, known};
+    const char *fn = opt_s(&o, "file", nullptr);
+    if (opt_check(&o, "--file X.h5.upc [--band 32] [--frames 100]") || !fn) return 2;
+    size_t n;
+    uint8_t *c = read_all(fn, &n);
+    if (!c) return fprintf(stderr, "pbtest: cannot read %s\n", fn), 1;
+    upc_frames F = {0};
+    double t = now_s();
+    if (upc_decode(c, n, &F, (int)opt_i(&o, "frames", 0), 0, 0)) return fprintf(stderr, "pbtest: corrupt\n"), 1;
+    const double tu = now_s() - t;
+    const uint8_t *s = nullptr;
+    for (size_t i = 0; i + 8 < n && !s; i++)
+        if (!memcmp(c + i, "UPC1\x01\x01", 6)) s = c + i;
+    if (!s) return fprintf(stderr, "pbtest: no lossy pcodec stream\n"), 1;
+    uint32_t ncell;
+    memcpy(&ncell, s + 8 + 12 + 16 + 156, 4);
+    const float *cell = (const float *)(s + 8 + 12 + 16 + 156 + 4);
+    pb_model m;
+    memcpy(&m, s + 20, sizeof m);
+    const int H = F.H, W = F.W, N = F.n;
+    const size_t P = (size_t)H * W, np = P * N;
+    uint16_t *q = xmalloc(sizeof(uint16_t) * np);
+    for (size_t i = 0; i < np; i++) {
+        uint32_t lo = 0, hi = ncell - 1;
+        while (lo < hi) {
+            const uint32_t mm = (lo + hi) / 2;
+            if (cell[mm] < F.f[i]) lo = mm + 1;
+            else hi = mm;
+        }
+        if (cell[lo] != F.f[i]) return fprintf(stderr, "pbtest: value off the cell table\n"), 1;
+        q[i] = (uint16_t)lo;
+    }
+    const int B = (int)opt_i(&o, "band", 32);
+    size_t len;
+    t = now_s();
+    uint8_t *e = pb_encode(q, N, H, W, B, cell, (int)ncell, &m, &len);
+    const double te = now_s() - t;
+    if (!e) return fprintf(stderr, "pbtest: encode failed\n"), 1;
+    uint16_t *d = xmalloc(sizeof(uint16_t) * np);
+    float *df = xmalloc(sizeof(float) * np);
+    int rc = 0;
+    double td = 1e30, tu2 = 1e30;
+    for (int r = 0; r < 3; r++) {   /* best of 3, the two decoders alternating */
+        t = now_s();
+        rc |= pb_decode(e, len, 0, 0, 0, df, nullptr);
+        td = fmin(td, now_s() - t);
+        upc_frames G = {0};
+        t = now_s();
+        rc |= upc_decode(c, n, &G, (int)opt_i(&o, "frames", 0), 0, 0);
+        tu2 = fmin(tu2, now_s() - t);
+        free(G.f);
+    }
+    rc |= pb_decode(e, len, 0, 0, 0, nullptr, d);
+    size_t dq = 0, dv = 0;
+    for (size_t i = 0; i < np; i++) dq += d[i] != q[i], dv += df[i] != F.f[i];
+    printf("pbtest: %d frames of %d x %d, band %d: %.4f bpp (pcodec container %.4f); cells differing %zu, values differing %zu%s\n", N, H, W, B,
+           8.0 * len / np, 8.0 * n / np, dq, dv, rc ? " DECODE ERROR" : "");
+    printf("pbtest: encode %.2f s (%.1f ns/px, one thread); decode %.3f s (%.2f ns/px; pcodec %.2f ns/px)\n", te, te / np * 1e9, td, td / np * 1e9, fmin(tu, tu2) / np * 1e9);
+    const int r0s[3] = {0, H / 2 - 32, H - 64};
+    for (int k = 0; k < 3; k++) {
+        t = now_s();
+        rc |= pb_decode(e, len, 0, r0s[k], r0s[k] + 64, df, nullptr);
+        const double tb = now_s() - t;
+        size_t bd = 0;
+        for (int f = 0; f < N; f++)
+            for (size_t i = 0; i < (size_t)64 * W; i++) bd += df[(size_t)f * 64 * W + i] != F.f[(size_t)f * P + (size_t)r0s[k] * W + i];
+        printf("pbtest: rows %d..%d: %.3f s (%.2f ns per pixel of full frames), values differing %zu\n", r0s[k], r0s[k] + 64, tb, tb / np * 1e9, bd);
+    }
+    free(e), free(d), free(df), free(q), free(F.f), free(c);
+    return rc != 0;
+}
+RECON_CMD(pbtest, cmd_pbtest, "a pcodec container through the pband codec (identity, ratio, speed): pbtest --file X.h5.upc [--band 32] [--frames 100]");

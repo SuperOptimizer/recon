@@ -30,6 +30,7 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 | `recon vol ... --out X.zarr [--slab 32] [--minutes M]` | a volume or box as an 8-bit zarr, slab by slab, resumable |
 | `recon need --scroll DIR --calib calib.txt --z0 Z --nz N` | the container files a box reads, and every dark and flat file |
 | `recon pbconv --scroll DIR --out DIR [--band 32] [--list FILE]` | the scroll's projection tree in recon's own codec (pband, below); point `--scroll` at the new tree |
+| `recon pbconv --scroll DIR --out DIR --raw ROOT [--step 0.5]` | ingest: pband containers from the raw detector frames at a step of 0.5 noise sigma (the default for every new ingest) |
 | `recon bpbench`, `recon hbpcmp`, `recon decbench`, `recon pbtest`, `recon pbbench` | backprojection, decode and codec benchmarks |
 
 `--scroll DIR` is a scroll's projection directory as `ultra proj` writes it (one sub-directory per acquisition part, e.g. `HA`, `TA`).
@@ -62,7 +63,8 @@ Size against accuracy (PHerc0306B, the 714 projection files of two evaluation re
 | 4 | 45 % | ~1.05 | -38 % / -38 % | -51 % |
 
 The signal is unchanged at every step (the loss is added noise). An ink model (v8-in) scores every step within +-0.01 AUC: it is
-saturated and does not rank the noise. 0.5 sigma is the step to use for a new ingest; the stored 1 sigma loses 3-7 % of S/N.
+saturated and does not rank the noise. New ingests use 0.5 sigma (the default of `pbconv --raw`; user decision, 2026-12-11): -1 % of
+S/N for +38 % of storage against 1 sigma. Trees already stored at 1 sigma stay as they are (they lose 3-7 % of S/N).
 
 ## Pipeline (device path, `--gpu 1`)
 

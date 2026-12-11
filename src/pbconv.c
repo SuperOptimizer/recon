@@ -224,7 +224,7 @@ static int cmd_pbconv(int argc, char **argv)
     static const char *const known[] = {"scroll", "out", "band", "only", "list", "requant", "raw", "step", nullptr};
     const opts o = {argc, argv, known};
     const char *src = opt_s(&o, "scroll", nullptr), *dst = opt_s(&o, "out", nullptr), *only = opt_s(&o, "only", nullptr);
-    if (opt_check(&o, "--scroll DIR --out DIR [--band 32] [--only SUBSTRING] [--list FILE] [--requant K | --raw ROOT --step S]") || !src || !dst) return 2;
+    if (opt_check(&o, "--scroll DIR --out DIR [--band 32] [--only SUBSTRING] [--list FILE] [--requant K | --raw ROOT [--step 0.5]]") || !src || !dst) return 2;
     const char *lf = opt_s(&o, "list", nullptr);
     srclen = strlen(src);
     while (srclen > 1 && src[srclen - 1] == '/') srclen--;
@@ -253,7 +253,7 @@ static int cmd_pbconv(int argc, char **argv)
         nfiles = k, free(L);
     }
     job J = {.dst = dst, .B = (int)opt_i(&o, "band", 32), .k = (int)opt_i(&o, "requant", 1), .t0 = now_s()};
-    J.raw = opt_s(&o, "raw", nullptr), J.step = (float)opt_f(&o, "step", 1.0);
+    J.raw = opt_s(&o, "raw", nullptr), J.step = (float)opt_f(&o, "step", 0.5);   /* new ingests at 0.5 sigma (README: -1 % S/N against near-lossless, the stored 1 sigma -3..-7 %) */
     if (J.raw && (J.k > 1 || !(J.step > 0))) return fprintf(stderr, "pbconv: --raw takes --step S > 0 and no --requant\n"), 2;
     if (J.k < 1) return fprintf(stderr, "pbconv: --requant K needs K >= 1\n"), 2;
     printf("pbconv: %zu files from %s into %s, bands of %d rows\n", nfiles, src, dst, J.B);

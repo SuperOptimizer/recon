@@ -126,6 +126,10 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   Paganin filter sees the window's band instead of the slab's; nothing differs by more); runs repeat bit for bit. PHerc0306B, 128
   full slices, RTX 5060 Ti on a loaded host: first pass 32-44 s, slabs 6.0-6.6 s each (backprojection 4.9 s), ~90 s a window
   against 153 s with `--super 0` (~3.1 h a full volume, was ~5.3 h on the same host load)
+- `vol --prefetch 1` (the default with `--super`): after a window's first pass, the next window's frames are decoded into RAM on
+  their own threads while this window's slabs run on the device (when they fit in the RAM then available less 16 GB), and the next
+  first pass reads them instead of decoding. Two windows over 128 slices of PHerc0306B (`--window 50`: 80 + 48 slices): the second
+  first pass 40.6 -> 17.0 s (its decode, 31.4 s, done during the slabs); output identical
 - flat field, destriping, beam normalisation and stitching run on the device when the parts have no shear or row offset and the
   glare correction is off (`RECON_GPU_PREP=0`: on the host): the raw parts are uploaded from pinned buffers and the stitched rows
   go straight to phase retrieval. 32 x 1024^2 box of PHerc0306B: host prep 139 thread s -> 7, first pass 15.1 -> 10.7 s, upload

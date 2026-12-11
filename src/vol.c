@@ -97,14 +97,61 @@ static int wstart(wjob *w, zarr *Z, const char *list, const uint8_t *u, int ny, 
 
 /* the super-slab window's most slices: past ~128 the Paganin margins' share is small (58 rows of 186) and the window's memory large */
 enum { SUPER_MAX = 128 };
+/* the next window's frames decoded on their own thread while this window's slabs run on the device (vol --super's prefetch) */
+typedef struct {
+    pthread_t th;
+    int on;
+    const rctx *X;
+    const fbp_geo *G;
+    fbp_roi W;
+    fcache *fc;
+    obs o;
+    double sec;
+} pfjob;
+static void *pfrun(void *p)
+{
+    pfjob *f = p;
+    const double t = now_s();
+    f->o = (obs){0};
+    f->fc = rctx_fcache(f->X, f->G, &f->W, &f->o);
+    f->sec = now_s() - t;
+    return nullptr;
+}
+static double mem_avail(void)   /* bytes */
+{
+    FILE *mf = fopen("/proc/meminfo", "r");
+    char ln[256];
+    double kb = 0;
+    while (mf && fgets(ln, sizeof ln, mf))
+        if (sscanf(ln, "MemAvailable: %lf", &kb) == 1) break;
+    if (mf) fclose(mf);
+    return kb * 1024;
+}
+/* the super-slab window at slice z: the most slabs (up to SUPER_MAX slices) whose filtered rows fit in wgb GB; plans qw for it */
+static long super_size(const rctx *X, const fbp_geo *G, const fbp_roi *R0, double Z0, long z, long nz, int slab, double wgb, qwin *qw)
+{
+    fbp_roi W = *R0;
+    long most = ((nz - z < SUPER_MAX ? nz - z : SUPER_MAX) + slab - 1) / slab, lo_s = 1, hi_s = most;
+    W.Z0 = Z0 + z;
+    W.nz = (int)(most * slab < nz - z ? most * slab : nz - z);
+    if (rctx_qwin_plan(X, G, &W, qw, 0) <= wgb * 1e9) lo_s = most;   /* (the common case: one plan) */
+    while (lo_s < hi_s) {
+        const long mid = (lo_s + hi_s + 1) / 2;
+        W.nz = (int)(mid * slab < nz - z ? mid * slab : nz - z);
+        if (rctx_qwin_plan(X, G, &W, qw, 0) <= wgb * 1e9) lo_s = mid;
+        else hi_s = mid - 1;
+    }
+    return lo_s * slab < nz - z ? lo_s * slab : nz - z;
+}
+
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
-                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", nullptr};
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
-                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0]") ||
+                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--prefetch 1|0]") ||
         !out)
         return 2;
     rctx X;
@@ -153,15 +200,7 @@ static int cmd_vol(int argc, char **argv)
     /* --window GB: decoded frames kept in RAM for the slabs of a window of slices (each container decoded once per window, not per
        slab); 0: decode per slab */
     double wgb = opt_f(&o, "window", -1);
-    if (wgb < 0) {   /* default: half the RAM available now */
-        FILE *mf = fopen("/proc/meminfo", "r");
-        char ln[256];
-        double kb = 0;
-        while (mf && fgets(ln, sizeof ln, mf))
-            if (sscanf(ln, "MemAvailable: %lf", &kb) == 1) break;
-        if (mf) fclose(mf);
-        wgb = kb * 1024 * 0.5 / 1e9;
-    }
+    if (wgb < 0) wgb = mem_avail() * 0.5 / 1e9;   /* default: half the RAM available now */
     long wend = 0;
     fcache *fc = nullptr;
     /* --super 1 (default with a window): the window holds filtered rows, not decoded frames: one first pass phase retrieves and
@@ -169,6 +208,11 @@ static int cmd_vol(int argc, char **argv)
        once per slab); each slab then only accumulates its sinograms from those rows and backprojects. 0: the decoded-frame window */
     const int super = wgb > 0 && opt_i(&o, "super", 1) && bo.bp >= 1 && bo.bp <= 2 && X.fine < 1;
     qwin *qw = super ? rctx_qwin_new() : nullptr;
+    /* --prefetch 1 (default with --super): the next window's frames are decoded into RAM while this window's slabs run, when they
+       fit in the RAM then available less 16 GB; its first pass then reads them instead of decoding */
+    const int prefetch = super && opt_i(&o, "prefetch", 1);
+    pfjob pf = {0};
+    qwin *qs = prefetch ? rctx_qwin_new() : nullptr;
     for (long z = 0; z < nz && !rc; z += slab) {
         if (slab_done(list, z)) continue;
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
@@ -178,30 +222,41 @@ static int cmd_vol(int argc, char **argv)
         if (super && z >= wend) {   /* the next window's filtered rows: as many slabs as fit in --window GB */
             fbp_roi W = R0;
             const double ts = now_s();
-            const long most = ((nz - z < SUPER_MAX ? nz - z : SUPER_MAX) + slab - 1) / slab;
-            long lo_s = 1, hi_s = most;
-            W.Z0 = Z0 + z;
-            W.nz = (int)(most * slab < nz - z ? most * slab : nz - z);
-            if (rctx_qwin_plan(&X, &G, &W, qw, 0) <= wgb * 1e9) lo_s = most;   /* (the common case: one plan) */
-            while (lo_s < hi_s) {
-                const long mid = (lo_s + hi_s + 1) / 2;
-                W.nz = (int)(mid * slab < nz - z ? mid * slab : nz - z);
-                if (rctx_qwin_plan(&X, &G, &W, qw, 0) <= wgb * 1e9) lo_s = mid;
-                else hi_s = mid - 1;
+            const long m = super_size(&X, &G, &R0, Z0, z, nz, slab, wgb, qw);
+            W.Z0 = Z0 + z, W.nz = (int)m;
+            const double b = rctx_qwin_plan(&X, &G, &W, qw, 1), tsz = now_s() - ts;
+            double tw = 0;
+            fcache *pfc = nullptr;
+            if (pf.on) {   /* the prefetched frames: used when they are this window's */
+                const double tj = now_s();
+                pthread_join(pf.th, nullptr);
+                pf.on = 0, tw = now_s() - tj;
+                obs_add(&sum, &pf.o);
+                if (pf.fc && pf.W.Z0 == W.Z0 && pf.W.nz == W.nz) pfc = pf.fc;
+                else rctx_fcache_free(pf.fc);
+                pf.fc = nullptr;
             }
-            const long m = lo_s * slab < nz - z ? lo_s * slab : nz - z;
-            W.nz = (int)m;
-            const double b = rctx_qwin_plan(&X, &G, &W, qw, 1), tsz = now_s() - ts, tf = now_s();
+            const double tf = now_s();
             rbox_opt b1 = bo;
-            b1.qout = qw, b1.qin = nullptr, b1.fc = nullptr;
+            b1.qout = qw, b1.qin = nullptr, b1.fc = pfc;
             rbox_stat s1;
-            if ((rc = rctx_box(&X, &G, &W, &b1, nullptr, &s1))) break;
+            rc = rctx_box(&X, &G, &W, &b1, nullptr, &s1);
+            rctx_fcache_free(pfc);
+            if (rc) break;
             obs_add(&sum, &s1.o);
             bo.qin = qw;
-            printf("vol: filtered rows of slices Z %.0f .. %.0f (%ld): %.1f GB, first pass %.1f s (%.1f s in the box; sized in %.1f s)\n", W.Z0, W.Z0 + m - 1, m,
-                   b / 1e9, now_s() - tf, s1.seconds, tsz);
-            fflush(stdout);
+            printf("vol: filtered rows of slices Z %.0f .. %.0f (%ld): %.1f GB, first pass %.1f s (%.1f s in the box; sized in %.1f s)%s", W.Z0, W.Z0 + m - 1, m,
+                   b / 1e9, now_s() - tf, s1.seconds, tsz, pfc ? "; frames prefetched" : "\n");
+            if (pfc) printf(" (%.1f s, waited %.1f s)\n", pf.sec, tw);
             wend = z + m;
+            if (prefetch && wend < nz) {   /* the next window's frames, decoded while this one's slabs run */
+                pf.X = &X, pf.G = &G, pf.W = R0;
+                pf.W.Z0 = Z0 + wend, pf.W.nz = (int)super_size(&X, &G, &R0, Z0, wend, nz, slab, wgb, qs);   /* (qs: sizing only, not qw's live plan) */
+                const double need = rctx_fcache_bytes(&X, &G, &pf.W), have = mem_avail() - 16e9;
+                if (need <= have && !pthread_create(&pf.th, nullptr, pfrun, &pf)) pf.on = 1;
+                else printf("vol: next window's frames not prefetched (%.1f GB, %.1f GB of RAM free)\n", need / 1e9, have / 1e9);
+            }
+            fflush(stdout);
         }
         if (!super && wgb > 0 && z >= wend) {   /* decode once for many slabs: the next window of slices, as many as fit in --window GB */
             rctx_fcache_free(fc), bo.fc = fc = nullptr;
@@ -267,11 +322,12 @@ static int cmd_vol(int argc, char **argv)
         printf("vol: slab %ld (%d slices) in %.1f s (decode %.0f thread s); %.1f min so far\n", z, R.nz, st.seconds, st.decode_s, (now_s() - t0) / 60);
         fflush(stdout);
     }
+    if (pf.on) pthread_join(pf.th, nullptr), rctx_fcache_free(pf.fc);
     rc |= wjoin(&wj, &sum);
     if (Z && pz0 >= 0) rc |= flush_slices(Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum);
     if (Z) zarr_close(Z);
     rctx_fcache_free(fc);
-    rctx_qwin_free(qw);
+    rctx_qwin_free(qw), rctx_qwin_free(qs);
     obs_report(&sum, "vol");
     free(v), free(ubuf[0]), free(ubuf[1]), fbp_free(&G), rctx_free(&X);
     return rc != 0;

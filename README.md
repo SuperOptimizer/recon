@@ -26,7 +26,7 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 | `recon stripes --scroll DIR --calib calib.txt --cache DIR --out DIR/stripes.txt` | fixed-pattern column offsets (rings) of each part, for the default ring removal |
 | `recon flatcal --scroll DIR --calib calib.txt --cache DIR --theta 0.909` | the flat state (end-flat weight, or time interpolation) that leaves the smallest ring step at the HA / TA overlap radii, from full slices at three heights; writes `<cache>/flatw.txt` |
 | `recon flatchk --scroll DIR --calib calib.txt` | flat-field quality in the air columns along the helix (beam decay, refills, vertical-profile drift) |
-| `recon roi --scroll DIR --calib calib.txt --out box.f32 --z0 Z --nz N [--x0 --y0 --nx --ny] --gpu 1` | a box of slices (float32, 1/cm) |
+| `recon roi --scroll DIR --calib calib.txt --out box.zarr --z0 Z --nz N [--x0 --y0 --nx --ny] --gpu 1` | a box of slices (float32 zarr, 1/cm; geometry in its attributes) |
 | `recon vol ... --out X.zarr [--slab 32] [--minutes M]` | a volume or box as an 8-bit zarr, slab by slab, resumable |
 | `recon need --scroll DIR --calib calib.txt --z0 Z --nz N` | the container files a box reads, and every dark and flat file |
 | `recon pbconv --scroll DIR --out DIR [--band 32] [--list FILE]` | the scroll's projection tree in recon's own codec (pband, below); point `--scroll` at the new tree |
@@ -34,6 +34,13 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 | `recon bpbench`, `recon hbpcmp`, `recon decbench`, `recon pbtest`, `recon pbbench` | backprojection, decode and codec benchmarks |
 
 `--scroll DIR` is a scroll's projection directory as `ultra proj` writes it (one sub-directory per acquisition part, e.g. `HA`, `TA`).
+
+Every file recon writes is compressed; nothing new is written raw. Projections are pband containers. The volume (`vol`) is a u8 zarr,
+blosc-zstd, compressed on a writer thread while the device reconstructs the next slabs. Every other array (`roi` boxes, `frame`,
+`h5frames`, `zdump`, the cached mean darks and flats) is a zarr v2 array, blosc-zstd with a byte shuffle at the element size, its
+chunks compressed in parallel (`src/zf.c`). A reconstructed float32 box is 82 % of raw (plain zstd: 92 %), and writing 1.2 GB of frames
+takes about 3 s, decode included. Raw files written before are still read: the old `.f32` flat caches, and raw boxes through `tools/rvol.py`.
+`rvol.load(path, shape)` reads either form, and `rvol.save` writes a zarr the same way recon does. `vol --blosc 0` is refused.
 
 ## Projection codec (pband)
 

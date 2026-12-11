@@ -27,6 +27,11 @@ void *xcalloc(size_t n, size_t k);
 /* whole file into memory (+1 zero byte); nullptr on failure */
 uint8_t *read_all(const char *path, size_t *n);
 int write_all(const char *path, const void *b, size_t n);   /* via a temporary file and rename; 0 ok */
+/* compressed arrays (zf.c): every array recon writes is a zarr v2 array, blosc-zstd with a byte shuffle; dtype "<f4", "<u2", "|u1"...
+   chunk: nullptr for 64 along leading axes, 256 along the last two; attrs: a JSON object text or nullptr. Replaces an array at path
+   (never a file). 0 ok */
+int zf_write(const char *path, const char *dtype, int nd, const int64_t *shape, const int64_t *chunk, const void *data, const char *attrs);
+void *zf_read(const char *path, const char *dtype, int nd, int64_t *shape);   /* the whole array (absent chunks 0); nullptr if not one */
 
 /* command-line options: "--key value" pairs. opt_* return the value of --key or the default; opt_check reports unknown keys. */
 typedef struct { int argc; char **argv; const char *const *known; } opts;

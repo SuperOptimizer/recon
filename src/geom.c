@@ -430,13 +430,14 @@ static int cmd_survey(int argc, char **argv)
 }
 RECON_CMD(survey, cmd_survey, "defect survey measurements: beam (HA / TA overlap vs TA air), zingers, afterglow: survey --scroll DIR --calib FILE [--cache DIR]");
 
-/* recon frame: one flat-fielded -log frame (frame 0 of file J of projection scan S of part P) as raw float32 H x W, for checks */
+/* recon frame: flat-fielded -log frames (from frame 0 of file J of projection scan S of part P) as a float32 zarr (zf) frames x H x W,
+   for checks */
 static int cmd_frame(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "part", "scan", "file", "out", "frames", "kind", "raw", nullptr};
     const opts o = {argc, argv, known};
     const char *dir = opt_s(&o, "scroll", nullptr), *out = opt_s(&o, "out", nullptr), *pn = opt_s(&o, "part", nullptr);
-    if (opt_check(&o, "--scroll DIR --part NAME --scan K --file J --out F.f32 [--cache DIR]") || !dir || !out || !pn) return 2;
+    if (opt_check(&o, "--scroll DIR --part NAME --scan K --file J --out F.zarr [--cache DIR]") || !dir || !out || !pn) return 2;
     acq A;
     prep P;
     if (acq_open(dir, &A) || prep_open(&P, &A, opt_s(&o, "cache", nullptr))) return 1;
@@ -463,9 +464,9 @@ static int cmd_frame(int argc, char **argv)
         prep_flat(&P, p, S->t[(size_t)j * A.p[p].fpf + f], 0, P.H, x);
         for (size_t i = 0; i < (size_t)P.H * P.W; i++) x[i] = -logf(fmaxf(x[i], 1e-6f));
     }
-    const int rc = write_all(out, F.f, sizeof(float) * P.H * P.W * F.n);
+    const int rc = zf_write(out, "<f4", 3, (const int64_t[]){F.n, P.H, P.W}, (const int64_t[]){1, P.H, P.W}, F.f, nullptr) != 0;
     printf("frame: %s scan %d file %d: %d x %d, angle %.3f deg, z %.4f mm -> %s\n", pn, S->id, j, P.W, P.H, kind == ACQ_PROJ ? S->ang[(size_t)j * A.p[p].fpf] : 0.0, kind == ACQ_PROJ ? S->z[(size_t)j * A.p[p].fpf] : 0.0, out);
     free(F.f), prep_free(&P), acq_free(&A);
     return rc;
 }
-RECON_CMD(frame, cmd_frame, "one flat-fielded -log frame as raw float32: frame --scroll DIR --part NAME --scan K --file J --out F.f32 [--cache DIR]");
+RECON_CMD(frame, cmd_frame, "flat-fielded -log frames as a float32 zarr: frame --scroll DIR --part NAME --scan K --file J --out F.zarr [--frames N] [--cache DIR]");

@@ -301,7 +301,9 @@ static int cmd_vol(int argc, char **argv)
                      Z0, dx, R0.x0, R0.y0, lo, hi, X.axis, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, bo.bp);
             const int64_t shape[3] = {nz, bny, bnx};
             const int chunk[3] = {128, 128, 128};
-            if (!(Z = zarr_create(out, 0, shape, chunk, (int)opt_i(&o, "blosc", 1), X.A.p[0].pix_um * dx, a))) { rc = 1; break; }
+            /* always blosc-zstd: nothing new is written raw (--blosc 0 is refused) */
+            if (!opt_i(&o, "blosc", 1)) { fprintf(stderr, "vol: --blosc 0 (raw chunks) is no longer written\n"), rc = 1; break; }
+            if (!(Z = zarr_create(out, 0, shape, chunk, 1, X.A.p[0].pix_um * dx, a))) { rc = 1; break; }
             printf("vol: window %.5g .. %.5g 1/cm\n", lo, hi);
         }
         const size_t nv = (size_t)R.nz * plane;
@@ -334,19 +336,19 @@ static int cmd_vol(int argc, char **argv)
 }
 RECON_CMD(vol, cmd_vol, "a volume as an 8-bit zarr, slab by slab on the device: vol --scroll DIR --calib FILE --out DIR.zarr [--z0 --nz --dx --slab --lo --hi --minutes]");
 
-/* recon zdump: a box of a u8 zarr into a raw file (for checks) */
+/* recon zdump: a box of a u8 zarr into a compressed u8 zarr (zf) of its own (for checks) */
 static int cmd_zdump(int argc, char **argv)
 {
     static const char *const known[] = {"zarr", "z", "y", "x", "nz", "ny", "nx", "out", nullptr};
     const opts o = {argc, argv, known};
     const char *p = opt_s(&o, "zarr", nullptr), *out = opt_s(&o, "out", nullptr);
-    if (opt_check(&o, "--zarr DIR --z Z --y Y --x X --nz N --ny N --nx N --out RAW") || !p || !out) return 2;
+    if (opt_check(&o, "--zarr DIR --z Z --y Y --x X --nz N --ny N --nx N --out BOX.zarr") || !p || !out) return 2;
     zarr *Z = zarr_open(p, nullptr, 0);
     if (!Z) return 1;
     const int64_t lo[3] = {opt_i(&o, "z", 0), opt_i(&o, "y", 0), opt_i(&o, "x", 0)}, n[3] = {opt_i(&o, "nz", 1), opt_i(&o, "ny", 1), opt_i(&o, "nx", 1)};
     uint8_t *b = xmalloc((size_t)(n[0] * n[1] * n[2]));
-    int rc = zarr_read(Z, lo, n, b) || write_all(out, b, (size_t)(n[0] * n[1] * n[2]));
+    int rc = zarr_read(Z, lo, n, b) || zf_write(out, "|u1", 3, n, nullptr, b, nullptr);
     zarr_close(Z), free(b);
     return rc;
 }
-RECON_CMD(zdump, cmd_zdump, "a box of a u8 zarr into a raw file: zdump --zarr DIR --z --y --x --nz --ny --nx --out RAW");
+RECON_CMD(zdump, cmd_zdump, "a box of a u8 zarr into a zarr of its own: zdump --zarr DIR --z --y --x --nz --ny --nx --out BOX.zarr");

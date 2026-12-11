@@ -781,7 +781,7 @@ static int cmd_roi(int argc, char **argv)
                                         "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "mtf", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
-    if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
+    if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.zarr --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
                       "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--mtf SIGMA,NSR] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--vinterp 1|2|3] [--sld F,L[,BIN]] [--gpu 1 --batch 16 --bp 0|1|2]") ||
         !out)
         return 2;
@@ -819,16 +819,15 @@ static int cmd_roi(int argc, char **argv)
     int rc = rctx_box(&X, &G, &R, &bo, vol, &st);
     rctx_fcache_free(fc);
     if (!rc) {
+        /* a float32 zarr (zf: blosc-zstd, shuffled, chunks compressed in parallel), the box's geometry in its attributes */
+        char hb[2048];
+        snprintf(hb, sizeof hb,
+                 "{\"recon\": {\"units\": \"1/cm\", \"Z0\": %.17g, \"x0\": %.17g, \"y0\": %.17g, \"dx\": %.17g, \"axis\": %.9g, \"rows_per_mm\": %.9g, "
+                 "\"zref_mm\": %.9g, \"delta_beta\": %g, \"unsharp_sigma\": %g, \"unsharp_coef\": %g, \"frames\": %lld, \"seconds\": %.1f}}\n",
+                 R.Z0, R.x0, R.y0, dx, G.c, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, (long long)st.frames, st.seconds);
         const double tw = now_s();
-        rc = write_all(out, vol, nv * 4);
+        rc = zf_write(out, "<f4", 3, (const int64_t[]){R.nz, R.ny, R.nx}, nullptr, vol, hb) != 0;
         st.o.write_s = now_s() - tw, st.o.write_b = 4.0 * nv;
-        char hp[1200], hb[2048];
-        snprintf(hp, sizeof hp, "%s.txt", out);
-        const int n = snprintf(hb, sizeof hb, "shape %d %d %d (z y x, float32, 1/cm)\nZ0 %.3f\nx0 %.3f\ny0 %.3f\ndx %.4f\naxis %.4f\nrows_per_mm %.6f\nzref_mm %.6f\n"
-                               "delta_beta %g\nusigma %g\nucoef %g\nframes %lld\nseconds %.1f\n",
-                               R.nz, R.ny, R.nx, R.Z0, R.x0, R.y0, dx, G.c, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef,
-                               (long long)st.frames, st.seconds);
-        rc |= write_all(hp, hb, (size_t)n);
         upc_cache_report();
         printf("roi: %lld frames in %.1f s (%.1f frames/s, %.3g voxel updates/s); wrote %s\n", (long long)st.frames, st.seconds, st.frames / st.seconds,
                (double)st.frames * nv / st.seconds, out);
@@ -837,7 +836,7 @@ static int cmd_roi(int argc, char **argv)
     free(vol), fbp_free(&G), rctx_free(&X);
     return rc != 0;
 }
-RECON_CMD(roi, cmd_roi, "reconstruct a box of slices (CPU, or --gpu 1): roi --scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--nx --ny --x0 --y0 --dx] [--cache DIR]");
+RECON_CMD(roi, cmd_roi, "reconstruct a box of slices (CPU, or --gpu 1): roi --scroll DIR --calib FILE --out VOL.zarr --z0 Z --nz N [--nx --ny --x0 --y0 --dx] [--cache DIR]");
 
 /* a shared GPU: RECON_GPU_LOCK=FILE holds an exclusive flock on FILE for each box (other users of the card take the same lock between
    recon's boxes); RECON_GPU_YIELD=FILE waits before each box while FILE exists and is younger than 10 minutes (a queue waiting for the

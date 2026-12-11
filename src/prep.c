@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ---------------- darks and flats ---------------- */
 typedef struct { const acq_part *A; const acq_scan *S; int nfile; double *sum; pthread_mutex_t mu; int bad; } meanjob;
@@ -34,12 +35,17 @@ static float *series_mean(const acq_part *A, const acq_scan *S, const char *cach
 {
     const size_t N = (size_t)A->H * A->W;
     char cp[1200] = "";
-    if (cache) {
+    if (cache) {   /* a compressed array (zf); caches written before as raw float32 (.f32) are still read */
         snprintf(cp, sizeof cp, "%s/%s_scan%d_%s.f32", cache, A->name, S->id, tag);
         size_t n;
         uint8_t *b = read_all(cp, &n);
         if (b && n == N * 4) return (float *)b;
         free(b);
+        snprintf(cp, sizeof cp, "%s/%s_scan%d_%s.zarr", cache, A->name, S->id, tag);
+        int64_t s[2];
+        float *m = access(cp, F_OK) ? nullptr : zf_read(cp, "<f4", 2, s);
+        if (m && s[0] == A->H && s[1] == A->W) return m;
+        free(m);
     }
     meanjob J = {A, S, (S->n + A->fpf - 1) / A->fpf, xcalloc(N, sizeof(double)), PTHREAD_MUTEX_INITIALIZER, 0};
     par_for(J.nfile, mean_file, &J);
@@ -47,7 +53,7 @@ static float *series_mean(const acq_part *A, const acq_scan *S, const char *cach
     if (!J.bad) {
         m = xmalloc(N * 4);
         for (size_t i = 0; i < N; i++) m[i] = (float)(J.sum[i] / S->n);
-        if (cache && write_all(cp, m, N * 4)) fprintf(stderr, "prep: cannot write the cache %s\n", cp);
+        if (cache && zf_write(cp, "<f4", 2, (const int64_t[]){A->H, A->W}, nullptr, m, nullptr)) fprintf(stderr, "prep: cannot write the cache %s\n", cp);
     }
     free(J.sum);
     return m;

@@ -461,7 +461,8 @@ static int cmd_frame(int argc, char **argv)
             for (size_t i = 0; i < (size_t)P.H * P.W; i++) x[i] -= P.dark[p][i];
             continue;
         }
-        prep_flat(&P, p, S->t[(size_t)j * A.p[p].fpf + f], 0, P.H, x);
+        /* flats and darks carry no per-frame times (S->t is nullptr): the scan's mid time */
+        prep_flat(&P, p, S->t ? S->t[(size_t)j * A.p[p].fpf + f] : S->tmid, 0, P.H, x);
         for (size_t i = 0; i < (size_t)P.H * P.W; i++) x[i] = -logf(fmaxf(x[i], 1e-6f));
     }
     const int rc = zf_write(out, "<f4", 3, (const int64_t[]){F.n, P.H, P.W}, (const int64_t[]){1, P.H, P.W}, F.f, nullptr) != 0;

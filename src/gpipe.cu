@@ -59,6 +59,13 @@ struct gpipe {
     /* gpipe_feed: filtered rows from the host, staged in two pinned sets (h_qs, as h_par) */
     float *h_qs[2];
     double feed_s;
+    /* flat field, stripes, beam normalisation and stitching on the device (gpipe_prep_init; gpipe_parts) */
+    const prep *P;
+    int gprep, norm, air0, air1, order[ACQ_MAXPART];
+    float *d_dark[ACQ_MAXPART], *d_f0[ACQ_MAXPART], *d_f1[ACQ_MAXPART], *d_stripe[ACQ_MAXPART];
+    float *d_sw;     /* stitch table: per part and stitched column, the normalised weight, the source column and fraction */
+    int *d_si;
+    float *rawb[2];  /* raw parts of the call's frames: frame i, part p at (i np + p) maxin W */
 };
 
 static int ck(cudaError_t e, const char *what)
@@ -369,6 +376,92 @@ static void wiener_taps(const float *sino, int nbin, int Wsn, double w, double n
     free(x), free(t), free(P), fft_plan_free(F);
 }
 
+/* device prep (prep_flat, the stripes, prep_norm, prep_stitch without shear or row offset), per call's frames */
+typedef struct { const float *dark[ACQ_MAXPART], *f0[ACQ_MAXPART], *f1[ACQ_MAXPART], *stripe[ACQ_MAXPART]; float fa[2][ACQ_MAXPART], fb[2][ACQ_MAXPART]; } gp_flat;
+__global__ void flat_k(float *__restrict__ raw, int np, int nin, int W, int a0, gp_flat t)
+{
+    const long n = (long)nin * W, idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int p = blockIdx.y, i = blockIdx.z;
+    if (idx >= n) return;
+    const int r = (int)(idx / W), u = (int)(idx % W);
+    const size_t o = (size_t)(a0 + r) * W + u;
+    const float a = t.fa[i][p], b = t.fb[i][p], fl = a * t.f0[p][o] + b * (t.f1[p] ? t.f1[p][o] : t.f0[p][o]);
+    float *x = raw + ((size_t)(i * np + p) * nin) * W + idx;
+    float v = fl > 1 ? (*x - t.dark[p][o]) / fl : 1.0f;
+    if (t.stripe[p]) v *= t.stripe[p][u];
+    *x = v;
+}
+/* block per (row, frame): the leftmost part's air columns to 1, each next part to the one left of it over their overlap (prep_norm) */
+typedef struct { int order[ACQ_MAXPART], sh[ACQ_MAXPART]; } gp_norm;
+__device__ double blocksum(double v, double *sh)
+{
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+        __syncthreads();
+    }
+    const double r = sh[0];
+    __syncthreads();
+    return r;
+}
+__global__ void norm_k(float *__restrict__ raw, int np, int nin, int W, int air0, int air1, gp_norm o)
+{
+    __shared__ double sh[256];
+    const int r = blockIdx.x, i = blockIdx.y, t = threadIdx.x;
+    float *x = raw + ((size_t)(i * np + o.order[0]) * nin + r) * W;
+    double s = 0;
+    for (int u = air0 + t; u < air1; u += blockDim.x) s += x[u];
+    s = blocksum(s, sh);
+    const float k = (float)(s / (air1 - air0));
+    if (k > 0.2f)
+        for (int u = t; u < W; u += blockDim.x) x[u] /= k;
+    __syncthreads();
+    for (int j = 1; j < np; j++) {
+        const float *xa = raw + ((size_t)(i * np + o.order[j - 1]) * nin + r) * W;
+        float *xb = raw + ((size_t)(i * np + o.order[j]) * nin + r) * W;
+        const int sft = o.sh[j], u0 = sft + 20, u1 = W - 20;
+        double sa = 0, sb = 0;
+        for (int u = u0 + t; u < u1; u += blockDim.x) sa += xa[u], sb += xb[u - sft];
+        sa = blocksum(sa, sh), sb = blocksum(sb, sh);
+        if (sa > 0 && sb > 0) {
+            const float kk = (float)(sb / sa);
+            for (int u = t; u < W; u += blockDim.x) xb[u] /= kk;
+        }
+        __syncthreads();
+    }
+}
+/* stitched rows: per column U, sum over parts of weight x (the part's sample at column si + sf: exact, or Keys cubic with linear
+   extrapolation beyond its ends, as prep_stitch's cubic); sf < 0: the exact sample at si; weights 0 everywhere: 1 (air) */
+__device__ __forceinline__ float cubic_ex(const float *r, int n, int i, float t)
+{
+    float p[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int j = i - 1 + k;
+        p[k] = j < 0 ? r[0] + j * (r[1] - r[0]) : j >= n ? r[n - 1] + (j - n + 1) * (r[n - 1] - r[n - 2]) : r[j];
+    }
+    return p[1] + 0.5f * t * (p[2] - p[0] + t * (2 * p[0] - 5 * p[1] + 4 * p[2] - p[3] + t * (3 * (p[1] - p[2]) + p[3] - p[0])));
+}
+__global__ void stitch_k(const float *__restrict__ raw, int np, int nin, int W, int Ws, const float *__restrict__ sw, const int *__restrict__ si,
+                         float *__restrict__ out, size_t ostride)
+{
+    const long n = (long)nin * Ws, idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = blockIdx.y;
+    if (idx >= n) return;
+    const int r = (int)(idx / Ws), U = (int)(idx % Ws);
+    float v = 0, wsum = 0;
+    for (int p = 0; p < np; p++) {
+        const float w = sw[(size_t)(2 * p) * Ws + U];
+        if (!(w > 0)) continue;
+        const float f = sw[(size_t)(2 * p + 1) * Ws + U];
+        const int c = si[(size_t)p * Ws + U];
+        const float *row = raw + ((size_t)(i * np + p) * nin + r) * W;
+        v += w * (f < 0 ? row[c] : cubic_ex(row, W, c, f)), wsum += w;
+    }
+    out[(size_t)i * ostride + idx] = wsum > 0 ? v : 1.0f;
+}
+
 static gfft *plan_y(gpipe *g, int ny)
 {
     for (int i = 0; i < g->nplan; i++)
@@ -580,7 +673,18 @@ static void harvest(gpipe *g, int s, int next)
     }
 }
 
+static int frames(gpipe *g, const float *a, const float *b, const double *wa, const double *wb, int a0, int a1, int r0, int r1, int ka, int kb);
 int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, int ka, int kb)
+{
+    return frames(g, a, b, nullptr, nullptr, a0, a1, r0, r1, ka, kb);
+}
+int gpipe_parts(gpipe *g, const float *a, const float *b, const double *wa, const double *wb, int a0, int a1, int r0, int r1, int ka, int kb)
+{
+    if (!g->gprep || !wa) return fprintf(stderr, "gpipe: no device prep\n"), -1;
+    return frames(g, a, b, wa, wb, a0, a1, r0, r1, ka, kb);
+}
+/* wa != nullptr: a and b are raw parts (np x nin x W each) and wa / wb their flat-field weights per part (gpipe_parts) */
+static int frames(gpipe *g, const float *a, const float *b, const double *wa, const double *wb, int a0, int a1, int r0, int r1, int ka, int kb)
 {
     const int nin = a1 - a0, nr = r1 - r0;
     if (nin > g->maxin || nr < 1 || r0 < a0 || r1 > a1) return fprintf(stderr, "gpipe: rows [%d, %d) of [%d, %d) exceed %d\n", r0, r1, a0, a1, g->maxin), -1;
@@ -592,14 +696,35 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
     if (g->ncall >= GP_RING) harvest(g, s, 1), g->nharv++;
     if (rot) cudaDeviceSynchronize(), k = 0;   /* the rotation resamples into the other buffer: no overlap */
     float *din = g->inb[k];
-    const size_t n = (size_t)nin * g->Ws;
+    const int raw = wa != nullptr, np = g->P ? g->P->np : 1, Wp = g->P ? g->P->W : 0;
+    const size_t n = raw ? (size_t)np * nin * Wp : (size_t)nin * g->Ws;
+    float *dup = raw ? g->rawb[k] : din;
     if (g->freed[k]) cudaStreamWaitEvent(g->sup, g->evfree[k], 0);   /* the compute that read this buffer last */
     cudaEventRecord(g->ev[s][4], g->sup);
-    int bad = ck(cudaMemcpyAsync(din, a, sizeof(float) * n, cudaMemcpyHostToDevice, g->sup), "upload") ||
-              (two && ck(cudaMemcpyAsync(din + (size_t)g->maxin * g->Ws, b, sizeof(float) * n, cudaMemcpyHostToDevice, g->sup), "upload"));
+    int bad = ck(cudaMemcpyAsync(dup, a, sizeof(float) * n, cudaMemcpyHostToDevice, g->sup), "upload") ||
+              (two && ck(cudaMemcpyAsync(dup + (raw ? n : (size_t)g->maxin * g->Ws), b, sizeof(float) * n, cudaMemcpyHostToDevice, g->sup), "upload"));
     cudaEventRecord(g->ev[s][5], g->sup);
     cudaStreamWaitEvent(0, g->ev[s][5], 0);
     cudaEventRecord(g->ev[s][0], 0);
+    if (!bad && raw) {   /* flat field (+ stripes), beam normalisation, stitching: into din as gpipe_frames' rows */
+        const prep *P = g->P;
+        gp_flat t;
+        memset(&t, 0, sizeof t);
+        for (int p = 0; p < np; p++) {
+            t.dark[p] = g->d_dark[p], t.f0[p] = g->d_f0[p], t.f1[p] = g->d_f1[p], t.stripe[p] = g->d_stripe[p];
+            t.fa[0][p] = (float)(1 - wa[p]), t.fb[0][p] = (float)wa[p];   /* (prep_flat's float weights) */
+            t.fa[1][p] = two ? (float)(1 - wb[p]) : 0, t.fb[1][p] = two ? (float)wb[p] : 0;
+        }
+        const int nfr = two ? 2 : 1;
+        flat_k<<<dim3(nb((long)nin * Wp), np, nfr), 256>>>(dup, np, nin, Wp, a0, t);
+        if (g->norm) {
+            gp_norm o;
+            for (int p = 0; p < np; p++) o.order[p] = g->order[p], o.sh[p] = p ? (int)lrint(P->off[g->order[p]] - P->off[g->order[p - 1]]) : 0;
+            norm_k<<<dim3(nin, nfr), 256>>>(dup, np, nin, Wp, g->air0, g->air1, o);
+        }
+        stitch_k<<<dim3(nb((long)nin * g->Ws), nfr), 256>>>(dup, np, nin, Wp, g->Ws, g->d_sw, g->d_si, din, (size_t)g->maxin * g->Ws);
+        g->fbytes[0] += 4.0 * (two ? 2 : 1) * nin * ((double)np * Wp - g->Ws);   /* (the upload's floor: the parts' bytes) */
+    }
     if (!bad) {
         const int N = G->nfft;
         g->d_in = din, g->d_rin = g->inb[1 - k];
@@ -668,6 +793,57 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
     g->err |= bad;
     pthread_mutex_unlock(&g->mu);
     return bad;
+}
+
+int gpipe_prep_init(gpipe *g, const prep *P, const float *const *stripe, int norm, int air0, int air1)
+{
+    if (P->sld_f > 0) return 1;   /* (the glare correction stays on the host) */
+    for (int p = 0; p < P->np; p++)
+        if (P->shear[p] != 0 || P->roff[p] != 0) return 1;
+    if (norm && (air0 < 0 || air1 > P->W || air1 - air0 < 16)) return 1;
+    const int np = P->np, W = P->W, H = P->H, Ws = g->Ws;
+    for (int p = 0; p < np; p++) g->order[p] = p;
+    for (int i = 0; i < np; i++)
+        for (int j = i + 1; j < np; j++)
+            if (P->off[g->order[j]] < P->off[g->order[i]]) { const int t = g->order[i]; g->order[i] = g->order[j], g->order[j] = t; }
+    for (int i = 1; norm && i < np; i++)
+        if (W - 20 - ((int)lrint(P->off[g->order[i]] - P->off[g->order[i - 1]]) + 20) < 32) return 1;
+    int bad = ck(cudaMalloc((void **)&g->rawb[0], sizeof(float) * 2 * np * g->maxin * W), "raw parts") ||
+              ck(cudaMalloc((void **)&g->rawb[1], sizeof(float) * 2 * np * g->maxin * W), "raw parts") ||
+              ck(cudaMalloc((void **)&g->d_sw, sizeof(float) * 2 * np * Ws), "stitch") || ck(cudaMalloc((void **)&g->d_si, sizeof(int) * np * Ws), "stitch");
+    const size_t hw = (size_t)H * W;
+    for (int p = 0; p < np && !bad; p++) {
+        bad = ck(cudaMalloc((void **)&g->d_dark[p], sizeof(float) * hw), "dark") || ck(cudaMalloc((void **)&g->d_f0[p], sizeof(float) * hw), "flat");
+        bad = bad || cudaMemcpy(g->d_dark[p], P->dark[p], sizeof(float) * hw, cudaMemcpyHostToDevice) || cudaMemcpy(g->d_f0[p], P->flat0[p], sizeof(float) * hw, cudaMemcpyHostToDevice);
+        if (!bad && P->flat1[p])
+            bad = ck(cudaMalloc((void **)&g->d_f1[p], sizeof(float) * hw), "flat") || cudaMemcpy(g->d_f1[p], P->flat1[p], sizeof(float) * hw, cudaMemcpyHostToDevice);
+        if (!bad && stripe && stripe[p])
+            bad = ck(cudaMalloc((void **)&g->d_stripe[p], sizeof(float) * W), "stripes") || cudaMemcpy(g->d_stripe[p], stripe[p], sizeof(float) * W, cudaMemcpyHostToDevice);
+    }
+    if (!bad) {   /* the stitch table, as prep_stitch: weight = distance to the part's own edge + 0.5, normalised over the parts */
+        float *sw = (float *)xmalloc(sizeof(float) * 2 * np * Ws);
+        int *si = (int *)xmalloc(sizeof(int) * np * Ws);
+        for (int U = 0; U < Ws; U++) {
+            double wsum = 0, wp[ACQ_MAXPART] = {0};
+            for (int p = 0; p < np; p++) {
+                const double u = U - P->off[p];
+                if (u < -1e-6 || u > W - 1 + 1e-6) continue;
+                wp[p] = fmax(fmin(u, W - 1 - u), 0) + 0.5, wsum += wp[p];
+            }
+            for (int p = 0; p < np; p++) {
+                const double u = U - P->off[p];
+                const int ex = fabs(u - rint(u)) < 1e-6, i = (int)floor(u);
+                sw[(size_t)(2 * p) * Ws + U] = wsum > 0 ? (float)(wp[p] / wsum) : 0;
+                sw[(size_t)(2 * p + 1) * Ws + U] = ex ? -1.0f : (float)(u - i);
+                si[(size_t)p * Ws + U] = ex ? ((int)rint(u) < 0 ? 0 : (int)rint(u) >= W ? W - 1 : (int)rint(u)) : i;
+            }
+        }
+        bad = cudaMemcpy(g->d_sw, sw, sizeof(float) * 2 * np * Ws, cudaMemcpyHostToDevice) || cudaMemcpy(g->d_si, si, sizeof(int) * np * Ws, cudaMemcpyHostToDevice);
+        free(sw), free(si);
+    }
+    if (bad) return -1;
+    g->P = P, g->norm = norm, g->air0 = air0, g->air1 = air1, g->gprep = 1;
+    return 0;
 }
 
 void gpipe_sink(gpipe *g, void (*fn)(void *u, int k, int r0, int nr, const float *rows), void *u) { g->sink = fn, g->sinku = u; }
@@ -862,6 +1038,8 @@ void gpipe_free(gpipe *g)
     cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb);
     cudaFreeHost(g->h_fb), cudaFreeHost(g->h_par), cudaFreeHost(g->h_ang), cudaFreeHost(g->h_fe);
     for (int r = 0; r < GP_RING; r++) cudaFreeHost(g->h_stage[r]);
+    for (int p = 0; p < ACQ_MAXPART; p++) cudaFree(g->d_dark[p]), cudaFree(g->d_f0[p]), cudaFree(g->d_f1[p]), cudaFree(g->d_stripe[p]);
+    cudaFree(g->rawb[0]), cudaFree(g->rawb[1]), cudaFree(g->d_sw), cudaFree(g->d_si);
     cudaFreeHost(g->h_qs[0]), cudaFreeHost(g->h_qs[1]);
     for (int r = 0; r < GP_RING; r++)
         for (int i = 0; i < 6; i++) cudaEventDestroy(g->ev[r][i]);

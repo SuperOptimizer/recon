@@ -126,6 +126,11 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   Paganin filter sees the window's band instead of the slab's; nothing differs by more); runs repeat bit for bit. PHerc0306B, 128
   full slices, RTX 5060 Ti on a loaded host: first pass 32-44 s, slabs 6.0-6.6 s each (backprojection 4.9 s), ~90 s a window
   against 153 s with `--super 0` (~3.1 h a full volume, was ~5.3 h on the same host load)
+- flat field, destriping, beam normalisation and stitching run on the device when the parts have no shear or row offset and the
+  glare correction is off (`RECON_GPU_PREP=0`: on the host): the raw parts are uploaded from pinned buffers and the stitched rows
+  go straight to phase retrieval. 32 x 1024^2 box of PHerc0306B: host prep 139 thread s -> 7, first pass 15.1 -> 10.7 s, upload
+  7.5x -> 1.5x its floor (the first pass had uploaded from pageable buffers); 0.03 % of u8 voxels differ by 1 (float sums on the
+  device, double on the host)
 - two-level backprojection (src/hbp.cu): window columns decimated in pairs at os 2 (one floor per row for four pairs, two or three
   shared-memory reads per pair, branch-free: `RECON_HBP_PAIRS`, 0 the previous kernel) and the tile stage's floors on the FP32 pipe
   (bit-identical). 4096^2 phantom, P 13000: decimation 60.9 -> 45.0 ms, tiles 23.9 -> 16.8 ms; the voxels agree with the previous

@@ -44,6 +44,7 @@ typedef struct {
     double t0;
     int64_t total;
     const fcache *fc;          /* decoded frames in RAM (vol's window), or nullptr */
+    int gprep;                 /* flat field, stripes, normalisation and stitching on the device (gpipe_parts) */
     _Atomic int64_t fc_copies; /* files taken from it */
 } roijob;
 
@@ -320,9 +321,10 @@ static void do_file(void *u, int64_t ji)
     float *st[2], *ph[2], *q = xmalloc(sizeof(float) * (size_t)nr * G->Wo), *row = xmalloc(sizeof(float) * (G->Wo + 2));
     const int pin = J->gpu ? pin_take() : -1;   /* the device path uploads from pinned host rows (a DMA, no staging copy) */
     for (int i = 0; i < 2; i++)
-        st[i] = pin >= 0 ? pinbuf[2 * pin + i] : xmalloc(sizeof(float) * (size_t)na * Ws), ph[i] = J->gpu ? nullptr : xmalloc(sizeof(float) * (size_t)nr * Ws);
+        st[i] = pin >= 0 ? pinbuf[2 * pin + i] : xmalloc(sizeof(float) * (size_t)na * (J->gprep && P->np * P->W > Ws ? P->np * P->W : Ws)), ph[i] = J->gpu ? nullptr : xmalloc(sizeof(float) * (size_t)nr * Ws);
     cf *scr = xmalloc(sizeof(cf) * 2 * G->nfft);
     int pend[2], np_ = 0;
+    double wf[2][ACQ_MAXPART] = {{0}};
     /* the glare correction: one map per part per RECON_SLD_STRIDE (10) frames of the file, from the group's first needed frame */
     float *gmap[ACQ_MAXPART] = {0};
     int ggrp[ACQ_MAXPART];
@@ -330,7 +332,14 @@ static void do_file(void *u, int64_t ji)
     const int sstride = sse && atoi(sse) > 0 ? atoi(sse) : 10;
     for (int p = 0; P->sld_f > 0 && !(from_fc && sldfc) && p < A->np; p++) gmap[p] = xmalloc(sizeof(float) * (size_t)P->H * P->W), ggrp[p] = -1;
     for (int f = f0; f <= last + 1; f++) {
-        if (f <= last && J->need[kb + f]) {   /* flat field and stitch into the next free slot */
+        if (f <= last && J->need[kb + f] && J->gprep) {   /* the raw parts into the next free slot; the device does the rest */
+            for (int p = 0; p < A->np; p++) {
+                memcpy(st[np_] + (size_t)p * na * P->W, F[p].f + (size_t)(f - f0) * na * P->W, sizeof(float) * (size_t)na * P->W);
+                wf[np_][p] = prep_flat_w(P, p, acq_find(&A->p[p], ACQ_PROJ, si)->t[f]);
+            }
+            pend[np_++] = f;
+            tick(J, 1, &tm);
+        } else if (f <= last && J->need[kb + f]) {   /* flat field and stitch into the next free slot */
             const float *parts[ACQ_MAXPART];
             for (int p = 0; p < A->np; p++) {
                 const acq_scan *Sp = acq_find(&A->p[p], ACQ_PROJ, si);
@@ -351,7 +360,9 @@ static void do_file(void *u, int64_t ji)
             tick(J, 1, &tm);
         }
         if ((np_ == 2 || (f == last + 1 && np_ > 0)) && J->gpu) {   /* the device: two frames at once, rows [R0, R1) for both */
-            if (gpipe_frames(J->gpu, st[0], np_ > 1 ? st[1] : nullptr, A0, A1, R0, R1, (int)(kb + pend[0]), np_ > 1 ? (int)(kb + pend[1]) : -1)) J->bad = 1;
+            if (J->gprep ? gpipe_parts(J->gpu, st[0], np_ > 1 ? st[1] : nullptr, wf[0], wf[1], A0, A1, R0, R1, (int)(kb + pend[0]), np_ > 1 ? (int)(kb + pend[1]) : -1)
+                         : gpipe_frames(J->gpu, st[0], np_ > 1 ? st[1] : nullptr, A0, A1, R0, R1, (int)(kb + pend[0]), np_ > 1 ? (int)(kb + pend[1]) : -1))
+                J->bad = 1;
             tick(J, 4, &tm);
             J->done_frames += np_;
             np_ = 0;
@@ -686,7 +697,15 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
     if (bo->gpu) {   /* the device: CUDA_VISIBLE_DEVICES */
         const int e = G->vtap > 1 ? G->vtap - 1 : 0;   /* (fbp_rows: at most nz + 2 + 2 e rows a frame) */
         if (!(J.gpu = gpipe_new(P, G, R, S, bo->qin ? R->nz + 2 + 2 * e : P->H, bo->qout && bo->batch < 8 ? 8 : bo->batch, bo->qout ? 5 : bo->bp))) rc = 1;
-        else if (bo->qout && bo->qout->pinned) gpipe_dest(J.gpu, qwin_dest, bo->qout);
+        else {
+            const char *gp = getenv("RECON_GPU_PREP");
+            const int pr = bo->qin || (gp && !strcmp(gp, "0")) ? 1 : gpipe_prep_init(J.gpu, P, J.stripe, J.norm, J.air0, J.air1);
+            if (pr < 0) rc = 1;
+            J.gprep = pr == 0;
+            if (J.gprep) pin_pool(T, (size_t)P->H * (P->np * P->W > P->Wst ? P->np * P->W : P->Wst));
+        }
+        if (rc) {
+        } else if (bo->qout && bo->qout->pinned) gpipe_dest(J.gpu, qwin_dest, bo->qout);
         else if (bo->qout) gpipe_sink(J.gpu, qwin_sink, bo->qout);
         else pin_pool(T, (size_t)P->H * P->Wst);
         J.acc[0] = vol;

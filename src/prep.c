@@ -109,12 +109,18 @@ void prep_phase_params(prep *P, const acq_part *A0, double delta_beta, double us
     }
 }
 
-void prep_flat(const prep *P, int p, double t, int a0, int a1, float *raw)
+double prep_flat_w(const prep *P, int p, double t)
 {
-    const int W = P->W;
     double w1 = P->flat1[p] && P->tf1[p] > P->tf0[p] ? (t - P->tf0[p]) / (P->tf1[p] - P->tf0[p]) : 0;
     w1 = fmin(fmax(w1, 0), 1);
     if (P->flatw >= 0 && P->flat1[p]) w1 = P->flatw;
+    return w1;
+}
+
+void prep_flat(const prep *P, int p, double t, int a0, int a1, float *raw)
+{
+    const int W = P->W;
+    const double w1 = prep_flat_w(P, p, t);
     const float a = (float)(1 - w1), b = (float)w1;
     for (int r = a0; r < a1; r++) {
         const float *d = P->dark[p] + (size_t)r * W, *f0 = P->flat0[p] + (size_t)r * W, *f1 = P->flat1[p] ? P->flat1[p] + (size_t)r * W : f0;

@@ -37,6 +37,8 @@ void prep_free(prep *P);
 void prep_phase_params(prep *P, const acq_part *A0, double delta_beta, double usigma, double ucoef);
 /* flat-field rows [a0, a1) of one part's frame taken at time t: raw (a1 - a0) x W in place becomes the transmission */
 void prep_flat(const prep *P, int part, double t, int a0, int a1, float *raw);
+/* the end flats' weight prep_flat gives a frame of this part taken at time t (the start flats': 1 - it) */
+double prep_flat_w(const prep *P, int part, double t);
 /* set the glare correction (fraction f, length l detector pixels, binning bin; f 0: off) and correct the flats with it */
 void prep_sld(prep *P, double f, double l, int bin);
 /* one part's whole raw frame (H x W) in place: the glare of (raw - dark) removed */

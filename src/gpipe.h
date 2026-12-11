@@ -33,6 +33,12 @@ int gpipe_drain(gpipe *g);
    (modes 1, 2) as gpipe_frames would have; nr <= maxin. 0 ok */
 int gpipe_feed(gpipe *g, const float *rows, int r0, int nr, int k, int pinned);   /* pinned: rows in pinned memory (copied by DMA) */
 double gpipe_feed_seconds(const gpipe *g);
+/* flat field (prep_flat), the stripes (column factors, nullptr: none), the beam normalisation (prep_norm, norm != 0) and stitching
+   (prep_stitch) on the device: 0 ok, 1 not supported here (glare correction, part shear or row offset: keep them on the host), -1
+   error. Then gpipe_parts takes each frame's raw parts (np x (a1 - a0) x W floats, pinned, part after part) and its flat-field end
+   weight per part (prep_flat's w1) instead of stitched rows */
+int gpipe_prep_init(gpipe *g, const prep *P, const float *const *stripe, int norm, int air0, int air1);
+int gpipe_parts(gpipe *g, const float *a, const float *b, const double *wa, const double *wb, int a0, int a1, int r0, int r1, int ka, int kb);
 /* the device stage of prep_phase alone, for tests: oa / ob receive rows [r0, r1) of Wst floats (host) */
 int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, float *oa, float *ob);
 /* backproject what is queued and copy the box (nz x ny x nx) to the host. 0 ok */

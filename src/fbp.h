@@ -45,6 +45,8 @@ typedef struct {
     double rowtime;       /* rolling shutter: detector row v is exposed rowtime (v - (H - 1) / 2) frames after the frame's recorded angle, so it
                              sees angle th_k + rowtime (v - vc) * the angular step (device paths: the sinogram modes put each frame's row
                              between its two nearest bins, the direct mode moves U exactly) */
+    int vtap;             /* row interpolation in v: 0 / 1 linear (two rows), a = 2 or 3: Lanczos-a over 2 a rows (the sinogram
+                             device paths; bands widen by a - 1 rows each side) */
     double fcut;          /* > 0: Hann apodisation of the ramp to 0 at fcut cycles per pixel (for a coarse output grid) */
     /* derived by fbp_init */
     int *bin;

@@ -202,11 +202,35 @@ __device__ static inline int sino_at(const float *qr, int Wo, int U0, float w, f
     *a0 = __ldg(qr + i) + t * (__ldg(qr + i + 1) - __ldg(qr + i)), *a1 = __ldg(qr + Wo + i) + t * (__ldg(qr + Wo + i + 1) - __ldg(qr + Wo + i));
     return 1;
 }
+/* Lanczos-a weights of the 2 a rows iv - a + 1 .. iv + a at fraction t (normalised to sum 1) */
+__device__ static inline void lanczos_w(int a, float t, float *w)
+{
+    float s = 0;
+    for (int m = 0; m < 2 * a; m++) {
+        const float x = (float)(m - a + 1) - t, ax = fabsf(x);
+        float v = 1.0f;
+        if (ax > 1e-6f) v = ax < a ? a * sinf(3.14159265f * x) * sinf(3.14159265f * x / a) / (3.14159265f * 3.14159265f * x * x) : 0.0f;
+        w[m] = v, s += v;
+    }
+    for (int m = 0; m < 2 * a; m++) w[m] /= s;
+}
+/* the row value at column U0 (+ tilt w) of frame row band qr (row iv at qr), Lanczos-a in v (a >= 2) */
+__device__ static inline int sino_at_l(const float *qr, int Wo, int U0, float w, int a, const float *lw, float *val)
+{
+    float acc = 0;
+    for (int m = 0; m < 2 * a; m++) {
+        float a0, a1;
+        if (!sino_at(qr + (ptrdiff_t)(m - a + 1) * Wo, Wo, U0, w, &a0, &a1)) return 0;
+        acc += lw[m] * a0;
+    }
+    *val = acc;
+    return 1;
+}
 /* thread per (sinogram column j, slice iz): the batch's frames added into their bins' rows, interpolated in v. With a rolling shutter
    (fe) the row a slice takes sees the angle of bin b plus e = fe[f] + rt (row - r0) steps of the split's bin grid (st bins): it goes
    to bins b + s st and b + (s + 1) st, s = floor(e), linearly */
 __global__ void sino_k(const float *__restrict__ q, size_t slot, const float4 *__restrict__ par, const int *__restrict__ fb, const int *__restrict__ off,
-                       const float *__restrict__ fe, float rt, int st, int n, int nz, int nbin, int Wsn, int Wo, float *__restrict__ sino)
+                       const float *__restrict__ fe, float rt, int st, int n, int nz, int nbin, int Wsn, int Wo, int va, float *__restrict__ sino)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, iz = blockIdx.y;
     if (j >= Wsn) return;
@@ -215,18 +239,25 @@ __global__ void sino_k(const float *__restrict__ q, size_t slot, const float4 *_
         if (p.x == 0.0f) continue;
         const int b = fb[f];
         const float *qr = q + f * slot + (size_t)(int)p.y * Wo;
-        float a0, a1;
+        /* va >= 2: Lanczos-va in v where the band holds all 2 va rows (queue stores the fraction + 2 where it does not: linear) */
+        const int lz = va >= 2 && p.z < 2.0f;
+        const float fz = p.z < 2.0f ? p.z : p.z - 2.0f;
+        float lw[6];
+        if (lz) lanczos_w(va, fz, lw);
+        float a0, a1, v;
         if (!fe) {
-            if (sino_at(qr, Wo, off[b] + j, p.w, &a0, &a1)) sino[((size_t)iz * nbin + b) * Wsn + j] += p.x * (a0 + p.z * (a1 - a0));
+            const int ok = lz ? sino_at_l(qr, Wo, off[b] + j, p.w, va, lw, &v) : (sino_at(qr, Wo, off[b] + j, p.w, &a0, &a1) ? (v = a0 + fz * (a1 - a0), 1) : 0);
+            if (ok) sino[((size_t)iz * nbin + b) * Wsn + j] += p.x * v;
             continue;
         }
-        const float e = __ldg(fe + f) + rt * (p.y + p.z), fl = floorf(e), t = e - fl;
+        const float e = __ldg(fe + f) + rt * (p.y + fz), fl = floorf(e), t = e - fl;
         for (int h = 0; h < 2; h++) {
             const float w = h ? t : 1.0f - t;
             if (w == 0.0f) continue;
             int bt = (b + ((int)fl + h) * st) % nbin;
             if (bt < 0) bt += nbin;
-            if (sino_at(qr, Wo, off[bt] + j, p.w, &a0, &a1)) sino[((size_t)iz * nbin + bt) * Wsn + j] += w * p.x * (a0 + p.z * (a1 - a0));
+            const int ok = lz ? sino_at_l(qr, Wo, off[bt] + j, p.w, va, lw, &v) : (sino_at(qr, Wo, off[bt] + j, p.w, &a0, &a1) ? (v = a0 + fz * (a1 - a0), 1) : 0);
+            if (ok) sino[((size_t)iz * nbin + bt) * Wsn + j] += w * p.x * v;
         }
     }
 }
@@ -472,7 +503,7 @@ static void flush(gpipe *g)
         cudaMemcpyAsync(g->d_fb, g->h_fb + (size_t)hs * cap, sizeof(int) * g->n, cudaMemcpyHostToDevice, 0);
         const dim3 g3 = {(unsigned)((g->Wsn + 255) / 256), (unsigned)R->nz, 1};
         const int st = g->G->split > 1 ? g->G->split : 1;
-        sino_k<<<g3, 256>>>(g->d_q, g->slot, g->d_par, g->d_fb, g->d_off, g->d_fe, (float)(g->G->rowtime / st), st, g->n, R->nz, g->G->nbin, g->Wsn, g->G->Wo, g->d_sino);
+        sino_k<<<g3, 256>>>(g->d_q, g->slot, g->d_par, g->d_fb, g->d_off, g->d_fe, (float)(g->G->rowtime / st), st, g->n, R->nz, g->G->nbin, g->Wsn, g->G->Wo, g->G->vtap, g->d_sino);
     } else {
         cudaMemcpyAsync(g->d_ang, g->h_ang + (size_t)hs * 4 * cap, sizeof(float) * 4 * g->n, cudaMemcpyHostToDevice, 0);
         bpq_k<<<grd, blk>>>(g->d_q, g->slot, g->d_par, g->d_ang, g->d_fe, (float)(g->G->rowtime * 2 * M_PI / g->G->nbin), g->n, R->nz, R->ny, R->nx, g->G->Wo, g->d_vol);
@@ -496,8 +527,10 @@ static void queue(gpipe *g, int f, int k, int r0, int nr)
         float wgt, fv;
         int iv;
         hp[iz] = make_float4(0, 0, 0, 0);
-        if (fbp_slice_w(G, R, g->S, k, iz, &wgt, &iv, &fv) && iv - r0 >= 0 && iv - r0 + 1 < nr)   /* w: the axis shift at this row */
-            hp[iz] = make_float4(wgt, (float)(iv - r0), fv, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1)))), g->qpairs++;
+        if (fbp_slice_w(G, R, g->S, k, iz, &wgt, &iv, &fv) && iv - r0 >= 0 && iv - r0 + 1 < nr) {   /* w: the axis shift at this row */
+            const int a = G->vtap, lz = a < 2 || (iv - r0 - (a - 1) >= 0 && iv - r0 + a < nr);   /* Lanczos taps all in the band */
+            hp[iz] = make_float4(wgt, (float)(iv - r0), lz ? fv : fv + 2.0f, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1)))), g->qpairs++;
+        }
     }
     if (g->h_fb) g->h_fb[(size_t)g->hset * cap + f] = G->bin[k];
     const double th = G->th[k], cs = cos(th), sn = sin(th), u0 = G->c + G->uoff;

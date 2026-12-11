@@ -129,8 +129,10 @@ void fbp_rows(const fbp_geo *G, const fbp_roi *R, int k, int *r0, int *r1)
         *r0 = *r1 = 0;
         return;
     }
-    *r0 = (int)floor(v0);
-    *r1 = (int)floor(v1) + 2;
+    const int e = G->vtap > 1 ? G->vtap - 1 : 0;   /* the interpolation's extra rows each side */
+    *r0 = (int)floor(v0) - e;
+    *r1 = (int)floor(v1) + 2 + e;
+    if (*r0 < 0) *r0 = 0;
     if (*r1 > G->H) *r1 = G->H;
 }
 

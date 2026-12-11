@@ -29,8 +29,17 @@ typedef struct {
     float *stripe[ACQ_MAXPART];       /* exp(fixed-pattern column offset) per part (--destripe), or nullptr */
     int norm, air0, air1;             /* per-frame beam normalisation from the leftmost part's air columns [air0, air1) */   /* z of frame 0 (mm); helix pitch (rows per turn); axis column, its tilt (px per row); rows per mm */
 } rctx;
+/* decoded frames held in RAM for a range of slices (vol's decode-once window): every container file the range needs, decoded once,
+   rows [a0, a1) of the range's band plus the filters' margins. A box inside the range copies its rows from here instead of decoding */
+typedef struct fcache fcache;
+/* the bytes such a window takes (f32 rows of every part) */
+double rctx_fcache_bytes(const rctx *X, const fbp_geo *G, const fbp_roi *R);
+/* decode the window for R on all threads; nullptr on a read error. o (optional): the decode's time and bytes added */
+fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o);
+void rctx_fcache_free(fcache *c);
 typedef struct {
     int gpu, batch, bp, verbose;
+    const fcache *fc;   /* nullptr: decode the containers */
     /* bp 3 (raw sinograms): called with the device sinograms (nz x nbin x W) before the pipeline is freed */
     void (*sino)(void *u, float *d_sino, int nbin, int W, const fbp_geo *G, const fbp_roi *R);
     void *u;

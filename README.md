@@ -67,6 +67,13 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   `recon-remark v1 TAB layer TAB tier TAB key TAB est_ms TAB reason TAB fix` (tier 1: the stage that bounds the run; src/obs.h);
   `RECON_REMARKS=FILE` appends them to FILE. A 128 x 512 x 512 box of PHerc0306B (16,369 frames, 32 threads, RTX 5060 Ti): 42.6 s,
   decode-bound (27.4 s of wall; 31 GB of containers at 3 GB/s from the cache), device idle 30 %, sinogram accumulation 46x its floor
+- `vol` decodes once per window of slices: the container files a window of whole slabs needs are decoded once into RAM (rows of
+  the window's band plus the filters' margins, f32) and every slab of the window copies its rows from there, instead of decoding
+  each frame again for each of the ~76 slabs its rows reach. `--window GB` (default half the RAM available at the start; 0: decode
+  per slab) bounds it; the window is the most slabs that fit (PHerc0306B: 128 slices = 55 GB). Output as before (8 of 50.3 M u8
+  voxels differ by 1, the device's summation order). The u8 slices are written a zarr chunk's depth (128 slices) at a time: slab-sized
+  writes rewrote each 128-deep chunk once per slab (decompress, merge, recompress; 19 MB/s on whole slices). A slab is listed as
+  done once its chunk block is written, so a stopped run redoes at most one block
 - projections over a slow network share: `RECON_UPC_CACHE=DIR` keeps a least-recently-used copy of the compressed containers there
   (`RECON_UPC_CACHE_GB`, default 120), so repeat runs over one region read a local disk
 - then, on the 8-bit volume (`tools/ink/denoise_void.py`, `tools/ink/void2.py`): a linear Noise2Inverse filter fitted on the

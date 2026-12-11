@@ -43,7 +43,172 @@ typedef struct {
     _Atomic int64_t ns[5];   /* thread time per stage, ns: decode, flat + stitch, phase, filter, backprojection */
     double t0;
     int64_t total;
+    const fcache *fc;          /* decoded frames in RAM (vol's window), or nullptr */
+    _Atomic int64_t fc_copies; /* files taken from it */
 } roijob;
+
+/* the frames box R needs (need[k] for every frame k; Noise2Inverse keeps the bins b mod split = part). Returns their number */
+static int64_t need_of(const rctx *X, const fbp_geo *G, const fbp_roi *R, uint8_t *need)
+{
+    int64_t nneed = fbp_frames(G, R, need);
+    if (X->split > 1) {   /* Noise2Inverse: only the angular bins b with b mod split = part (all turns of each) */
+        nneed = 0;
+        for (int64_t k = 0; k < X->nf; k++) need[k] = need[k] && G->bin[k] % X->split == X->part, nneed += need[k];
+    }
+    return nneed;
+}
+
+/* the container files (scan, file) holding a needed frame; *nj of them, the arrays the caller's */
+static void jobs_of(const rctx *X, const uint8_t *need, int **js, int **jf, int *nj)
+{
+    const acq *A = &X->A;
+    const int fpf = A->p[0].fpf, cap = (int)(X->nf / fpf + X->nscan);
+    *js = xmalloc(sizeof(int) * (size_t)cap), *jf = xmalloc(sizeof(int) * (size_t)cap), *nj = 0;
+    for (int s = 0; s < X->nscan; s++) {
+        const int n = acq_find(&A->p[0], ACQ_PROJ, s)->n;
+        for (int j = 0; j * fpf < n; j++) {
+            int any = 0;
+            for (int f = j * fpf; f < n && f < (j + 1) * fpf; f++) any |= need[X->kbase[s] + f];
+            if (any) (*js)[*nj] = s, (*jf)[(*nj)++] = j;
+        }
+    }
+}
+
+/* the rows [R0, R1) file (si, fj)'s needed frames reach in box R, the band [A0, A1) to decode around them (the filters' margins) and
+   the last needed frame. -1: none */
+static int file_band(const acq *A, const prep *P, const fbp_geo *G, const fbp_roi *R, const uint8_t *need, int64_t kb, int si, int fj, int *R0,
+                     int *R1, int *A0, int *A1, int *last)
+{
+    const int fpf = A->p[0].fpf, n = acq_find(&A->p[0], ACQ_PROJ, si)->n, f0 = fj * fpf, f1 = f0 + fpf < n ? f0 + fpf : n;
+    *R0 = P->H, *R1 = 0, *last = -1;
+    for (int f = f0; f < f1; f++) {
+        if (!need[kb + f]) continue;
+        int r0, r1;
+        fbp_rows(G, R, (int)(kb + f), &r0, &r1);
+        if (r1 > r0) *R0 = r0 < *R0 ? r0 : *R0, *R1 = r1 > *R1 ? r1 : *R1, *last = f;
+    }
+    if (*last < 0) return -1;
+    const int m = P->pm + P->ur;
+    *A0 = *R0 - m < 0 ? 0 : *R0 - m, *A1 = *R1 + m > P->H ? P->H : *R1 + m;
+    return 0;
+}
+
+/* the decode-once window: per file, every part's frames 0 .. n-1 of rows [a0, a1) as upc_read returns them */
+typedef struct { upc_frames F[ACQ_MAXPART]; int a0, a1, n; } fc_file;
+struct fcache {
+    int nscan, nfile;     /* files per scan (the most of any scan) */
+    fc_file **f;          /* [scan * nfile + file], nullptr: not held */
+    const rctx *X;
+    const fbp_geo *G;
+    const fbp_roi *R;
+    const uint8_t *need;
+    int *js, *jf;
+    _Atomic int bad;
+    _Atomic int64_t ns, frames;
+};
+
+/* file (si, fj)'s frames 0 .. n-1, rows [a0, a1), copied from the window into F (the caller frees F[p].f, as upc_read's). 1 when the
+   window holds them */
+static int fc_get(const fcache *c, int si, int fj, int n, int a0, int a1, int np, upc_frames *F)
+{
+    const fc_file *e = c && si < c->nscan && fj < c->nfile ? c->f[(size_t)si * c->nfile + fj] : nullptr;
+    if (!e || e->n < n || e->a0 > a0 || e->a1 < a1) return 0;
+    const int na = a1 - a0, nc = e->a1 - e->a0;
+    for (int p = 0; p < np; p++) {
+        const upc_frames *s = &e->F[p];
+        const size_t W = (size_t)s->W;
+        F[p] = (upc_frames){.f = xmalloc(sizeof(float) * (size_t)n * na * W), .n = n, .H = na, .W = s->W, .Hfull = s->Hfull, .step = s->step};
+        for (int i = 0; i < n; i++) memcpy(F[p].f + (size_t)i * na * W, s->f + ((size_t)i * nc + (a0 - e->a0)) * W, sizeof(float) * na * W);
+    }
+    return 1;
+}
+
+static void fc_fill(void *u, int64_t ji)
+{
+    fcache *c = u;
+    if (c->bad) return;
+    const rctx *X = c->X;
+    const acq *A = &X->A;
+    const int si = c->js[ji], fj = c->jf[ji];
+    int R0, R1, A0, A1, last;
+    if (file_band(A, &X->P, c->G, c->R, c->need, X->kbase[si], si, fj, &R0, &R1, &A0, &A1, &last)) return;
+    const double t = now_s();
+    fc_file *e = xcalloc(1, sizeof *e);
+    e->a0 = A0, e->a1 = A1, e->n = last - fj * A->p[0].fpf + 1;
+    for (int p = 0; p < A->np; p++) {
+        char path[1200];
+        acq_file(&A->p[p], acq_find(&A->p[p], ACQ_PROJ, si), fj, path, sizeof path);
+        if (upc_read(path, &e->F[p], e->n, A0, A1)) {
+            fprintf(stderr, "roi: cannot read %s\n", path);
+            c->bad = 1;
+            for (int q = 0; q < p; q++) free(e->F[q].f);
+            free(e);
+            return;
+        }
+    }
+    c->f[(size_t)si * c->nfile + fj] = e;
+    c->ns += (int64_t)((now_s() - t) * 1e9), c->frames += e->n;
+}
+
+static fcache *fc_plan(const rctx *X, const fbp_geo *G, const fbp_roi *R, int *nj)
+{
+    fcache *c = xcalloc(1, sizeof *c);
+    uint8_t *need = xmalloc((size_t)X->nf);
+    need_of(X, G, R, need);
+    c->X = X, c->G = G, c->R = R, c->need = need, c->nscan = X->nscan;
+    for (int s = 0; s < X->nscan; s++) {
+        const int n = acq_find(&X->A.p[0], ACQ_PROJ, s)->n, nfl = (n + X->A.p[0].fpf - 1) / X->A.p[0].fpf;
+        c->nfile = nfl > c->nfile ? nfl : c->nfile;
+    }
+    jobs_of(X, need, &c->js, &c->jf, nj);
+    c->f = xcalloc((size_t)c->nscan * c->nfile, sizeof *c->f);
+    return c;
+}
+
+double rctx_fcache_bytes(const rctx *X, const fbp_geo *G, const fbp_roi *R)
+{
+    int nj;
+    fcache *c = fc_plan(X, G, R, &nj);
+    double b = 0;
+    for (int j = 0; j < nj; j++) {
+        int R0, R1, A0, A1, last;
+        if (!file_band(&X->A, &X->P, G, R, c->need, X->kbase[c->js[j]], c->js[j], c->jf[j], &R0, &R1, &A0, &A1, &last))
+            for (int p = 0; p < X->A.np; p++) b += 4.0 * (last - c->jf[j] * X->A.p[0].fpf + 1) * (A1 - A0) * X->P.W;
+    }
+    rctx_fcache_free(c);
+    return b;
+}
+
+fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o)
+{
+    int nj;
+    fcache *c = fc_plan(X, G, R, &nj);
+    double io0[4], io1[4];
+    upc_io(io0);
+    const double t = now_s();
+    par_for(nj, fc_fill, c);
+    upc_io(io1);
+    if (o) {
+        const obs d = {.wall = now_s() - t, .threads = recon_threads(), .frames = c->frames, .cpu_s = {c->ns * 1e-9}, .io_hit_b = io1[0] - io0[0],
+                       .io_miss_b = io1[1] - io0[1], .io_src_b = io1[2] - io0[2], .fetch_s = io1[3] - io0[3]};
+        obs_add(o, &d);
+    }
+    free(c->js), free(c->jf), c->js = c->jf = nullptr;
+    free((void *)c->need), c->need = nullptr;
+    if (c->bad) rctx_fcache_free(c), c = nullptr;
+    return c;
+}
+
+void rctx_fcache_free(fcache *c)
+{
+    if (!c) return;
+    for (size_t i = 0; c->f && i < (size_t)c->nscan * c->nfile; i++)
+        if (c->f[i]) {
+            for (int p = 0; p < ACQ_MAXPART; p++) free(c->f[i]->F[p].f);
+            free(c->f[i]);
+        }
+    free(c->f), free(c->js), free(c->jf), free((void *)c->need), free(c);
+}
 
 static float *take_acc(roijob *J, int *id)
 {
@@ -104,31 +269,25 @@ static void do_file(void *u, int64_t ji)
     const prep *P = J->P;
     const fbp_geo *G = J->G;
     const int si = J->jscan[ji], fj = J->jfile[ji], fpf = A->p[0].fpf;
-    const acq_scan *S0 = acq_find(&A->p[0], ACQ_PROJ, si);
-    const int f0 = fj * fpf, f1 = f0 + fpf < S0->n ? f0 + fpf : S0->n;
+    const int f0 = fj * fpf;
     const int64_t kb = J->kbase[si];
-    /* rows the file's frames need, and the band to decode around them */
-    int R0 = P->H, R1 = 0, last = -1;
-    for (int f = f0; f < f1; f++) {
-        if (!J->need[kb + f]) continue;
-        int r0, r1;
-        fbp_rows(G, J->R, (int)(kb + f), &r0, &r1);
-        if (r1 > r0) R0 = r0 < R0 ? r0 : R0, R1 = r1 > R1 ? r1 : R1, last = f;
-    }
-    if (last < 0) return;
-    const int m = P->pm + P->ur, A0 = R0 - m < 0 ? 0 : R0 - m, A1 = R1 + m > P->H ? P->H : R1 + m, na = A1 - A0, nr = R1 - R0;
+    int R0, R1, A0, A1, last;
+    if (file_band(A, P, G, J->R, J->need, kb, si, fj, &R0, &R1, &A0, &A1, &last)) return;
+    const int na = A1 - A0, nr = R1 - R0;
     upc_frames F[ACQ_MAXPART];
     double tm = now_s();
-    for (int p = 0; p < A->np; p++) {
-        char path[1200];
-        acq_file(&A->p[p], acq_find(&A->p[p], ACQ_PROJ, si), fj, path, sizeof path);
-        if (upc_read(path, &F[p], last - f0 + 1, A0, A1)) {
-            fprintf(stderr, "roi: cannot read %s\n", path);
-            J->bad = 1;
-            for (int q = 0; q < p; q++) free(F[q].f);
-            return;
+    if (fc_get(J->fc, si, fj, last - f0 + 1, A0, A1, A->np, F)) J->fc_copies++;
+    else
+        for (int p = 0; p < A->np; p++) {
+            char path[1200];
+            acq_file(&A->p[p], acq_find(&A->p[p], ACQ_PROJ, si), fj, path, sizeof path);
+            if (upc_read(path, &F[p], last - f0 + 1, A0, A1)) {
+                fprintf(stderr, "roi: cannot read %s\n", path);
+                J->bad = 1;
+                for (int q = 0; q < p; q++) free(F[q].f);
+                return;
+            }
         }
-    }
     tick(J, 0, &tm);
     int aid = -1;
     float *acc = J->gpu ? nullptr : take_acc(J, &aid);
@@ -374,11 +533,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
     }
     if (incomplete) printf("recon: WARNING %lld of %d slices lack some angles (outside the scanned range?)\n", (long long)incomplete, R->nz);
     uint8_t *need = xmalloc((size_t)nf);
-    int64_t nneed = fbp_frames(G, R, need);
-    if (X->split > 1) {   /* Noise2Inverse: only the angular bins b with b mod split = part (all turns of each) */
-        nneed = 0;
-        for (int64_t k = 0; k < nf; k++) need[k] = need[k] && G->bin[k] % X->split == X->part, nneed += need[k];
-    }
+    const int64_t nneed = need_of(X, G, R, need);
     if (bo->verbose) {   /* sinogram modes put each frame at its bin's centre angle: how far that moves the box's farthest point */
         double dev = 0, rmax = 0;
         for (int64_t k = 0; k < nf; k++)
@@ -387,16 +542,8 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
         printf("recon: frames sit within %.3g rad of their bin centres: up to %.3f px at the box's farthest point (%.0f px from the axis)\n", dev,
                dev * rmax, rmax);
     }
-    const int nscan = X->nscan;
-    int njob = 0, *jscan = xmalloc(sizeof(int) * (size_t)(nf / A->p[0].fpf + nscan)), *jfile = xmalloc(sizeof(int) * (size_t)(nf / A->p[0].fpf + nscan));
-    for (int s = 0; s < nscan; s++) {
-        const int n = acq_find(&A->p[0], ACQ_PROJ, s)->n, fpf = A->p[0].fpf;
-        for (int j = 0; j * fpf < n; j++) {
-            int any = 0;
-            for (int f = j * fpf; f < n && f < (j + 1) * fpf; f++) any |= need[X->kbase[s] + f];
-            if (any) jscan[njob] = s, jfile[njob++] = j;
-        }
-    }
+    int njob, *jscan, *jfile;
+    jobs_of(X, need, &jscan, &jfile, &njob);
     const int T = recon_threads();
     if (bo->verbose)
         printf("recon: box %d x %d x %d at Z0 %.1f (dx %.2f), %lld frames from %d files per part, %d threads\n", R->nz, R->ny, R->nx, R->Z0, R->dx,
@@ -404,7 +551,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
     const size_t nv = (size_t)R->nz * R->ny * R->nx;
     int64_t kbase[ACQ_MAXSCAN];
     memcpy(kbase, X->kbase, sizeof kbase);
-    roijob J = {.stripe = {X->stripe[0], X->stripe[1], X->stripe[2], X->stripe[3]}, .norm = X->norm, .air0 = X->air0, .air1 = X->air1, .A = A, .P = P, .G = G, .R = R, .S = S, .need = need, .jscan = jscan, .jfile = jfile, .kbase = kbase, .nacc = T,
+    roijob J = {.stripe = {X->stripe[0], X->stripe[1], X->stripe[2], X->stripe[3]}, .norm = X->norm, .air0 = X->air0, .air1 = X->air1, .A = A, .P = P, .G = G, .R = R, .S = S, .need = need, .jscan = jscan, .jfile = jfile, .kbase = kbase, .nacc = T, .fc = bo->fc,
                 .mu = PTHREAD_MUTEX_INITIALIZER, .t0 = now_s(), .total = nneed};
     J.acc = xcalloc((size_t)T, sizeof(float *)), J.free_acc = xmalloc(sizeof(int) * T);
     int rc = 0;
@@ -424,6 +571,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
     if (!rc) {
         par_for(njob, do_file, &J);
         rc = J.bad;
+        if (bo->fc && J.fc_copies < njob) printf("recon: %lld of %d files decoded outside the window\n", (long long)(njob - J.fc_copies), njob);
         if (J.gpu && bo->bp == 3 && bo->sino) {
             int nb, W;
             const int *off;

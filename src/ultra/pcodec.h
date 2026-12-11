@@ -33,6 +33,9 @@ int pc_decode(const uint8_t *s, size_t len, int upto, float *f32, uint16_t *u16)
 /* the same, only rows [r0, r1) of each frame into f32 (upto x (r1 - r0) x W): the decoder still runs over whole frames, the memory
    is the band's (recon) */
 int pc_decode_rows(const uint8_t *s, size_t len, int upto, int r0, int r1, float *f32);
+/* recon: the lossy quantiser alone, as pc_encode's: q of N source values and the cell table (what each q decodes to), at most cap
+   cells. Returns the cell count, 0 when the step is too fine or memory runs out */
+int pc_quantise(const uint16_t *z, size_t N, float step, const pc_noise *m, uint16_t *q, float *cell, int cap);
 /* noise model from dark frames and flat frames (u16, nd and nf frames of H x W): median per-pixel temporal read variance, dark level
    (median of the per-pixel dark means), gain = median over pixels of (flat variance - dark variance) / flat mean, with each flat frame
    scaled to the mean beam intensity first */

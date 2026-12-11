@@ -6,7 +6,10 @@
 #include "pband.h"
 #include "recon.h"
 #include "upc.h"
+#include "h5.h"
+#include "pcodec.h"
 #include <ftw.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +31,9 @@ static int add(const char *p, const struct stat *sb, int type, struct FTW *f)
 typedef struct {
     const char *dst;
     int B, k;   /* band rows; re-quantisation: k stored cells into one (1: lossless on the stored cells) */
+    const char *raw;   /* --raw ROOT: the source frames (u16 HDF5, the same tree without .upc / .pbd), quantised at step sigmas */
+    float step;
+    _Atomic int64_t same1, diff1;   /* raw at the stored step: values equal / unequal to the stored cells */
     _Atomic int64_t in_b, out_b, copied_b, nconv, ncopy, bad;
     _Atomic int64_t done;
     double t0;
@@ -109,10 +115,42 @@ static void one(void *u, int64_t k)
     upc_frames F = {0};
     int conv = is_upc && !upc_field(c, n, "kind", kind, sizeof kind) && !strcmp(kind, "proj") &&
                !(is_pbd ? pbc_stream(c, n, &cell, &ncell, &m) : stream_of(c, n, &cell, &ncell, &m)) && !upc_decode(c, n, &F, 0, 0, 0);
+    uint16_t *rawz = nullptr;
+    if (conv && J->raw) {   /* the raw frames of this container */
+        char rp[4200];
+        snprintf(rp, sizeof rp, "%s%.*s", J->raw, (int)(strlen(src + srclen) - 4), src + srclen);
+        size_t rn;
+        uint8_t *rb = read_all(rp, &rn);
+        static _Thread_local h5ds D;
+        if (!rb || h5_dataset(rb, rn, "/entry_0000/instrument/det3/data", &D) || D.ndim != 3 || D.esize != 2 || (int)D.dim[0] < F.n ||
+            (int)D.dim[1] != F.H || (int)D.dim[2] != F.W) {
+            fprintf(stderr, "pbconv: no raw frames matching %s in %s: skipped\n", src, rp);
+            free(rb), free(F.f), free(c), J->done++;
+            return;
+        }
+        rawz = xmalloc((size_t)D.fbytes * F.n);
+        for (int i = 0; i < F.n; i++) memcpy((uint8_t *)rawz + D.fbytes * i, rb + D.frame[i], D.fbytes);
+        free(rb);
+    }
     if (conv) {
         const size_t np = (size_t)F.n * F.H * F.W;
         uint16_t *q = xmalloc(sizeof(uint16_t) * np);
-        for (size_t i = 0; i < np && conv; i++) {
+        float *cell2 = nullptr;
+        int ncell2 = ncell;
+        if (rawz) {   /* pcodec's quantiser at --step on the raw frames; at the stored step the values must be the stored cells */
+            cell2 = xmalloc(sizeof(float) * 65536);
+            const pc_noise nm = {m.gain, m.offset, m.rvar};
+            ncell2 = pc_quantise(rawz, np, J->step, &nm, q, cell2, 65536);
+            if (!ncell2) { fprintf(stderr, "pbconv: step %g too fine for %s\n", J->step, src); conv = 0; }
+            if (conv && fabsf(J->step - m.step) < 1e-6f * m.step) {
+                int64_t d = 0;
+                for (size_t i = 0; i < np; i++) d += cell2[q[i]] != F.f[i];
+                J->diff1 += d, J->same1 += (int64_t)np - d;
+            }
+            for (size_t i = 0; conv && i < np; i++) F.f[i] = cell2[q[i]];
+            m.step = J->step;
+        }
+        for (size_t i = 0; !rawz && i < np && conv; i++) {
             uint32_t lo = 0, hi = (uint32_t)ncell - 1;
             while (lo < hi) {
                 const uint32_t mm = (lo + hi) / 2;
@@ -124,9 +162,7 @@ static void one(void *u, int64_t k)
         }
         /* --requant k: cells j k .. j k + k - 1 become cell j, decoded as pcodec decodes a cell: the midpoint of the source values it
            holds (each stored cell's value + g step^2 / 12, its own correction undone) less g (k step)^2 / 12 */
-        float *cell2 = nullptr;
-        int ncell2 = ncell;
-        if (conv && J->k > 1) {
+        if (conv && !rawz && J->k > 1) {
             ncell2 = (ncell + J->k - 1) / J->k;
             cell2 = xmalloc(sizeof(float) * (size_t)ncell2);
             const double c1 = m.gain * m.step * m.step / 12.0;
@@ -153,6 +189,7 @@ static void one(void *u, int64_t k)
         }
         t += (size_t)sprintf(text + t, "codec pband %d\n", J->B);
         if (J->k > 1) t += (size_t)sprintf(text + t, "requant %d\n", J->k);
+        if (rawz) t += (size_t)sprintf(text + t, "raw step %g\n", J->step);
         upc_frames G = {0};
         uint8_t *box = nullptr;
         if (s) {   /* the new container, decoded back and compared before it is written */
@@ -169,7 +206,8 @@ static void one(void *u, int64_t k)
         }
         free(s), free(text), free(box), free(G.f);
     }
-    free(F.f);
+    free(F.f), free(rawz);
+    if (!conv && J->raw && is_upc && !strcmp(kind, "proj")) { free(c), J->bad++, J->done++; return; }   /* never the stored cells in a raw tree */
     if (!conv) {
         if (write_file(out, c, n, nullptr, 0)) J->bad++, fprintf(stderr, "pbconv: cannot write %s\n", out);
         J->copied_b += (int64_t)n, J->ncopy++;
@@ -183,10 +221,10 @@ static void one(void *u, int64_t k)
 
 static int cmd_pbconv(int argc, char **argv)
 {
-    static const char *const known[] = {"scroll", "out", "band", "only", "list", "requant", nullptr};
+    static const char *const known[] = {"scroll", "out", "band", "only", "list", "requant", "raw", "step", nullptr};
     const opts o = {argc, argv, known};
     const char *src = opt_s(&o, "scroll", nullptr), *dst = opt_s(&o, "out", nullptr), *only = opt_s(&o, "only", nullptr);
-    if (opt_check(&o, "--scroll DIR --out DIR [--band 32] [--only SUBSTRING] [--list FILE] [--requant K]") || !src || !dst) return 2;
+    if (opt_check(&o, "--scroll DIR --out DIR [--band 32] [--only SUBSTRING] [--list FILE] [--requant K | --raw ROOT --step S]") || !src || !dst) return 2;
     const char *lf = opt_s(&o, "list", nullptr);
     srclen = strlen(src);
     while (srclen > 1 && src[srclen - 1] == '/') srclen--;
@@ -215,11 +253,16 @@ static int cmd_pbconv(int argc, char **argv)
         nfiles = k, free(L);
     }
     job J = {.dst = dst, .B = (int)opt_i(&o, "band", 32), .k = (int)opt_i(&o, "requant", 1), .t0 = now_s()};
+    J.raw = opt_s(&o, "raw", nullptr), J.step = (float)opt_f(&o, "step", 1.0);
+    if (J.raw && (J.k > 1 || !(J.step > 0))) return fprintf(stderr, "pbconv: --raw takes --step S > 0 and no --requant\n"), 2;
     if (J.k < 1) return fprintf(stderr, "pbconv: --requant K needs K >= 1\n"), 2;
     printf("pbconv: %zu files from %s into %s, bands of %d rows\n", nfiles, src, dst, J.B);
     par_for((int64_t)nfiles, one, &J);
     printf("pbconv: %lld converted (%.2f GB -> %.2f GB, %.2f%%), %lld copied (%.2f GB), %lld failed, %.0f s\n", (long long)J.nconv, J.in_b / 1e9,
            J.out_b / 1e9, J.in_b ? 100.0 * J.out_b / J.in_b : 0, (long long)J.ncopy, J.copied_b / 1e9, (long long)J.bad, now_s() - J.t0);
+    if (J.raw && J.same1 + J.diff1)
+        printf("pbconv: at the stored step the raw frames give the stored cells: %lld of %lld values differ\n", (long long)J.diff1,
+               (long long)(J.same1 + J.diff1));
     for (size_t i = 0; i < nfiles; i++) free(files[i]);
     free(files);
     return J.bad != 0;

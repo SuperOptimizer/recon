@@ -184,6 +184,33 @@ static size_t enc_raw(const uint16_t *const *frames, int n, int H, int W, uint8_
     return (size_t)(pay - dst) + (size_t)n * N * 2;
 }
 
+/* recon: pc_encode's lossy quantiser alone (the same q and cell table) */
+int pc_quantise(const uint16_t *z, size_t N, float step, const pc_noise *m, uint16_t *q, float *cell, int cap)
+{
+    if (!(step > 0)) return 0;
+    const double qm = gat(65535, m) / step + 1;
+    if (!(qm < 65535 && qm + 1 <= 1 << 17)) return 0;
+    const int ncell = (int)lrintf(gat(65535, m) / step) + 2;
+    if (ncell > cap) return 0;
+    uint16_t *lut = malloc(65536 * sizeof *lut);
+    int32_t *lo = malloc((size_t)ncell * 4), *hi = malloc((size_t)ncell * 4);
+    if (!lut || !lo || !hi) return free(lut), free(lo), free(hi), 0;
+    for (int i = 0; i < ncell; i++) lo[i] = -1;
+    for (int v = 0; v < 65536; v++) {
+        const int i = (int)lrintf(gat((float)v, m) / step);
+        lut[v] = (uint16_t)i;
+        if (lo[i] < 0) lo[i] = v;
+        hi[i] = v;
+    }
+    for (int i = 0; i < ncell; i++) {
+        const double g = m->gain, a = g * i * step / 2;
+        cell[i] = (float)(lo[i] < 0 ? (a * a - 0.375 * g * g - m->rvar) / g + m->offset : (lo[i] + hi[i]) / 2.0 - g * step * step / 12);
+    }
+    for (size_t i = 0; i < N; i++) q[i] = lut[z[i]];
+    free(lut), free(lo), free(hi);
+    return ncell;
+}
+
 size_t pc_encode(const uint16_t *const *frames, int n, int H, int W, float step, const pc_noise *m, uint8_t *dst)
 {
     const size_t N = (size_t)H * W;

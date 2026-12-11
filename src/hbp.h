@@ -16,6 +16,7 @@ typedef struct {
     int P, Wo;
     float u0, x0, y0, dx;
     int nx, ny;
+    int interp;   /* 0 linear, 1 Keys cubic */
 } hbp_geo;
 typedef struct hbp hbp;
 /* u0 (host, P values) overrides g->u0 per row when not nullptr (rows that store a window of the detector).

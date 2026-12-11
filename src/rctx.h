@@ -20,6 +20,10 @@ typedef struct {
     int gpm;                          /* the generalised Paganin method */
     int thetaw;                       /* the angular filter as a Wiener filter */
     double thetan;                    /* its noise power (0: from the data) */
+    int interp;                       /* backprojection interpolation: 0 linear, 1 Keys cubic */
+    double hbp_err, hbp_os;
+    double taper;                     /* helical edge taper rows (0: the turn overlap, H - pitch) */
+    int fine;                         /* 1: reconstruct on a half-voxel xy grid, then 2 x 2 means */
     int split, part;                  /* reconstruct from the angular bins b with b mod split = part (Noise2Inverse); 1: all */
     float *stripe[ACQ_MAXPART];       /* exp(fixed-pattern column offset) per part (--destripe), or nullptr */
     int norm, air0, air1;             /* per-frame beam normalisation from the leftmost part's air columns [air0, air1) */   /* z of frame 0 (mm); helix pitch (rows per turn); axis column, its tilt (px per row); rows per mm */

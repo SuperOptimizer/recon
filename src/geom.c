@@ -34,10 +34,10 @@ static double para(const double *y, int n, int *bi)   /* the sub-sample offset o
 
 static int cmd_geom(int argc, char **argv)
 {
-    static const char *const known[] = {"scroll", "cache", "calib", "pairs", "band", "every", nullptr};
+    static const char *const known[] = {"scroll", "cache", "calib", "pairs", "band", "every", "frames", nullptr};
     const opts o = {argc, argv, known};
     const char *dir = opt_s(&o, "scroll", nullptr), *cal = opt_s(&o, "calib", nullptr);
-    if (opt_check(&o, "--scroll DIR --calib FILE [--cache DIR] [--pairs 8] [--band 100] [--every 10]") || !dir || !cal) return 2;
+    if (opt_check(&o, "--scroll DIR --calib FILE [--cache DIR] [--pairs 8] [--band 100] [--every 10] [--frames 1]") || !dir || !cal) return 2;
     acq A;
     prep P;
     calib C;
@@ -101,17 +101,24 @@ static int cmd_geom(int argc, char **argv)
             const double dz = S->z[(size_t)j * fpf] - S->z[(size_t)(j + tf) * fpf], pred = fabs(dz) * C.rows_per_mm;
             enum { RY = 4, RX = 3 };
             double y[(2 * RY + 1) * (2 * RX + 1)];
-            float *a = frame0(&P, &A, 0, S, j), *b = frame0(&P, &A, 0, S, j + tf);
-            if (!a || !b) return free(a), free(b), 1;
-            for (int ky = 0; ky <= 2 * RY; ky++)
-                for (int kx = 0; kx <= 2 * RX; kx++) {
-                    const int sy = (int)lrint(pred) - RY + ky, sx = kx - RX;
-                    corr c = {0};
-                    for (int r = 0; r + sy < H; r += 2)
-                        for (int u = 40; u < W - 40; u += 2) cadd(&c, a[(size_t)r * W + u], b[(size_t)(r + sy) * W + u + sx]);
-                    y[ky * (2 * RX + 1) + kx] = cval(&c);
-                }
-            free(a), free(b);
+            corr cs[(2 * RY + 1) * (2 * RX + 1)];
+            memset(cs, 0, sizeof cs);
+            const int nk = (int)opt_i(&o, "frames", 1), step = nk > 1 ? fpf / nk : 1;
+            for (int fk = 0; fk < nk && fk * step < fpf; fk++) {
+                float *a = framek(&P, &A, 0, S, j, fk * step), *b = framek(&P, &A, 0, S, j + tf, fk * step);
+                if (!a || !b) return free(a), free(b), 1;
+                for (int ky = 0; ky <= 2 * RY; ky++)
+                    for (int kx = 0; kx <= 2 * RX; kx++) {
+                        const int sy = (int)lrint(pred) - RY + ky, sx = kx - RX;
+                        corr *c = &cs[ky * (2 * RX + 1) + kx];
+                        for (int r = 0; r + sy < H; r += 2)   /* stage down: a's row r is b's row r + sy; up: b's row r is a's row r + sy */
+                            for (int u = 40; u < W - 40; u += 2)
+                                if (dz > 0) cadd(c, a[(size_t)r * W + u], b[(size_t)(r + sy) * W + u + sx]);
+                                else cadd(c, a[(size_t)(r + sy) * W + u], b[(size_t)r * W + u + sx]);
+                    }
+                free(a), free(b);
+            }
+            for (int i = 0; i < (2 * RY + 1) * (2 * RX + 1); i++) y[i] = cval(&cs[i]);
             int bi = 0;
             for (int i = 1; i < (2 * RY + 1) * (2 * RX + 1); i++)
                 if (y[i] > y[bi]) bi = i;
@@ -377,7 +384,7 @@ RECON_CMD(survey, cmd_survey, "defect survey measurements: beam (HA / TA overlap
 /* recon frame: one flat-fielded -log frame (frame 0 of file J of projection scan S of part P) as raw float32 H x W, for checks */
 static int cmd_frame(int argc, char **argv)
 {
-    static const char *const known[] = {"scroll", "cache", "part", "scan", "file", "out", "frames", nullptr};
+    static const char *const known[] = {"scroll", "cache", "part", "scan", "file", "out", "frames", "kind", "raw", nullptr};
     const opts o = {argc, argv, known};
     const char *dir = opt_s(&o, "scroll", nullptr), *out = opt_s(&o, "out", nullptr), *pn = opt_s(&o, "part", nullptr);
     if (opt_check(&o, "--scroll DIR --part NAME --scan K --file J --out F.f32 [--cache DIR]") || !dir || !out || !pn) return 2;
@@ -388,8 +395,10 @@ static int cmd_frame(int argc, char **argv)
     for (int q = 0; q < A.np; q++)
         if (!strcmp(A.p[q].name, pn)) p = q;
     if (p < 0) return fprintf(stderr, "frame: no part %s\n", pn), 1;
-    const acq_scan *S = acq_find(&A.p[p], ACQ_PROJ, (int)opt_i(&o, "scan", 0));
-    if (!S) return 1;
+    const char *kn = opt_s(&o, "kind", "proj");
+    const int kind = !strcmp(kn, "flat") ? ACQ_FLAT : !strcmp(kn, "dark") ? ACQ_DARK : ACQ_PROJ, raw = (int)opt_i(&o, "raw", 0);
+    const acq_scan *S = acq_find(&A.p[p], kind, (int)opt_i(&o, "scan", 0));
+    if (!S) return fprintf(stderr, "frame: no such scan\n"), 1;
     const int j = (int)opt_i(&o, "file", 0);
     char path[1200];
     acq_file(&A.p[p], S, j, path, sizeof path);
@@ -398,11 +407,15 @@ static int cmd_frame(int argc, char **argv)
     if (upc_read(path, &F, nfr, 0, 0)) return 1;
     for (int f = 0; f < F.n; f++) {
         float *x = F.f + (size_t)f * P.H * P.W;
+        if (raw) {
+            for (size_t i = 0; i < (size_t)P.H * P.W; i++) x[i] -= P.dark[p][i];
+            continue;
+        }
         prep_flat(&P, p, S->t[(size_t)j * A.p[p].fpf + f], 0, P.H, x);
         for (size_t i = 0; i < (size_t)P.H * P.W; i++) x[i] = -logf(fmaxf(x[i], 1e-6f));
     }
     const int rc = write_all(out, F.f, sizeof(float) * P.H * P.W * F.n);
-    printf("frame: %s scan %d file %d: %d x %d, angle %.3f deg, z %.4f mm -> %s\n", pn, S->id, j, P.W, P.H, S->ang[(size_t)j * A.p[p].fpf], S->z[(size_t)j * A.p[p].fpf], out);
+    printf("frame: %s scan %d file %d: %d x %d, angle %.3f deg, z %.4f mm -> %s\n", pn, S->id, j, P.W, P.H, kind == ACQ_PROJ ? S->ang[(size_t)j * A.p[p].fpf] : 0.0, kind == ACQ_PROJ ? S->z[(size_t)j * A.p[p].fpf] : 0.0, out);
     free(F.f), prep_free(&P), acq_free(&A);
     return rc;
 }

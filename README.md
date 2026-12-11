@@ -23,6 +23,7 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 | `recon calib --scroll DIR --out calib.txt` | part offsets, rotation axis and z scale (detector rows per mm of stage travel), measured from the projections |
 | `recon geom --scroll DIR --calib calib.txt` | axis column per detector-row band (tilt) in the static scans; drift between helix frames one turn apart |
 | `recon stripes --scroll DIR --calib calib.txt --cache DIR --out DIR/stripes.txt` | fixed-pattern column offsets (rings) of each part, for the default ring removal |
+| `recon flatcal --scroll DIR --calib calib.txt --cache DIR --theta 0.909` | the flat state (end-flat weight, or time interpolation) that leaves the smallest ring step at the HA / TA overlap radii, from full slices at three heights; writes `<cache>/flatw.txt` |
 | `recon flatchk --scroll DIR --calib calib.txt` | flat-field quality in the air columns along the helix (beam decay, refills, vertical-profile drift) |
 | `recon roi --scroll DIR --calib calib.txt --out box.f32 --z0 Z --nz N [--x0 --y0 --nx --ny] --gpu 1` | a box of slices (float32, 1/cm) |
 | `recon vol ... --out X.zarr [--slab 32] [--minutes M]` | a volume or box as an 8-bit zarr, slab by slab, resumable |
@@ -46,6 +47,16 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
 - `--norm 1`: per-frame and per-row beam normalisation (storage-ring decay and refills; flats exist only at the start and end)
 - ring removal: each part's fixed-pattern column offsets, measured once per scan with `recon stripes --out <cache>/stripes.txt`,
   removed from the flat-fielded projections (on by default when that file exists; `--destripe none` turns it off)
+- helical weights: every view of a voxel weighs the same (`--taper 1`, the default; the old sin^2 taper over the turn overlap is
+  `--taper 0`): split-half noise -1.8 % (PHerc0306B) and -1.35 % (PHerc0125), up to -5.6 % in overlap slices, no z seam change
+- flat state: measured per scan by `recon flatcal` into `<cache>/flatw.txt` (or set with `--flat-w W`; -1: flats interpolated in time
+  between the start and end series). PHerc0125: end-flat weight 0.05 (rms ring step at the HA / TA overlap 0.0060 1/cm, against 0.050
+  with end flats and 0.025 interpolated); PHerc0306B: interpolated (every state within 0.0003: its flats are static)
+- phase-retrieval defaults of `roi` / `vol` are the recipe's (delta/beta 250, no unsharp mask)
+- a shared GPU: `RECON_GPU_LOCK=FILE` holds an flock on FILE for each reconstructed box (slab), so other users of the card queue between
+  them; `RECON_GPU_YIELD=FILE` waits before each box while FILE is younger than 10 minutes
+- projections over a slow network share: `RECON_UPC_CACHE=DIR` keeps a least-recently-used copy of the compressed containers there
+  (`RECON_UPC_CACHE_GB`, default 120), so repeat runs over one region read a local disk
 - then, on the 8-bit volume (`tools/ink/denoise_void.py`, `tools/ink/void2.py`): a linear Noise2Inverse filter fitted on the
   even / odd angular halves plus a bilateral filter at twice the measured noise, and void zeroing that keeps every connected
   material component larger than the largest cluster pure noise makes at the same threshold, with a 2-voxel margin around it.

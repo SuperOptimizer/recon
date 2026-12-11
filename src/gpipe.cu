@@ -199,11 +199,12 @@ __global__ void sino_k(const float *__restrict__ q, size_t slot, const float4 *_
 
 /* the angular filter of one slice's sinogram rows (nbin x Wsn, circular in b): row b's column j is detector column off[b] + j, so the
    neighbours' columns are offset by off[b] - off[b +- 1] */
-__global__ void theta_k(const float *__restrict__ s, const int *__restrict__ off, int nbin, int Wsn, float a, float *__restrict__ o)
+__global__ void theta_k(const float *__restrict__ s, const int *__restrict__ off, int nbin, int Wsn, float a, int st, int part, float *__restrict__ o)
 {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
     if (j >= Wsn) return;
-    const int bm = b ? b - 1 : nbin - 1, bp = b + 1 < nbin ? b + 1 : 0;
+    if (st > 1 && b % st != part) { o[(size_t)b * Wsn + j] = 0.0f; return; }   /* the other half's bins stay empty */
+    const int bm = (b - st + nbin) % nbin, bp = (b + st) % nbin;   /* this half's neighbours */
     const int jm = j + off[b] - off[bm], jp = j + off[b] - off[bp];
     const float c = s[(size_t)b * Wsn + j], m = jm >= 0 && jm < Wsn ? s[(size_t)bm * Wsn + jm] : c, p = jp >= 0 && jp < Wsn ? s[(size_t)bp * Wsn + jp] : c;
     o[(size_t)b * Wsn + j] = (1 + 2 * a) * c - a * (m + p);
@@ -341,13 +342,13 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
             u0[b] = G->c + G->uoff - off[b];
         }
         const size_t ns = (size_t)R->nz * nbin * g->Wsn;
-        const hbp_geo hg = {.P = nbin, .Wo = g->Wsn, .u0 = 0, .x0 = (float)R->x0, .y0 = (float)R->y0, .dx = (float)R->dx, .nx = R->nx, .ny = R->ny};
+        const hbp_geo hg = {.P = nbin, .Wo = g->Wsn, .u0 = 0, .x0 = (float)R->x0, .y0 = (float)R->y0, .dx = (float)R->dx, .nx = R->nx, .ny = R->ny, .interp = G->interp};
         /* tile 32, error 0.2 px, windows sampled twice per column: hbpcmp on the disc phantom (P 13000) gives the direct sum's error in
            flat regions and +4 % on rims at 6.7x its speed (2026-12-02) */
         bad = ck(cudaMalloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
               ck(cudaMalloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
               ck(cudaMalloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(cudaMalloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
-              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, 32, 0.2, 2)));
+              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, 32, G->hbp_err > 0 ? G->hbp_err : 0.2, G->hbp_os > 0 ? G->hbp_os : 2)));
         if (mode == 3 && !bad) {   /* unit weights in place of the half-acquisition ones: rows go to the sinograms unfiltered */
             float *one = (float *)xmalloc(sizeof(float) * G->W);
             for (int u = 0; u < G->W; u++) one[u] = 1;
@@ -525,9 +526,10 @@ int gpipe_read(gpipe *g, float *vol)
             thetaf_k<<<gr, 256>>>(sn, g->d_off, g->G->nbin, g->Wsn, g->d_taps, 7, g->d_tmp);
             sn = g->d_tmp;
         } else if (g->G->theta > 0) {
-            const float a = (float)(g->G->theta * g->G->theta / 24);
+            const int st = g->G->split > 1 ? g->G->split : 1;
+            const float a = (float)(g->G->theta * g->G->theta / 24 / ((double)st * st));
             const dim3 gr = {(unsigned)((g->Wsn + 255) / 256), (unsigned)g->G->nbin, 1};
-            theta_k<<<gr, 256>>>(sn, g->d_off, g->G->nbin, g->Wsn, a, g->d_tmp);
+            theta_k<<<gr, 256>>>(sn, g->d_off, g->G->nbin, g->Wsn, a, st, st > 1 ? g->G->part : 0, g->d_tmp);
             sn = g->d_tmp;
         }
         float *o = g->d_vol + (size_t)iz * R->ny * R->nx;

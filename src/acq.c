@@ -172,7 +172,12 @@ void acq_free(acq *A)
     memset(A, 0, sizeof *A);
 }
 
-void acq_file(const acq_part *P, const acq_scan *S, int k, char *out, int cap) { snprintf(out, (size_t)cap, "%s/scan%04d/det3_%04d.h5.upc", P->dir, S->id, k); }
+void acq_file(const acq_part *P, const acq_scan *S, int k, char *out, int cap)
+{
+    char src[1200];
+    snprintf(src, sizeof src, "%s/scan%04d/det3_%04d.h5.upc", P->dir, S->id, k);
+    upc_cached(src, out, cap);   /* the local LRU copy (upccache.c), or src itself */
+}
 
 const acq_scan *acq_find(const acq_part *P, int kind, int which)
 {

@@ -52,7 +52,7 @@ def layers(Vu8, sign):
     st=np.stack([tri(Vu8,P-b0+sign*d*N[...]) for d in range(-12,12)],2)   # depth -12..+11 along +-N
     return np.clip(st,0,200).astype(np.uint8)
 # --- the model
-dev='cuda'
+dev=os.environ.get('INK_DEV','cuda')   # INK_DEV=cpu: no GPU
 cfg=json.load(open(WORK+'/eval/dl/config.json'))
 model=InkDetector(**{k:cfg[k] for k in ('encoder_depth','in_depth','input_upsample_depth','input_upsample_hw','clip_max','tile_size','stride','reverse_layers') if k in cfg}) if False else None
 try:
@@ -69,7 +69,7 @@ def predict(st):
     pts=[(x,y) for y in list(range(0,H-63,21))+[H-64] for x in list(range(0,W-63,21))+[W-64]]
     for i in range(0,len(pts),16):
         bt=np.stack([st[y:y+64,x:x+64].transpose(2,0,1) for x,y in pts[i:i+16]]).astype(np.float32)/255
-        with torch.autocast(device_type='cuda'):
+        with torch.autocast(device_type=dev.split(':')[0],enabled=dev!='cpu'):
             pr=torch.sigmoid(model(torch.from_numpy(bt).to(dev))).float()
         if pr.shape[-2:]!=(64,64): pr=torch.nn.functional.interpolate(pr,size=(64,64),mode='bilinear')
         pr=pr[:,0].cpu().numpy()

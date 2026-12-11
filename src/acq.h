@@ -33,6 +33,9 @@ int acq_open(const char *scroll_dir, acq *A);
 void acq_free(acq *A);
 /* the container path of frame file k of scan s */
 void acq_file(const acq_part *P, const acq_scan *S, int k, char *out, int cap);
+/* upccache.c: the path to read for projection container src (a bounded LRU local copy, or src); hit / miss summary on stdout */
+void upc_cached(const char *src, char *out, int cap);
+void upc_cache_report(void);
 /* the scan of a kind: the first (which = 0) or the last (which = 1) dark / flat series, or the i-th projection scan */
 const acq_scan *acq_find(const acq_part *P, int kind, int which);
 #ifdef __cplusplus

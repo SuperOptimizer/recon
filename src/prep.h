@@ -12,6 +12,7 @@ typedef struct {
     double off[ACQ_MAXPART];     /* column of each part's column 0 on the stitched detector */
     float *dark[ACQ_MAXPART], *flat0[ACQ_MAXPART], *flat1[ACQ_MAXPART];   /* H x W; flats with the dark subtracted */
     double tf0[ACQ_MAXPART], tf1[ACQ_MAXPART];                             /* the flat series' mid times */
+    double flatw;                                                          /* >= 0: fixed weight of the end flats (check only) */
     /* phase retrieval and unsharp mask (ESRF: delta/beta 1000, sigma 1.2 px, coefficient 4) */
     double delta_beta, alpha;    /* alpha: the Paganin filter 1 / (1 + alpha (fx^2 + fy^2)), f in cycles per pixel */
     double usigma, ucoef;

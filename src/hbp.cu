@@ -15,11 +15,17 @@ struct hbp {
     float *d_cs, *d_gcs, *d_dec;   /* per row (cos, sin, u0, 0); per group (cos, sin); group rows: tiles x PG x L */
 };
 
-__device__ __forceinline__ float rowat(const float *__restrict__ r, int Wo, float U)
+/* Keys cubic (a = -0.5) through p0..p3 at t in [0, 1) between p1 and p2 */
+__device__ __forceinline__ float keys(float p0, float p1, float p2, float p3, float t)
+{
+    return p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
+}
+__device__ __forceinline__ float rowat(const float *__restrict__ r, int Wo, float U, int interp)
 {
     if (!(U >= 0.0f && U < (float)(Wo - 1))) return 0.0f;
     const int i = (int)U;
     const float t = U - i, a = __ldg(r + i), b = __ldg(r + i + 1);
+    if (interp && i >= 1 && i + 2 < Wo) return keys(__ldg(r + i - 1), a, b, __ldg(r + i + 2), t);
     return a + t * (b - a);
 }
 
@@ -31,7 +37,7 @@ __global__ void direct_k(hbp_geo g, const float *__restrict__ sino, const float4
     float acc = 0;
     for (int i = 0; i < g.P; i++) {
         const float4 c = cs[i];
-        acc += rowat(sino + (size_t)i * g.Wo, g.Wo, c.z + x * c.x + y * c.y);
+        acc += rowat(sino + (size_t)i * g.Wo, g.Wo, c.z + x * c.x + y * c.y, g.interp);
     }
     out[(size_t)iy * g.nx + ix] += acc;
 }
@@ -55,7 +61,7 @@ __global__ void decim_k(hbp_geo g, int T, int D, int PG, int L, float os, int nt
     float acc = 0;
     for (int i = i0; i < i1; i++) {
         const float4 c = cs[i];
-        acc += rowat(sino + (size_t)i * g.Wo, g.Wo, c.z + cx * c.x + cy * c.y + o);
+        acc += rowat(sino + (size_t)i * g.Wo, g.Wo, c.z + cx * c.x + cy * c.y + o, g.interp);
     }
     dec[((size_t)lt * PG + a) * L + j] = acc;
 }
@@ -89,7 +95,8 @@ __global__ void tile_k(hbp_geo g, int T, int PG, int L, float os, int ntx, int t
                     const float u = h + ox * sc[a].x + oy * sc[a].y;
                     const int i = (int)u;
                     const float t = u - i, *r = sh + a * L;
-                    s += r[i] + t * (r[i + 1] - r[i]);
+                    if (g.interp && i >= 1 && i + 2 < L) s += keys(r[i - 1], r[i], r[i + 1], r[i + 2], t);
+                    else s += r[i] + t * (r[i + 1] - r[i]);
                 }
                 acc[(cxi / 32) * rows + k] += s;
             }

@@ -33,6 +33,9 @@ typedef struct {
     double taper;         /* rows */
     int thetaw;           /* the angular filter as a Wiener filter (noise from the data or thetan), instead of the 3-tap */
     double thetan;
+    int interp;           /* backprojection interpolation: 0 linear, 1 Keys cubic */
+    int split, part;      /* Noise2Inverse halves: only bins b with b mod split = part hold data (split 0 or 1: all) */
+    double hbp_err, hbp_os;   /* two-level backprojection: error bound (px) and window samples per column (0: 0.2, 2) */
     int gpm;              /* phase retrieval: the generalised Paganin method (device path) */
     double theta;         /* > 0: sinogram rows sharpened across angular bins, (1 + 2 a) s_b - a (s_b-1 + s_b+1), a = w^2 / 24 for an exposure
                              that sweeps w bins (it undoes the box blur of the rotation during each exposure to second order; device path) */

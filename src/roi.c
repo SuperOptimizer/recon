@@ -11,7 +11,12 @@
 #include "rctx.h"
 #include "upc.h"
 #include <math.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,7 +181,22 @@ int rctx_open(rctx *X, const opts *o)
     double omax = 0;
     for (int p = 0; p < A->np; p++) omax = fmax(omax, P->off[p]);
     P->Wst = (int)ceil(omax) + P->W;
-    prep_phase_params(P, &A->p[0], opt_f(o, "delta-beta", 1000), opt_f(o, "usigma", 1.2), opt_f(o, "ucoef", 4));
+    prep_phase_params(P, &A->p[0], opt_f(o, "delta-beta", 250), opt_f(o, "usigma", 1.2), opt_f(o, "ucoef", 0));   /* the default recipe (V3: item 3) */
+    P->flatw = -1;
+    {
+        char fw[1200];
+        const char *cdir = opt_s(o, "cache", nullptr);
+        if (cdir) {
+            snprintf(fw, sizeof fw, "%s/flatw.txt", cdir);
+            FILE *f = fopen(fw, "r");
+            if (f) {
+                if (fscanf(f, "%lf", &P->flatw) != 1) P->flatw = -1;
+                fclose(f);
+                if (P->flatw >= 0) printf("recon: flat state %.3f (end-flat weight) from %s\n", P->flatw, fw);
+            }
+        }
+    }
+    P->flatw = opt_f(o, "flat-w", P->flatw);
     /* frames: every projection scan of part 0, the other parts paired by scan and index */
     while (acq_find(&A->p[0], ACQ_PROJ, X->nscan)) X->nscan++;
     for (int s = 0; s < X->nscan; s++) {
@@ -215,6 +235,9 @@ int rctx_open(rctx *X, const opts *o)
     X->theta = opt_f(o, "theta", 0);
     X->gpm = (int)opt_i(o, "gpm", 0);
     X->thetaw = (int)opt_i(o, "theta-wiener", 0), X->thetan = opt_f(o, "theta-noise", 0);
+    X->taper = opt_f(o, "taper", 1);   /* default 1 row: equal weights for every view of a voxel (item 4: noise -1.8 % 0306B, -1.35 % 0125, no seam change); <= 0: the old taper over the turn overlap */
+    X->fine = (int)opt_i(o, "fine", 0);
+    X->interp = (int)opt_i(o, "interp", 0), X->hbp_err = opt_f(o, "hbp-err", 0.2), X->hbp_os = opt_f(o, "hbp-os", 2);
     X->split = (int)opt_i(o, "split", 1), X->part = (int)opt_i(o, "part", 0);
     {   /* --destripe FILE: lines "PART v0 v1 ... v(W-1)" from recon stripes */
         /* default: <cache>/stripes.txt when it exists (recon stripes --out there); --destripe none turns it off */
@@ -255,7 +278,8 @@ int rctx_geo(const rctx *X, double dx, fbp_geo *G)
 {
     const int H = X->P.H;
     *G = (fbp_geo){.H = H, .W = X->P.Wst, .c = X->axis, .nf = (int)X->nf, .th = X->th, .zeta = X->zeta,
-                   .taper = X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .thetaw = X->thetaw, .thetan = X->thetan};
+                   .taper = X->taper > 0 ? X->taper : X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .thetaw = X->thetaw, .thetan = X->thetan,
+                   .interp = X->interp, .hbp_err = X->hbp_err, .hbp_os = X->hbp_os, .split = X->split, .part = X->part};
     return fbp_init(G);
 }
 
@@ -279,7 +303,26 @@ int rctx_complete(const rctx *X, const fbp_geo *G, double *zlo, double *zhi)
     return *zhi >= *zlo ? 0 : -1;
 }
 
-int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st)
+static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st);
+static int rctx_box2(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st)
+{
+    if (X->fine < 1) return rctx_box1(X, G, R, bo, vol, st);
+    fbp_roi F = *R;
+    F.dx = R->dx / 2, F.nx = 2 * R->nx, F.ny = 2 * R->ny, F.x0 = R->x0 - R->dx / 4, F.y0 = R->y0 - R->dx / 4;
+    const size_t ns = (size_t)F.nx * F.ny;
+    float *f = xmalloc(sizeof(float) * ns * R->nz);
+    const int rc = rctx_box1(X, G, &F, bo, f, st);
+    if (!rc)
+        for (int z = 0; z < R->nz; z++)
+            for (int y = 0; y < R->ny; y++)
+                for (int x = 0; x < R->nx; x++) {
+                    const float *p = f + (size_t)z * ns + (size_t)(2 * y) * F.nx + 2 * x;
+                    vol[((size_t)z * R->ny + y) * R->nx + x] = 0.25f * (p[0] + p[1] + p[F.nx] + p[F.nx + 1]);
+                }
+    free(f);
+    return rc;
+}
+static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st)
 {
     const acq *A = &X->A;
     const prep *P = &X->P;
@@ -370,11 +413,11 @@ int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *
 static int cmd_roi(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
-                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", nullptr};
+                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
-                      "[--delta-beta 1000 --usigma 1.2 --ucoef 4] [--axis C] [--tilt px/row] [--rot px/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--gpu 1 --batch 16 --bp 0|1|2]") ||
+                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--gpu 1 --batch 16 --bp 0|1|2]") ||
         !out)
         return 2;
     rctx X;
@@ -401,6 +444,7 @@ static int cmd_roi(int argc, char **argv)
                                R.nz, R.ny, R.nx, R.Z0, R.x0, R.y0, dx, G.c, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef,
                                (long long)st.frames, st.seconds);
         rc |= write_all(hp, hb, (size_t)n);
+        upc_cache_report();
         printf("roi: %lld frames in %.1f s (%.1f frames/s, %.3g voxel updates/s); wrote %s\n", (long long)st.frames, st.seconds, st.frames / st.seconds,
                (double)st.frames * nv / st.seconds, out);
     }
@@ -408,3 +452,21 @@ static int cmd_roi(int argc, char **argv)
     return rc != 0;
 }
 RECON_CMD(roi, cmd_roi, "reconstruct a box of slices (CPU, or --gpu 1): roi --scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--nx --ny --x0 --y0 --dx] [--cache DIR]");
+
+/* a shared GPU: RECON_GPU_LOCK=FILE holds an exclusive flock on FILE for each box (other users of the card take the same lock between
+   recon's boxes); RECON_GPU_YIELD=FILE waits before each box while FILE exists and is younger than 10 minutes (a queue waiting for the
+   card). Both unset: neither. */
+int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st)
+{
+    const char *yp = bo->gpu ? getenv("RECON_GPU_YIELD") : nullptr, *lp = bo->gpu ? getenv("RECON_GPU_LOCK") : nullptr;
+    struct stat sb;
+    for (int said = 0; yp && *yp && !stat(yp, &sb) && time(nullptr) - sb.st_mtime < 600; said = 1) {
+        if (!said) printf("recon: %s is fresh: waiting\n", yp), fflush(stdout);
+        sleep(30);
+    }
+    int fd = lp && *lp ? open(lp, O_RDWR | O_CREAT, 0664) : -1;
+    if (fd >= 0 && flock(fd, LOCK_EX)) close(fd), fd = -1;
+    const int rc = rctx_box2(X, G, R, bo, vol, st);
+    if (fd >= 0) flock(fd, LOCK_UN), close(fd);
+    return rc;
+}

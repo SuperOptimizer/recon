@@ -56,7 +56,7 @@ static float *series_mean(const acq_part *A, const acq_scan *S, const char *cach
 int prep_open(prep *P, const acq *A, const char *cache)
 {
     memset(P, 0, sizeof *P);
-    P->np = A->np, P->H = A->p[0].H, P->W = A->p[0].W;
+    P->np = A->np, P->H = A->p[0].H, P->W = A->p[0].W, P->flatw = -1;
     double ymax = -1e30;
     for (int p = 0; p < A->np; p++) {
         if (A->p[p].H != P->H || A->p[p].W != P->W) return fprintf(stderr, "prep: parts of different detector sizes\n"), -1;
@@ -114,6 +114,7 @@ void prep_flat(const prep *P, int p, double t, int a0, int a1, float *raw)
     const int W = P->W;
     double w1 = P->flat1[p] && P->tf1[p] > P->tf0[p] ? (t - P->tf0[p]) / (P->tf1[p] - P->tf0[p]) : 0;
     w1 = fmin(fmax(w1, 0), 1);
+    if (P->flatw >= 0 && P->flat1[p]) w1 = P->flatw;
     const float a = (float)(1 - w1), b = (float)w1;
     for (int r = a0; r < a1; r++) {
         const float *d = P->dark[p] + (size_t)r * W, *f0 = P->flat0[p] + (size_t)r * W, *f1 = P->flat1[p] ? P->flat1[p] + (size_t)r * W : f0;

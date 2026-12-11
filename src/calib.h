@@ -17,6 +17,7 @@ int calib_write(const char *path, const acq *A, const calib *C);
 int calib_read(const char *path, const acq *A, calib *C);
 /* frame 0 of file j of scan S of part p: flat-fielded, -log, high-passed along rows (a 31-px running mean removed); H x W, caller frees */
 float *frame0(const prep *P, const acq *A, int p, const acq_scan *S, int j);
+float *framek(const prep *P, const acq *A, int p, const acq_scan *S, int j, int k);   /* frame k of file j */
 #ifdef __cplusplus
 }
 #endif

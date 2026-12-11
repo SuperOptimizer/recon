@@ -74,14 +74,20 @@ __global__ void pad_k(const float *__restrict__ a, const float *__restrict__ b, 
 /* the Paganin filter with the 1 / (nx ny) of the inverse transform */
 /* gpm: the generalised Paganin method (Paganin & Pelliccia 2020): |f|^2 replaced by (2 - cos 2 pi fx - cos 2 pi fy) / (2 pi^2), the same
    at low frequencies, milder near the sampling limit (the discrete Laplacian's symbol instead of the continuous one) */
-__global__ void paganin_k(float2 *__restrict__ x, int ny, int nx, float alpha, int gpm)
+/* ms > 0 (--mtf): times (1 + mn) M / (M^2 + mn), M = exp(-ms |f|^2), ms = 2 pi^2 sigma^2: the detector MTF inverted where M^2 >> mn,
+   at most (1 + mn) / (2 sqrt mn), falling to 0 beyond (villa vc_tomography mtf_paganin, the Wiener form) */
+__global__ void paganin_k(float2 *__restrict__ x, int ny, int nx, float alpha, int gpm, float ms, float mn)
 {
     const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (long)ny * nx) return;
     const int r = (int)(t / nx), c = (int)(t % nx);
     const float fy = (float)(r <= ny / 2 ? r : r - ny) / ny, fx = (float)(c <= nx / 2 ? c : c - nx) / nx;
     const float q = gpm ? (2.0f - __cosf(6.2831853f * fx) - __cosf(6.2831853f * fy)) * 0.050660592f : fx * fx + fy * fy;   /* 1 / (2 pi^2) */
-    const float g = 1.0f / ((1.0f + alpha * q) * ((float)nx * ny));
+    float g = 1.0f / ((1.0f + alpha * q) * ((float)nx * ny));
+    if (ms > 0) {
+        const float m = __expf(-ms * (fx * fx + fy * fy));
+        g *= (1.0f + mn) * m / (m * m + mn);
+    }
     x[t] = make_float2(x[t].x * g, x[t].y * g);
 }
 __global__ void crop_k(const float2 *__restrict__ x, int nin, int Ws, int nx, int ty, int tx, float2 *__restrict__ p)
@@ -453,7 +459,7 @@ static void phase(gpipe *g, int twob, int a0, int a1, int r0, int r1)
         pad_k<<<nb((long)ny * nx), 256>>>(da, db, nin, Ws, ny, nx, ty, tx, g->d_x);
         gfft_exec(g->px, g->d_x, g->d_w, ny, 1, nx, 0);
         gfft_exec(py, g->d_x, g->d_w, nx, nx, 1, 0);
-        paganin_k<<<nb((long)ny * nx), 256>>>(g->d_x, ny, nx, g->alpha, g->G->gpm);
+        paganin_k<<<nb((long)ny * nx), 256>>>(g->d_x, ny, nx, g->alpha, g->G->gpm, (float)(2 * M_PI * M_PI * g->G->mtfs * g->G->mtfs), (float)g->G->mtfn);
         gfft_exec(py, g->d_x, g->d_w, nx, nx, 1, 1);
         gfft_exec(g->px, g->d_x, g->d_w, ny, 1, nx, 1);
         crop_k<<<nb((long)nin * Ws), 256>>>(g->d_x, nin, Ws, nx, ty, tx, g->d_p);

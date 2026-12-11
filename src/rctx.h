@@ -20,6 +20,7 @@ typedef struct {
     double zref, pitch, axis, tilt, rot, theta, rpm, rowtime;
     int vtap;   /* row interpolation along v: 1 linear, 2 / 3 Lanczos-2 / -3 (sinogram device paths) */
     int gpm;                          /* the generalised Paganin method */
+    double mtfs, mtfn;                /* --mtf S,N: Paganin with the detector MTF inverted (Wiener), sigma S px, noise / signal N */
     int thetaw;                       /* the angular filter as a Wiener filter */
     double thetan;                    /* its noise power (0: from the data) */
     int interp;                       /* backprojection interpolation: 0 linear, 1 Keys cubic */

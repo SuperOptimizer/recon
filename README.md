@@ -50,8 +50,8 @@ steps from a converted tree, for evaluation). PHerc0306B, 128 full slices with `
 decode 55.6 -> 19.0 s), box time 160 -> 124 s. `--raw ROOT --step S` codes the raw frames at any step (pcodec's quantiser; at
 the stored step it reproduces the stored cells exactly).
 
-Size against accuracy (PHerc0306B, the 714 projection files of two evaluation regions; split-half S/N of an outer-winding box,
-128 x 512 x 512, relative to 0.25 sigma; the step in noise sigmas of the variance-stabilised domain):
+Size against accuracy (PHerc0306B, the 714 projection files of two evaluation regions; split-half S/N of a box at r 3450 px,
+128 x 512 x 512 (it lies on the sample holder's wall, not on papyrus: see Tools), relative to 0.25 sigma; the step in noise sigmas of the variance-stabilised domain):
 
 | step | size vs 1 sigma | bits / pixel | S/N 0.03-0.08 cyc/px (tangential / radial) | radial S/N 0.18-0.25 cyc/px |
 |---|---|---|---|---|
@@ -83,7 +83,7 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   plus `row_time` x (row - middle) frames. Measured by `recon geom` from turn pairs (PHerc0306B -5.75e-4, PHerc0125 -5.67e-4 frames per
   row; 0306B's storage-ring injection dips give -5.35e-4 independently) and read from the calib line `row_time` (or `--row-time`).
   The sinogram modes put each row between its two nearest angular bins and widen `--theta` to cover that split (sqrt(W^2 + 2));
-  `--bp 0` moves each sample exactly. PHerc0306B outer windings (r 3450 px): tangential split-half S/N +7.5 % at 0.08-0.13 cyc/px,
+  `--bp 0` moves each sample exactly. PHerc0306B box at r 3450 px (the sample holder's wall): tangential split-half S/N +7.5 % at 0.08-0.13 cyc/px,
   noise -6 %; ink box 2 AUC +0.005 (95 % CI +0.001..+0.010), box 1 unchanged
 - `--norm 1`: per-frame and per-row beam normalisation (storage-ring decay and refills; flats exist only at the start and end)
 - ring removal: each part's fixed-pattern column offsets, measured once per scan with `recon stripes --out <cache>/stripes.txt`,
@@ -133,6 +133,25 @@ plain Python / POSIX sh and take their locations from the environment:
 The shell scripts that run GPU jobs take a lock file (`/tmp/ultra-train.0.lock`) and wait while `/tmp/ultra-card0.hold` exists,
 the convention of the machine they were written on; change or remove that if you run elsewhere.
 
+`tools/wind` scores reconstructions with models and against the published volume (numpy / scipy; the winding run needs nwc's
+`examples/winding` and the scrollprize `winding_surface_model` checkpoint, see `wrun.sh`):
+
+- winding metric: `mkzarr.py` lays boxes (split halves, their mean, or a published box) into one u8 zarr whose 192^3 model cubes sit
+  inside each box, `wrun.sh` runs the winding surface model's dense heads over them (`winding volume --dump`, bf16, bit-identical from
+  run to run), `wmetric.py` compares them per 160^3 cube core. The two numbers used to rank: the split-half Dice of the sheet masks
+  (band >= 0.5; it falls with noise: x2 / x4 / x8 the stored noise -0.04 / -0.14 / -0.39 on an outer papyrus box, and rises slightly
+  with blur) and `amb`, voxels with 0.2 <= band < 0.8 per sheet voxel on the full volume (it rises with blur: +0.03 / +0.06 / +0.12
+  for 0.7 / 1.0 / 1.5 px). A variant must not lose on either. The winding numbering itself (phase agreement within half a wrap)
+  is reported; the halves agree on 99.9-100 % of sheet voxels, so the stored noise is far from changing windings.
+- published volume: `pubgrid.py` fetches the published PHerc0306B chunks and resamples them onto a box (z map, shifts by
+  correlation), `pubcmp.py` splits the published box per frequency band into a linear filter of ours and a rest.
+- `mtffit.py`: the detector MTF from the noise power spectrum of raw flat differences (Gaussian plus a white floor).
+
+Evaluation boxes (PHerc0306B): the ink box (First Letters, r 1430 px) and an outer papyrus box (x0 -2350, y0 1350, Z0 -7096, 192 x
+512 x 512, r 2640: the outer wraps and the scroll's edge). The box at x0 -3600, y0 600 (r 3450) used before 2026-12-11 for the codec
+curve, the row time and the villa A/B tests lies on the sample holder's wall: those comparisons hold for a homogeneous material at
+that radius, not for papyrus.
+
 `tools/ultra-*.diff` are changes recon needed in ultra; both are merged there and in `src/ultra`.
 
 ## Licence
@@ -149,5 +168,13 @@ Each judged by eye against the default on the same crops, with split-half checks
 - `--rot` (resampling rotation correction): its apparent gain was resampling blur
 - detector distortion (villa's polynomial map): beyond a plane, HA against TA and opposite views agree to 0.07-0.11 px rms, so there is
   nothing to map. The plane itself, a shear of TA against HA of 1.7e-3 (0306B) / 2.1e-3 (0125) columns per row and a 0.3-row offset, is
-  measured by `recon calib` (written as comments; `--shear 1` makes them live lines that the stitch applies): no split-half gain at the
-  outer windings, and resampling TA costs up to 21 % of its radial signal at 0.25-0.35 cyc/px
+  measured by `recon calib` (written as comments; `--shear 1` makes them live lines that the stitch applies): no split-half gain at
+  r 3450 px, and resampling TA costs up to 21 % of its radial signal at 0.25-0.35 cyc/px
+- Paganin delta/beta 125 / 500 against 250 (PHerc0306B ink and outer papyrus boxes, 2026-12-11): 125 loses everywhere (3-D split-half
+  S/N -1..-2 %, winding Dice -0.002, v8-in AUC -0.025, 95 % CI -0.046..-0.004). 500 is a near tie: S/N +1-2 %, Dice +0.001, `amb`
+  +0.012 +- 0.007 (outer) / -0.004 +- 0.002 (ink), v8-in -0.002 (n.s.), and the sheet front face 9 % wider (12-02); 250 stays
+- `--mtf SIGMA,NSR` (villa's mtf_paganin: Paganin times (1 + n) M / (M^2 + n), M a Gaussian MTF; device path): the detector MTF
+  measured from raw flats is sigma 1.15 px with a white floor of 0.34 (`tools/wind/mtffit.py`; HA and TA alike, rows 1.2 / columns
+  1.1 px). With nsr 0.1 / 0.03: 3-D S/N at 0.2-0.4 cyc/px +13 % / -6..+9 % but -1..-4 % below 0.2, winding Dice -0.007 / -0.015,
+  `amb` +0.037 / +0.026 (less decisive sheets), v8-in AUC -0.036 / -0.037 (CIs exclude 0): an option, not the default
+

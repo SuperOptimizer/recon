@@ -37,6 +37,8 @@ typedef struct {
     int split, part;      /* Noise2Inverse halves: only bins b with b mod split = part hold data (split 0 or 1: all) */
     double hbp_err, hbp_os;   /* two-level backprojection: error bound (px) and window samples per column (0: 0.2, 2) */
     int gpm;              /* phase retrieval: the generalised Paganin method (device path) */
+    double mtfs, mtfn;    /* > 0: Paganin times (1 + n) M / (M^2 + n), M = exp(-2 pi^2 s^2 |f|^2): the detector blur undone, Wiener-
+                             regularised (villa mtf_paganin; s = mtfs px, n = mtfn; device path) */
     double theta;         /* > 0: sinogram rows sharpened across angular bins, (1 + 2 a) s_b - a (s_b-1 + s_b+1), a = w^2 / 24 for an exposure
                              that sweeps w bins (it undoes the box blur of the rotation during each exposure to second order; device path) */
     double rot;           /* the detector rotated in its plane: lab point (U, V) is seen at (U + rot (V - vc), V - rot (U - c)), vc = (H - 1) / 2;

@@ -477,6 +477,13 @@ int rctx_open(rctx *X, const opts *o)
     X->rot = opt_f(o, "rot", 0);
     X->theta = opt_f(o, "theta", 0);
     X->gpm = (int)opt_i(o, "gpm", 0);
+    X->mtfs = X->mtfn = 0;
+    if (opt_s(o, "mtf", nullptr)) {
+        if (sscanf(opt_s(o, "mtf", nullptr), "%lf,%lf", &X->mtfs, &X->mtfn) != 2 || !(X->mtfs > 0) || !(X->mtfn > 0)) {
+            fprintf(stderr, "recon: --mtf SIGMA,NSR (pixels, noise / signal power; both > 0)\n");
+            return -1;
+        }
+    }
     X->thetaw = (int)opt_i(o, "theta-wiener", 0), X->thetan = opt_f(o, "theta-noise", 0);
     X->taper = opt_f(o, "taper", 1);   /* default 1 row: equal weights for every view of a voxel (item 4: noise -1.8 % 0306B, -1.35 % 0125, no seam change); <= 0: the old taper over the turn overlap */
     X->fine = (int)opt_i(o, "fine", 0);
@@ -521,7 +528,7 @@ int rctx_geo(const rctx *X, double dx, fbp_geo *G)
 {
     const int H = X->P.H;
     *G = (fbp_geo){.H = H, .W = X->P.Wst, .c = X->axis, .nf = (int)X->nf, .th = X->th, .zeta = X->zeta,
-                   .taper = X->taper > 0 ? X->taper : X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rowtime = X->rowtime, .vtap = X->vtap, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .thetaw = X->thetaw, .thetan = X->thetan,
+                   .taper = X->taper > 0 ? X->taper : X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rowtime = X->rowtime, .vtap = X->vtap, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .mtfs = X->mtfs, .mtfn = X->mtfn, .thetaw = X->thetaw, .thetan = X->thetan,
                    .interp = X->interp, .hbp_err = X->hbp_err, .hbp_os = X->hbp_os, .split = X->split, .part = X->part};
     return fbp_init(G);
 }
@@ -657,11 +664,11 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
 static int cmd_roi(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
-                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
+                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "mtf", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
-                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--vinterp 1|2|3] [--sld F,L[,BIN]] [--gpu 1 --batch 16 --bp 0|1|2]") ||
+                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--mtf SIGMA,NSR] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--vinterp 1|2|3] [--sld F,L[,BIN]] [--gpu 1 --batch 16 --bp 0|1|2]") ||
         !out)
         return 2;
     rctx X;

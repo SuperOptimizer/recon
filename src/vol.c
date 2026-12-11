@@ -85,6 +85,7 @@ static int cmd_vol(int argc, char **argv)
     uint8_t *u = xmalloc(ns);
     const double t0 = now_s(), lim = opt_f(&o, "minutes", 0) * 60;
     int rc = 0, done = 0;
+    obs sum = {0};
     for (long z = 0; z < nz && !rc; z += slab) {
         if (slab_done(list, z)) continue;
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
@@ -115,7 +116,10 @@ static int cmd_vol(int argc, char **argv)
             u[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
         }
         const int64_t blo[3] = {z, 0, 0}, bn[3] = {R.nz, bny, bnx};
+        const double tw = now_s();
         if ((rc = zarr_write(Z, blo, bn, u))) break;
+        st.o.write_s = now_s() - tw, st.o.write_b = (double)nv;
+        obs_add(&sum, &st.o);
         FILE *f = fopen(list, "a");
         if (!f) { rc = 1; break; }
         fprintf(f, "%ld\n", z), fclose(f);
@@ -124,6 +128,7 @@ static int cmd_vol(int argc, char **argv)
         fflush(stdout);
     }
     if (Z) zarr_close(Z);
+    obs_report(&sum, "vol");
     free(v), free(u), fbp_free(&G), rctx_free(&X);
     return rc != 0;
 }

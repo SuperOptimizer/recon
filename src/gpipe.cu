@@ -1,4 +1,5 @@
 #include "gpipe.h"
+#include "obs.h"
 #include "fft.h"
 #include "gfft.h"
 #include "hbp.h"
@@ -34,6 +35,10 @@ struct gpipe {
     hbp *hb;
     pthread_mutex_t mu;
     double sec;
+    /* the run report (obs.h): per stage device ms (upload, phase, filter, sino or direct bp, final) and its floor's bytes, idle gaps */
+    cudaEvent_t ev[5];
+    double ms[5], fbytes[5], fflops[5], last_end, idle, idle_max, final_s;
+    int64_t gaps, qpairs;
     int err;
 };
 
@@ -325,6 +330,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
     g->G = G, g->R = R, g->S = S, g->Ws = P->Wst, g->pm = P->pm, g->ur = P->ur, g->alpha = (float)P->alpha, g->ucoef = (float)P->ucoef;
     g->maxin = maxin, g->cap = cap;
     pthread_mutex_init(&g->mu, nullptr);
+    for (int i = 0; i < 5; i++) cudaEventCreate(&g->ev[i]);
     g->nx = fft_good(g->Ws + 2 * g->pm);
     const int nymax = fft_good(maxin + 2 * g->pm), N = G->nfft;
     g->px = gfft_new(g->nx), g->pf = gfft_new(N);
@@ -440,6 +446,11 @@ static void flush(gpipe *g)
     if (!g->n) return;
     const fbp_roi *R = g->R;
     const dim3 blk = {32, 8, 1}, grd = {(unsigned)((R->nx + 31) / 32), (unsigned)((R->ny + 7) / 8), (unsigned)R->nz};
+    /* floor of this batch, from its (frame, slice) pairs: per sinogram column a row's read-modify-write (8 B) and its two filtered rows'
+       reads (8 B); direct: 8 FLOP per voxel update */
+    if (g->mode) g->fbytes[3] += 16.0 * g->qpairs * g->Wsn;
+    else g->fflops[3] += 8.0 * g->qpairs * R->ny * R->nx;
+    g->qpairs = 0;
     if (g->mode) {
         cudaMemcpy(g->d_fb, g->h_fb, sizeof(int) * g->n, cudaMemcpyHostToDevice);
         const dim3 g3 = {(unsigned)((g->Wsn + 255) / 256), (unsigned)R->nz, 1};
@@ -464,7 +475,7 @@ static void queue(gpipe *g, int f, int k, int r0, int nr)
         int iv;
         g->h_par[iz] = make_float4(0, 0, 0, 0);
         if (fbp_slice_w(G, R, g->S, k, iz, &wgt, &iv, &fv) && iv - r0 >= 0 && iv - r0 + 1 < nr)   /* w: the axis shift at this row */
-            g->h_par[iz] = make_float4(wgt, (float)(iv - r0), fv, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1))));
+            g->h_par[iz] = make_float4(wgt, (float)(iv - r0), fv, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1)))), g->qpairs++;
     }
     cudaMemcpy(g->d_par + (size_t)f * R->nz, g->h_par, sizeof(float4) * R->nz, cudaMemcpyHostToDevice);
     if (g->h_fb) g->h_fb[f] = G->bin[k];
@@ -483,7 +494,14 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
     if (nin > g->maxin || nr < 1 || r0 < a0 || r1 > a1) return fprintf(stderr, "gpipe: rows [%d, %d) of [%d, %d) exceed %d\n", r0, r1, a0, a1, g->maxin), -1;
     pthread_mutex_lock(&g->mu);
     const double t0 = now_s();
-    int bad = upload(g, a, b && kb >= 0 ? b : nullptr, nin);
+    if (g->last_end > 0) {   /* the device idled since the previous call */
+        const double gap = t0 - g->last_end;
+        g->idle += gap, g->gaps += gap > 5e-3, g->idle_max = gap > g->idle_max ? gap : g->idle_max;
+    }
+    const int two = b && kb >= 0;
+    cudaEventRecord(g->ev[0], 0);
+    int bad = upload(g, a, two ? b : nullptr, nin);
+    cudaEventRecord(g->ev[1], 0);
     if (!bad) {
         const fbp_geo *G = g->G;
         const int N = G->nfft;
@@ -495,12 +513,14 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
             g->d_in = g->d_rin, g->d_rin = t;
         }
         phase(g, b && kb >= 0, a0, a1, r0, r1);
+        cudaEventRecord(g->ev[2], 0);
         zpad_k<<<nb((long)nr * N), 256>>>(g->d_ph, nr, G->W, g->d_wh, G->uoff, N, g->d_z);
         if (g->mode != 3) {   /* mode 3 keeps the -log rows unfiltered */
             gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 0);
             hf_k<<<nb((long)nr * N), 256>>>(g->d_z, nr, N, g->d_hf);
             gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 1);
         }
+        cudaEventRecord(g->ev[3], 0);
         if (g->n + 2 > g->cap) flush(g);
         const int fa = g->n, fb = kb >= 0 ? g->n + 1 : -1;
         split_k<<<nb((long)nr * G->Wo), 256>>>(g->d_z, nr, N, G->Wo, g->d_q + (size_t)fa * g->slot, fb >= 0 ? g->d_q + (size_t)fb * g->slot : nullptr);
@@ -508,9 +528,19 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
         if (fb >= 0) queue(g, fb, kb, r0, nr);
         g->n += fb >= 0 ? 2 : 1;
         if (g->n + 2 > g->cap) flush(g);
+        cudaEventRecord(g->ev[4], 0);
         bad = ck(cudaDeviceSynchronize(), "frames");
+        float e;
+        for (int i = 0; i < 4; i++)
+            if (cudaEventElapsedTime(&e, g->ev[i], g->ev[i + 1]) == cudaSuccess) g->ms[i] += e;
+        /* the floors' bytes (obs.h): the upload; the Paganin 2-D FFT pair, complex, >= 2 passes each plus the elementwise filter and -log
+           (6 x 8 B a padded pixel); the ramp FFT pair likewise per padded row sample; the sinogram rows' read-modify-write */
+        const int ny = fft_good(nin + 2 * g->pm);
+        g->fbytes[0] += 4.0 * (two ? 2 : 1) * nin * g->Ws, g->fbytes[1] += 48.0 * ny * g->nx;
+        g->fbytes[2] += (g->mode != 3 ? 48.0 : 16.0) * nr * N;
     }
-    g->sec += now_s() - t0;
+    g->last_end = now_s();
+    g->sec += g->last_end - t0;
     g->err |= bad;
     pthread_mutex_unlock(&g->mu);
     return bad;
@@ -573,6 +603,9 @@ int gpipe_read(gpipe *g, float *vol)
         else hbp_direct(g->hb, sn, o);
     }
     cudaDeviceSynchronize();
+    g->final_s += now_s() - t0;
+    /* floor: the sinograms read (twice with the angular filter: it writes a copy) and the box written */
+    g->fbytes[4] += g->mode ? (g->G->theta > 0 ? 3.0 : 1.0) * 4.0 * R->nz * g->G->nbin * g->Wsn + 4.0 * R->nz * R->ny * R->nx : 0;
     if (g->mode) printf("gpipe: sinogram backprojection %.2f s for %d slices\n", now_s() - t0, R->nz);
     int bad = ck(cudaDeviceSynchronize(), "backprojection") ||
               ck(cudaMemcpy(vol, g->d_vol, sizeof(float) * R->nz * R->ny * R->nx, cudaMemcpyDeviceToHost), "download box");
@@ -581,6 +614,56 @@ int gpipe_read(gpipe *g, float *vol)
 }
 
 double gpipe_seconds(const gpipe *g) { return g->sec; }
+
+/* the device's floors (obs.h), measured once: DRAM by a device-to-device copy (read + write), host-to-device from pageable and pinned
+   memory; FP32 peak from SMs x clock x 128 lanes x 2 */
+static void dev_floors(double *dram, double *h2d, double *pin, double *tflops)
+{
+    static double v[4] = {-1, 0, 0, 0};
+    if (v[0] < 0) {
+        v[0] = 0;
+        const size_t n = 256u << 20;
+        void *d0 = nullptr, *d1 = nullptr, *hp = nullptr, *hm = malloc(n);
+        cudaEvent_t a, b;
+        cudaEventCreate(&a), cudaEventCreate(&b);
+        float ms;
+        if (hm && cudaMalloc(&d0, n) == cudaSuccess && cudaMalloc(&d1, n) == cudaSuccess) {
+            memset(hm, 1, n);
+            cudaMemcpy(d1, d0, n, cudaMemcpyDeviceToDevice);
+            cudaEventRecord(a, 0), cudaMemcpy(d1, d0, n, cudaMemcpyDeviceToDevice), cudaEventRecord(b, 0), cudaEventSynchronize(b);
+            if (cudaEventElapsedTime(&ms, a, b) == cudaSuccess && ms > 0) v[0] = 2.0 * n / ms * 1e-6;
+            double t = now_s();
+            cudaMemcpy(d0, hm, n, cudaMemcpyHostToDevice);
+            v[1] = n / (now_s() - t) * 1e-9;
+            if (cudaMallocHost(&hp, n) == cudaSuccess) {
+                memset(hp, 1, n);
+                t = now_s();
+                cudaMemcpy(d0, hp, n, cudaMemcpyHostToDevice);
+                v[2] = n / (now_s() - t) * 1e-9;
+                cudaFreeHost(hp);
+            }
+        }
+        cudaFree(d0), cudaFree(d1), free(hm);
+        cudaEventDestroy(a), cudaEventDestroy(b);
+        int sm = 0, khz = 0;
+        cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, 0), cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, 0);
+        v[3] = sm * (khz * 1e3) * 128 * 2 * 1e-12;
+    }
+    *dram = v[0], *h2d = v[1], *pin = v[2], *tflops = v[3];
+}
+
+void gpipe_obs(gpipe *g, obs *o)
+{
+    o->gpu = 1;
+    dev_floors(&o->dram_gbs, &o->h2d_gbs, &o->h2d_pin_gbs, &o->fp32_tflops);
+    o->g_busy = g->sec, o->g_idle = g->idle, o->g_idle_max = g->idle_max, o->g_gaps = g->gaps;
+    for (int i = 0; i < 4; i++) o->g_ms[i] = g->ms[i];
+    o->g_ms[4] = g->final_s * 1e3;
+    for (int i = 0; i < 5; i++) {
+        const double bt = i == 0 ? o->h2d_pin_gbs : o->dram_gbs, fb = bt > 0 ? g->fbytes[i] / (bt * 1e9) : 0, ff = o->fp32_tflops > 0 ? g->fflops[i] / (o->fp32_tflops * 1e12) : 0;
+        o->g_floor_ms[i] = (fb > ff ? fb : ff) * 1e3;
+    }
+}
 
 float *gpipe_sinograms(gpipe *g, int *nbin, int *W, const int **off)
 {

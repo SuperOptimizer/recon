@@ -61,6 +61,12 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
 - phase-retrieval defaults of `roi` / `vol` are the recipe's (delta/beta 250, no unsharp mask)
 - a shared GPU: `RECON_GPU_LOCK=FILE` holds an flock on FILE for each reconstructed box (slab), so other users of the card queue between
   them; `RECON_GPU_YIELD=FILE` waits before each box while FILE is younger than 10 minutes
+- run report: `roi` and `vol` end with every stage's time against its floor (disk read bandwidth measured on the projection cache,
+  the device's DRAM and host-to-device bandwidths measured by copies, FP32 peak from SMs x clock; byte or FLOP models per kernel), the
+  device's idle gaps between calls, the slowest stage and a suggestion, then the same as machine-readable lines,
+  `recon-remark v1 TAB layer TAB tier TAB key TAB est_ms TAB reason TAB fix` (tier 1: the stage that bounds the run; src/obs.h);
+  `RECON_REMARKS=FILE` appends them to FILE. A 128 x 512 x 512 box of PHerc0306B (16,369 frames, 32 threads, RTX 5060 Ti): 42.6 s,
+  decode-bound (27.4 s of wall; 31 GB of containers at 3 GB/s from the cache), device idle 30 %, sinogram accumulation 46x its floor
 - projections over a slow network share: `RECON_UPC_CACHE=DIR` keeps a least-recently-used copy of the compressed containers there
   (`RECON_UPC_CACHE_GB`, default 120), so repeat runs over one region read a local disk
 - then, on the 8-bit volume (`tools/ink/denoise_void.py`, `tools/ink/void2.py`): a linear Noise2Inverse filter fitted on the

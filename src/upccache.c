@@ -21,6 +21,7 @@ static int state;                /* 0 unknown, 1 on, -1 off */
 static char dir[1024];
 static long long budget, total;  /* bytes */
 static long long hits, misses;
+static double hit_b, miss_b, src_b, fetch_s;   /* the run report (obs.h): container bytes and fetch seconds */
 
 typedef struct { char name[512]; long long size; struct timespec t; } ent;
 static int cmpent(const void *a, const void *b)
@@ -119,7 +120,11 @@ void upc_cached(const char *src, char *out, int cap)
     pthread_mutex_lock(&mu);
     const int on = init();
     pthread_mutex_unlock(&mu);
-    if (!on) return;
+    struct stat st;
+    if (!on) {
+        if (!stat(src, &st)) pthread_mutex_lock(&mu), src_b += (double)st.st_size, pthread_mutex_unlock(&mu);
+        return;
+    }
     /* key: the source path with '/' -> '~' (unique, readable) */
     char key[512];
     const char *s = src;
@@ -129,24 +134,32 @@ void upc_cached(const char *src, char *out, int cap)
         if (*c == '/') *c = '~';
     char p[1600];
     snprintf(p, sizeof p, "%s/%s", dir, key);
-    struct stat st;
     if (!stat(p, &st) && st.st_size > 0) {
         utimensat(AT_FDCWD, p, nullptr, 0);   /* most recently used */
-        pthread_mutex_lock(&mu), hits++, pthread_mutex_unlock(&mu);
+        pthread_mutex_lock(&mu), hits++, hit_b += (double)st.st_size, pthread_mutex_unlock(&mu);
         snprintf(out, (size_t)cap, "%s", p);
         return;
     }
     char tmp[1700];
     snprintf(tmp, sizeof tmp, "%s/.part.%d.%lx.%s", dir, (int)getpid(), (unsigned long)pthread_self(), key);
+    const double t0 = now_s();
     if (copyfile(src, tmp) || stat(tmp, &st) || rename(tmp, p)) {
         unlink(tmp);
+        if (!stat(src, &st)) pthread_mutex_lock(&mu), src_b += (double)st.st_size, pthread_mutex_unlock(&mu);
         return;
     }
     pthread_mutex_lock(&mu);
-    misses++, total += st.st_size;
+    misses++, total += st.st_size, miss_b += (double)st.st_size, fetch_s += now_s() - t0;
     if (total > budget) evict();
     pthread_mutex_unlock(&mu);
     snprintf(out, (size_t)cap, "%s", p);
+}
+
+void upc_io(double v[4])
+{
+    pthread_mutex_lock(&mu);
+    v[0] = hit_b, v[1] = miss_b, v[2] = src_b, v[3] = fetch_s;
+    pthread_mutex_unlock(&mu);
 }
 
 void upc_cache_report(void)

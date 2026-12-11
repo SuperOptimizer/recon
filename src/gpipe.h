@@ -3,6 +3,7 @@
 extern "C" {
 #endif
 #include "fbp.h"
+#include "obs.h"
 #include "prep.h"
 /* The device half of a reconstruction: from stitched transmission rows to the backprojected box, all on the GPU.
 
@@ -31,6 +32,8 @@ void gpipe_free(gpipe *g);
 float *gpipe_sinograms(gpipe *g, int *nbin, int *W, const int **off);
 /* seconds of device work so far (each call's span, measured on the host) */
 double gpipe_seconds(const gpipe *g);
+/* the run report's device part (obs.h): stage times, floors (bandwidths measured once), idle gaps */
+void gpipe_obs(gpipe *g, obs *o);
 #ifdef __cplusplus
 }
 #endif

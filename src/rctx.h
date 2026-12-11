@@ -5,6 +5,7 @@ extern "C" {
 #include "acq.h"
 #include "calib.h"
 #include "fbp.h"
+#include "obs.h"
 #include "prep.h"
 #include "recon.h"
 /* One scroll's acquisition made ready for reconstruction (roi.c): masters, darks / flats, calibration, every projection frame's
@@ -34,7 +35,7 @@ typedef struct {
     void (*sino)(void *u, float *d_sino, int nbin, int W, const fbp_geo *G, const fbp_roi *R);
     void *u;
 } rbox_opt;
-typedef struct { int64_t frames; double seconds, decode_s; } rbox_stat;
+typedef struct { int64_t frames; double seconds, decode_s; obs o; } rbox_stat;
 
 int rctx_open(rctx *X, const opts *o);
 void rctx_free(rctx *X);

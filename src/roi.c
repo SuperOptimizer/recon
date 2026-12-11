@@ -372,6 +372,8 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
                 .mu = PTHREAD_MUTEX_INITIALIZER, .t0 = now_s(), .total = nneed};
     J.acc = xcalloc((size_t)T, sizeof(float *)), J.free_acc = xmalloc(sizeof(int) * T);
     int rc = 0;
+    double io0[4];
+    upc_io(io0);
     if (bo->gpu) {   /* the device: CUDA_VISIBLE_DEVICES */
         if (!(J.gpu = gpipe_new(P, G, R, S, P->H, bo->batch, bo->bp))) rc = 1;
         J.acc[0] = vol;
@@ -404,7 +406,16 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
             for (size_t v = 0; v < nv; v++) vol[v] += J.acc[i][v];
         for (size_t v = 0; v < nv; v++) vol[v] *= scale;
     }
-    if (st) st->frames = nneed, st->seconds = el, st->decode_s = J.ns[0] * 1e-9;
+    if (st) {
+        st->frames = nneed, st->seconds = el, st->decode_s = J.ns[0] * 1e-9;
+        obs *o = &st->o;
+        double io1[4];
+        upc_io(io1);
+        *o = (obs){.wall = el, .threads = T, .boxes = 1, .frames = nneed, .io_hit_b = io1[0] - io0[0], .io_miss_b = io1[1] - io0[1],
+                   .io_src_b = io1[2] - io0[2], .fetch_s = io1[3] - io0[3]};
+        for (int i = 0; i < OBS_CPU; i++) o->cpu_s[i] = J.ns[i] * 1e-9;
+        if (J.gpu) gpipe_obs(J.gpu, o);
+    }
     for (int i = 1; i < T; i++) free(J.acc[i]);
     gpipe_free(J.gpu);
     free(J.acc), free(J.free_acc), free(need), free(jscan), free(jfile), free(S);
@@ -437,7 +448,9 @@ static int cmd_roi(int argc, char **argv)
     rbox_stat st = {0};
     int rc = rctx_box(&X, &G, &R, &bo, vol, &st);
     if (!rc) {
+        const double tw = now_s();
         rc = write_all(out, vol, nv * 4);
+        st.o.write_s = now_s() - tw, st.o.write_b = 4.0 * nv;
         char hp[1200], hb[2048];
         snprintf(hp, sizeof hp, "%s.txt", out);
         const int n = snprintf(hb, sizeof hb, "shape %d %d %d (z y x, float32, 1/cm)\nZ0 %.3f\nx0 %.3f\ny0 %.3f\ndx %.4f\naxis %.4f\nrows_per_mm %.6f\nzref_mm %.6f\n"
@@ -448,6 +461,7 @@ static int cmd_roi(int argc, char **argv)
         upc_cache_report();
         printf("roi: %lld frames in %.1f s (%.1f frames/s, %.3g voxel updates/s); wrote %s\n", (long long)st.frames, st.seconds, st.frames / st.seconds,
                (double)st.frames * nv / st.seconds, out);
+        obs_report(&st.o, "roi");
     }
     free(vol), fbp_free(&G), rctx_free(&X);
     return rc != 0;

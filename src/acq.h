@@ -36,6 +36,8 @@ void acq_file(const acq_part *P, const acq_scan *S, int k, char *out, int cap);
 /* upccache.c: the path to read for projection container src (a bounded LRU local copy, or src); hit / miss summary on stdout */
 void upc_cached(const char *src, char *out, int cap);
 void upc_cache_report(void);
+/* bytes of containers read from the cache, fetched into it, read from the source uncached; seconds fetching (process totals) */
+void upc_io(double v[4]);
 /* the scan of a kind: the first (which = 0) or the last (which = 1) dark / flat series, or the i-th projection scan */
 const acq_scan *acq_find(const acq_part *P, int kind, int which);
 #ifdef __cplusplus

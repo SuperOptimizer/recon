@@ -1,11 +1,10 @@
 # recon: one binary, built by microc's mcc. No configure step.
 #   make            build/recon
 #   make check      build/recon test
-#   make MCC=/path/to/mcc B=/some/build/dir ULTRA=/path/to/ultra
+#   make MCC=/path/to/mcc B=/some/build/dir
 MCC  ?= $(HOME)/.local/mcc/mcc
-# ultra's sources that recon builds from their place in an ultra tree (never copied): projection codec, container reader, HDF5 reader,
-# worker count
-ULTRA ?= $(HOME)/ultra
+# ultra's sources recon needs, carried in src/ultra (from ultra a3fe4c9, 2026-12-10; ultra is deprecated): projection codec, container
+# reader, HDF5 reader, worker count, zarr, json, http; src/third_party/volcomp.h for zarr.c
 USRC := pcodec h5 upc threads zarr json http
 # mcudahw beside mcc: <mcc dir>/cuda
 CUDA ?= $(dir $(MCC))cuda
@@ -13,15 +12,12 @@ CUDA ?= $(dir $(MCC))cuda
 LIBC ?= -static
 B    ?= build
 # no revision pin: recon builds with the latest microc
-ifeq ($(wildcard $(addprefix $(ULTRA)/src/,$(addsuffix .c,$(USRC)) upc.h)),)
-$(error ULTRA=$(ULTRA) lacks src/upc.c / upc.h or another of $(USRC): point ULTRA at an ultra tree that has them)
-endif
 ifeq ($(wildcard $(CUDA)/include/mcuda_device.h),)
 $(error no mcudahw at $(CUDA): MCC must be an install with the hostfs layout (mcc, cuda/, linux-x64/ext, VERSION))
 endif
 # full fast math everywhere, host and device; the code is written to be correct under it
 FPFLAGS := -ffast-math
-CFLAGS := $(LIBC) -std=c23 -O3 -march=native $(FPFLAGS) -g -pthread -D_GNU_SOURCE -MMD -Isrc -I$(ULTRA)/src \
+CFLAGS := $(LIBC) -std=c23 -O3 -march=native $(FPFLAGS) -g -pthread -D_GNU_SOURCE -MMD -Isrc -Isrc/ultra \
           -DMCC_REV='"$(shell cat $(dir $(MCC))VERSION 2>/dev/null || echo unknown)"' -isystem $(CUDA)/include
 CUFLAGS := $(LIBC) -O3 $(FPFLAGS) -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h \
           --cuda-arch=1200a --cuda-fast-math
@@ -32,7 +28,7 @@ $(B)/recon: $(OBJ)
 	$(MCC) $(LIBC) -o $@ $(OBJ) $(LIBS)
 $(B)/%.o: src/%.c | $(B)
 	$(MCC) $(CFLAGS) -c $< -o $@
-$(B)/ultra_%.o: $(ULTRA)/src/%.c | $(B)
+$(B)/ultra_%.o: src/ultra/%.c | $(B)
 	$(MCC) $(CFLAGS) -c $< -o $@
 $(B)/%.cu.o: src/%.cu | $(B)
 	$(MCC) $(CUFLAGS) -c $< -o $@

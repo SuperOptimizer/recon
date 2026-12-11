@@ -4,14 +4,15 @@ Tomographic reconstruction of the ESRF BM18 Herculaneum scroll scans (Vesuvius C
 GPU kernels in CUDA C. Built with the microc compiler (`mcc`), which also compiles the `.cu` sources; no nvcc, no cuFFT.
 
 recon reads projection containers made by [ultra](https://github.com/SuperOptimizer/ultra)'s `ultra proj` (lossless or
-noise-bounded `pcodec` streams with the BLISS HDF5 masters), and builds a few of ultra's sources (`pcodec.c`, `h5.c`, `upc.c`,
-`threads.c`, `zarr.c`, `json.c`, `http.c`) from an ultra checkout instead of copying them.
+noise-bounded `pcodec` streams with the BLISS HDF5 masters). ultra is deprecated, so recon carries the ultra sources it needs in
+`src/ultra` (`pcodec.c`, `h5.c`, `upc.c`, `threads.c`, `zarr.c`, `json.c`, `http.c` and headers, from ultra a3fe4c9 with a trimmed
+`ultra.h`) and `src/third_party/volcomp.h` (zarr.c's volcomp codec, its own licence beside it); no ultra checkout is needed.
 
 ## Build
 
 ```sh
-make                                  # build/recon; ULTRA defaults to $(HOME)/ultra, MCC to $(HOME)/.local/mcc/mcc
-make ULTRA=/path/to/ultra MCC=/path/to/mcc
+make                                  # build/recon; MCC defaults to $(HOME)/.local/mcc/mcc
+make MCC=/path/to/mcc
 build/recon test                      # CPU tests, plus GPU tests when a device is present
 ```
 
@@ -98,7 +99,7 @@ plain Python / POSIX sh and take their locations from the environment:
 The shell scripts that run GPU jobs take a lock file (`/tmp/ultra-train.0.lock`) and wait while `/tmp/ultra-card0.hold` exists,
 the convention of the machine they were written on; change or remove that if you run elsewhere.
 
-`tools/ultra-*.diff` are changes recon needed in ultra; both are merged there.
+`tools/ultra-*.diff` are changes recon needed in ultra; both are merged there and in `src/ultra`.
 
 ## Licence
 

@@ -670,3 +670,32 @@ int rctx_box(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *
     if (fd >= 0) flock(fd, LOCK_UN), close(fd);
     return rc;
 }
+
+/* recon need: the container files a box of slices reads (projection files of every part), and every dark and flat file, one path
+   per line: the list to fetch raw sources for */
+static int cmd_need(int argc, char **argv)
+{
+    static const char *const known[] = {"scroll", "cache", "calib", "z0", "nz", "split", "part", nullptr};
+    const opts o = {argc, argv, known};
+    if (opt_check(&o, "--scroll DIR --calib FILE --z0 Z --nz N")) return 2;
+    rctx X;
+    if (rctx_open(&X, &o)) return 1;
+    fbp_geo G;
+    if (rctx_geo(&X, 1, &G)) return 1;
+    const fbp_roi R = {.Z0 = opt_f(&o, "z0", 0), .nz = (int)opt_i(&o, "nz", 1), .dx = 1, .nx = 1, .ny = 1};
+    uint8_t *need = xmalloc((size_t)X.nf);
+    need_of(&X, &G, &R, need);
+    int nj, *js, *jf;
+    jobs_of(&X, need, &js, &jf, &nj);
+    char path[1200];
+    for (int p = 0; p < X.A.np; p++) {
+        const acq_part *A = &X.A.p[p];
+        for (int j = 0; j < nj; j++) acq_file(A, acq_find(A, ACQ_PROJ, js[j]), jf[j], path, sizeof path), printf("%s\n", path);
+        for (int s = 0; s < A->ns; s++)
+            if (A->sc[s].kind != ACQ_PROJ)
+                for (int k = 0; k * A->fpf < A->sc[s].n; k++) acq_file(A, &A->sc[s], k, path, sizeof path), printf("%s\n", path);
+    }
+    free(need), free(js), free(jf), fbp_free(&G), rctx_free(&X);
+    return 0;
+}
+RECON_CMD(need, cmd_need, "the container files a box reads, and every dark and flat file: need --scroll DIR --calib FILE --z0 Z --nz N");

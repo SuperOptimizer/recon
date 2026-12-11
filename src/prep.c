@@ -88,7 +88,7 @@ int prep_open(prep *P, const acq *A, const char *cache)
 void prep_free(prep *P)
 {
     for (int p = 0; p < P->np; p++) free(P->dark[p]), free(P->flat0[p]), free(P->flat1[p]);
-    free(P->ukern);
+    free(P->ukern), free(P->sld_S);
     memset(P, 0, sizeof *P);
 }
 
@@ -124,6 +124,125 @@ void prep_flat(const prep *P, int p, double t, int a0, int a1, float *raw)
             x[u] = fl > 1 ? (x[u] - d[u]) / fl : 1.0f;
         }
     }
+}
+
+static void fft2(fft_plan *px, fft_plan *py, cf *x, int ny, int nx, cf *w, cf *col, int inv);
+
+/* the glare of a dark-subtracted frame m (H x W) into g (H x W) */
+static void sld_glare(const prep *P, const float *m, float *g)
+{
+    const int H = P->H, W = P->W, b = P->sld_bin, rows = P->sld_rows, cols = P->sld_cols, ph = P->sld_ph, pw = P->sld_pw;
+    const int ty = (ph - rows) / 2, tx = (pw - cols) / 2;
+    float *cell = xcalloc((size_t)rows * cols, sizeof(float));
+    for (int i = 0; i < rows; i++) {
+        const int r0 = i * b, r1 = r0 + b < H ? r0 + b : H;
+        for (int j = 0; j < cols; j++) {
+            const int c0 = j * b, c1 = c0 + b < W ? c0 + b : W;
+            double s = 0;
+            for (int r = r0; r < r1; r++)
+                for (int c = c0; c < c1; c++) s += m[(size_t)r * W + c];
+            cell[(size_t)i * cols + j] = (float)(s / ((r1 - r0) * (c1 - c0)));
+        }
+    }
+    cf *x = xmalloc(sizeof(cf) * (size_t)ph * pw), *w = xmalloc(sizeof(cf) * (size_t)(ph > pw ? ph : pw)), *col = xmalloc(sizeof(cf) * (size_t)ph);
+    for (int r = 0; r < ph; r++) {   /* beyond the detector: its edge values */
+        int sr = r - ty;
+        sr = sr < 0 ? 0 : sr >= rows ? rows - 1 : sr;
+        for (int c = 0; c < pw; c++) {
+            int sc = c - tx;
+            sc = sc < 0 ? 0 : sc >= cols ? cols - 1 : sc;
+            x[(size_t)r * pw + c] = cell[(size_t)sr * cols + sc];
+        }
+    }
+    fft_plan *px = fft_plan_new(pw), *py = fft_plan_new(ph);
+    fft2(px, py, x, ph, pw, w, col, 0);
+    const float sc = 1.0f / ((float)ph * pw);
+    for (size_t i = 0; i < (size_t)ph * pw; i++) x[i] *= P->sld_S[i] * sc;
+    fft2(px, py, x, ph, pw, w, col, 1);
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++) cell[(size_t)i * cols + j] = crealf(x[(size_t)(i + ty) * pw + j + tx]);
+    fft_plan_free(px), fft_plan_free(py), free(x), free(w), free(col);
+    const float ib = 1.0f / b;
+    for (int r = 0; r < H; r++) {   /* bilinear, cell (i, j) centred on detector row (i + 1/2) b - 1/2 */
+        float y = (r + 0.5f) * ib - 0.5f;
+        y = y < 0 ? 0 : y > rows - 1 ? (float)(rows - 1) : y;
+        const int i0 = (int)y, i1 = i0 + 1 < rows ? i0 + 1 : i0;
+        const float fy = y - i0;
+        for (int c = 0; c < W; c++) {
+            float xx = (c + 0.5f) * ib - 0.5f;
+            xx = xx < 0 ? 0 : xx > cols - 1 ? (float)(cols - 1) : xx;
+            const int j0 = (int)xx, j1 = j0 + 1 < cols ? j0 + 1 : j0;
+            const float fx = xx - j0;
+            const float *a = cell + (size_t)i0 * cols, *bb = cell + (size_t)i1 * cols;
+            g[(size_t)r * W + c] = (1 - fy) * ((1 - fx) * a[j0] + fx * a[j1]) + fy * ((1 - fx) * bb[j0] + fx * bb[j1]);
+        }
+    }
+    free(cell);
+}
+
+void prep_sld(prep *P, double f, double l, int bin)
+{
+    free(P->sld_S), P->sld_S = nullptr, P->sld_f = 0;
+    if (!(f > 0) || !(l >= 1) || bin < 1) return;
+    P->sld_f = f, P->sld_l = l, P->sld_bin = bin;
+    P->sld_rows = (P->H + bin - 1) / bin, P->sld_cols = (P->W + bin - 1) / bin;
+    const int pad = (int)ceil(3.0 * l / bin), ph = fft_good(P->sld_rows + 2 * pad), pw = fft_good(P->sld_cols + 2 * pad);
+    P->sld_ph = ph, P->sld_pw = pw;
+    /* the detector-pixel tail coupled between two bin x bin cells (the triangle (b - |u|)(b - |v|) / b^2), then unit sum */
+    double *t = xmalloc(sizeof(double) * (size_t)ph * pw), sum = 0;
+    for (int i = 0; i < ph; i++) {
+        const int dy = i <= ph / 2 ? i : i - ph;
+        for (int j = 0; j < pw; j++) {
+            const int dx = j <= pw / 2 ? j : j - pw;
+            double s = 0;
+            for (int u = -(bin - 1); u < bin; u++)
+                for (int v = -(bin - 1); v < bin; v++) {
+                    const double r = hypot((double)dy * bin + u, (double)dx * bin + v);
+                    if (r > 0) s += (bin - abs(u)) * (bin - abs(v)) * exp(-r / l) / r;
+                }
+            t[(size_t)i * pw + j] = s, sum += s;
+        }
+    }
+    cf *x = xmalloc(sizeof(cf) * (size_t)ph * pw), *w = xmalloc(sizeof(cf) * (size_t)(ph > pw ? ph : pw)), *col = xmalloc(sizeof(cf) * (size_t)ph);
+    for (size_t i = 0; i < (size_t)ph * pw; i++) x[i] = (float)(t[i] / sum);
+    fft_plan *px = fft_plan_new(pw), *py = fft_plan_new(ph);
+    fft2(px, py, x, ph, pw, w, col, 0);
+    P->sld_S = xmalloc(sizeof(float) * (size_t)ph * pw);
+    for (size_t i = 0; i < (size_t)ph * pw; i++) {   /* t is even: its transform is real */
+        const double T = crealf(x[i]);
+        P->sld_S[i] = (float)(f * T / (1 + f * T));
+    }
+    fft_plan_free(px), fft_plan_free(py), free(x), free(w), free(col), free(t);
+    /* the flats (dark subtracted already) */
+    float *g = xmalloc(sizeof(float) * (size_t)P->H * P->W);
+    for (int p = 0; p < P->np; p++)
+        for (int k = 0; k < 2; k++) {
+            float *fl = k ? P->flat1[p] : P->flat0[p];
+            if (!fl) continue;
+            sld_glare(P, fl, g);
+            for (size_t i = 0; i < (size_t)P->H * P->W; i++) fl[i] -= g[i];
+        }
+    free(g);
+}
+
+void prep_sld_map(const prep *P, int p, const float *raw, float *g)
+{
+    const size_t N = (size_t)P->H * P->W;
+    float *m = xmalloc(sizeof(float) * N);
+    for (size_t i = 0; i < N; i++) m[i] = raw[i] - P->dark[p][i];
+    sld_glare(P, m, g);
+    free(m);
+}
+
+void prep_sld_frame(const prep *P, int p, float *raw)
+{
+    if (!(P->sld_f > 0)) return;
+    const size_t N = (size_t)P->H * P->W;
+    float *m = xmalloc(sizeof(float) * N), *g = xmalloc(sizeof(float) * N);
+    for (size_t i = 0; i < N; i++) m[i] = raw[i] - P->dark[p][i];
+    sld_glare(P, m, g);
+    for (size_t i = 0; i < N; i++) raw[i] -= g[i];
+    free(m), free(g);
 }
 
 /* Catmull-Rom cubic at fractional position x of a row (clamped at the ends) */

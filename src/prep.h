@@ -20,6 +20,13 @@ typedef struct {
     double usigma, ucoef;
     int pm, ur;                  /* rows of margin the Paganin filter and the unsharp kernel need on each side */
     float *ukern;                /* 2 ur + 1 */
+    /* scintillator light diffusion (glare): the binned model of villa's vc_tomography (MIT; sld.cpp): a frame records
+       m = (I + f t * I) / (1 + f), t(r) = exp(-r / l) / r of unit sum, so I / (1 + f) = m - S m with S = f T / (1 + f T) (T: t's
+       transform), applied on frames binned bin x bin, beyond the detector its edge values (outside=lit); the glare map is upsampled
+       bilinearly. sld_f 0: off */
+    double sld_f, sld_l;
+    int sld_bin, sld_rows, sld_cols, sld_ph, sld_pw;
+    float *sld_S;                /* sld_ph x sld_pw, real */
 } prep;
 
 /* darks and flats of every part (means over each series), cached as raw float files under cache_dir if it is not nullptr.
@@ -30,6 +37,12 @@ void prep_free(prep *P);
 void prep_phase_params(prep *P, const acq_part *A0, double delta_beta, double usigma, double ucoef);
 /* flat-field rows [a0, a1) of one part's frame taken at time t: raw (a1 - a0) x W in place becomes the transmission */
 void prep_flat(const prep *P, int part, double t, int a0, int a1, float *raw);
+/* set the glare correction (fraction f, length l detector pixels, binning bin; f 0: off) and correct the flats with it */
+void prep_sld(prep *P, double f, double l, int bin);
+/* one part's whole raw frame (H x W) in place: the glare of (raw - dark) removed */
+void prep_sld_frame(const prep *P, int part, float *raw);
+/* the glare map g (H x W) of one part's whole raw frame, to subtract from it and its neighbours (villa: every 10th frame) */
+void prep_sld_map(const prep *P, int part, const float *raw, float *g);
 /* stitch the transmissions of all parts (detector rows [a0, a0 + nr), W each) into nr rows of Wst, blending linearly over each overlap */
 void prep_stitch(const prep *P, const float *const *parts, int a0, int nr, float *out);
 /* per-frame beam normalisation of flat-fielded parts (rows [0, nr) of W each, in place), row by row: the leftmost part's air columns

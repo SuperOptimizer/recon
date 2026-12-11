@@ -90,6 +90,7 @@ static int file_band(const acq *A, const prep *P, const fbp_geo *G, const fbp_ro
     if (*last < 0) return -1;
     const int m = P->pm + P->ur;
     *A0 = *R0 - m < 0 ? 0 : *R0 - m, *A1 = *R1 + m > P->H ? P->H : *R1 + m;
+    if (P->sld_f > 0) *A0 = 0, *A1 = P->H;   /* the glare correction reads whole frames */
     return 0;
 }
 
@@ -298,12 +299,22 @@ static void do_file(void *u, int64_t ji)
         st[i] = pin >= 0 ? pinbuf[2 * pin + i] : xmalloc(sizeof(float) * (size_t)na * Ws), ph[i] = J->gpu ? nullptr : xmalloc(sizeof(float) * (size_t)nr * Ws);
     cf *scr = xmalloc(sizeof(cf) * 2 * G->nfft);
     int pend[2], np_ = 0;
+    /* the glare correction: one map per part per RECON_SLD_STRIDE (10) frames of the file, from the group's first needed frame */
+    float *gmap[ACQ_MAXPART] = {0};
+    int ggrp[ACQ_MAXPART];
+    const char *sse = getenv("RECON_SLD_STRIDE");
+    const int sstride = sse && atoi(sse) > 0 ? atoi(sse) : 10;
+    for (int p = 0; P->sld_f > 0 && p < A->np; p++) gmap[p] = xmalloc(sizeof(float) * (size_t)P->H * P->W), ggrp[p] = -1;
     for (int f = f0; f <= last + 1; f++) {
         if (f <= last && J->need[kb + f]) {   /* flat field and stitch into the next free slot */
             const float *parts[ACQ_MAXPART];
             for (int p = 0; p < A->np; p++) {
                 const acq_scan *Sp = acq_find(&A->p[p], ACQ_PROJ, si);
                 float *x = F[p].f + (size_t)(f - f0) * na * P->W;
+                if (gmap[p]) {   /* the band is the whole frame then (file_band) */
+                    if ((f - f0) / sstride != ggrp[p]) prep_sld_map(P, p, x, gmap[p]), ggrp[p] = (f - f0) / sstride;
+                    for (size_t i = 0; i < (size_t)P->H * P->W; i++) x[i] -= gmap[p][i];
+                }
                 prep_flat(P, p, Sp->t[f], A0, A1, x);
                 if (J->stripe[p])   /* fixed-pattern column offsets (recon stripes) removed in the -log domain: T * exp(offset) */
                     for (int r = 0; r < A1 - A0; r++)
@@ -345,6 +356,7 @@ static void do_file(void *u, int64_t ji)
     }
     if (pin >= 0) pin_give(pin);
     free(q), free(row), free(scr);
+    for (int p = 0; p < A->np; p++) free(gmap[p]);
     const int64_t d = J->done_frames;
     static _Atomic int64_t lastp;
     const double t = now_s() - J->t0;
@@ -392,6 +404,15 @@ int rctx_open(rctx *X, const opts *o)
         }
     }
     P->flatw = opt_f(o, "flat-w", P->flatw);
+    {   /* --sld F,L[,BIN]: the scintillator glare correction (prep.h) */
+        const char *sl = opt_s(o, "sld", nullptr);
+        double sf = 0, sl_l = 100;
+        int sb = 8;
+        if (sl && sscanf(sl, "%lf,%lf,%d", &sf, &sl_l, &sb) >= 2 && sf > 0) {
+            prep_sld(P, sf, sl_l, sb);
+            printf("recon: glare correction fraction %.3g, length %.4g px, bin %d\n", sf, sl_l, sb);
+        }
+    }
     /* frames: every projection scan of part 0, the other parts paired by scan and index */
     while (acq_find(&A->p[0], ACQ_PROJ, X->nscan)) X->nscan++;
     for (int s = 0; s < X->nscan; s++) {
@@ -612,11 +633,11 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
 static int cmd_roi(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
-                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", nullptr};
+                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.f32 --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
-                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--vinterp 1|2|3] [--gpu 1 --batch 16 --bp 0|1|2]") ||
+                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--vinterp 1|2|3] [--sld F,L[,BIN]] [--gpu 1 --batch 16 --bp 0|1|2]") ||
         !out)
         return 2;
     rctx X;

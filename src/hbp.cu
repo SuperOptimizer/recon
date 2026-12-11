@@ -36,6 +36,13 @@ __device__ __forceinline__ float rowat(const float *__restrict__ r, int Wo, floa
 /* floor of u (|u| < 2^22) on the FP32 pipe: u + 1.5 2^23 rounds u to an integer in the mantissa's low bits; one step down where that
    rounded up. The same i and t = u - i as (int)u, u - i for u >= 0 (truncation), without the conversion unit's quarter-rate F2I / I2F.
    __fadd_rn keeps fast math from folding (u + C) - C into u */
+/* the same for 0 <= u < 2^23 in four instructions: u + 2^23 rounded down is floor(u) + 2^23 exactly */
+__device__ __forceinline__ int ffloor0(float u, float *t)
+{
+    const float m = __fadd_rd(u, 8388608.0f);
+    *t = u - __fadd_rn(m, -8388608.0f);
+    return __float_as_int(m) - 0x4B000000;
+}
 __device__ __forceinline__ int ffloor(float u, float *t)
 {
     const float m = __fadd_rn(u, 12582912.0f);
@@ -294,7 +301,7 @@ __global__ void tile_k(hbp_geo g, int T, int PG, int L, float os, int ntx, int t
                     for (int a = 0; a < na; a++) {
                         const float u = h + ox * sc[a].x + oy * sc[a].y;
                         float t;
-                        const int i = ffloor(u, &t);
+                        const int i = ffloor0(u, &t);   /* (u >= 0: the window's half-width exceeds the tile's reach) */
                         const float *r = sh + a * L;
                         s += r[i] + t * (r[i + 1] - r[i]);
                     }

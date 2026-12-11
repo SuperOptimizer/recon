@@ -142,7 +142,9 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   samples + 2.7e10 tile samples a slice, two shared-memory reads each, ~0.075 s a slice at the card's shared-memory bandwidth;
   measured 0.25 s a slice (0.37, then 0.31 before): the decimation's staging of the group's rows into shared memory is a warp per
   row (it had been an element per thread with a division each, as costly in instructions as half the sums), 224.6 -> 168.1 ms a
-  slice at 8847^2, bit-identical (`RECON_HBP_DBG`: 1 no staging, 2 no sums, 4 no writes, 8 the previous staging; diagnostics)
+  slice at 8847^2, bit-identical (`RECON_HBP_DBG`: 1 no staging, 2 no sums, 4 no writes, 8 the previous staging; diagnostics); the tile
+  stage's floor as u + 2^23 rounded down (u >= 0 there): tiles 79.6 -> 75.6 ms, bit-identical. `tools/ncu/csbuild.sh` builds a glibc,
+  dynamically linked recon that Nsight Compute can instrument (`tools/ncu/ncu.sh` runs it on chosen kernels); recon itself stays static
 - projections over a slow network share: `RECON_UPC_CACHE=DIR` keeps a least-recently-used copy of the compressed containers there
   (`RECON_UPC_CACHE_GB`, default 120), so repeat runs over one region read a local disk
 - then, on the 8-bit volume (`tools/ink/denoise_void.py`, `tools/ink/void2.py`): a linear Noise2Inverse filter fitted on the

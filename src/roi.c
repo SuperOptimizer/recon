@@ -553,6 +553,78 @@ int rctx_complete(const rctx *X, const fbp_geo *G, double *zlo, double *zhi)
     return *zhi >= *zlo ? 0 : -1;
 }
 
+struct qwin {
+    int64_t nf;
+    int Wo;
+    float *mem;
+    size_t cap, used;   /* floats */
+    size_t *off;        /* per frame: its rows' first float in mem, SIZE_MAX: none */
+    int *r0, *nr;
+    int pinned;         /* mem from gpipe_host (DMA both ways), else malloc (copies through pinned buffers) */
+    double pz0;         /* the range last planned (Z0, nz): a second plan of it only sizes the memory */
+    int pnz;
+    _Atomic int64_t frames;
+};
+qwin *rctx_qwin_new(void) { return xcalloc(1, sizeof(qwin)); }
+void rctx_qwin_free(qwin *q)
+{
+    if (!q) return;
+    if (q->pinned) gpipe_host_free(q->mem);
+    else free(q->mem);
+    free(q->off), free(q->r0), free(q->nr), free(q);
+}
+double rctx_qwin_plan(const rctx *X, const fbp_geo *G, const fbp_roi *W, qwin *q, int alloc)
+{
+    if (q->nf != X->nf) {
+        free(q->off), free(q->r0), free(q->nr);
+        q->nf = X->nf, q->off = xmalloc(sizeof(size_t) * (size_t)X->nf), q->r0 = xmalloc(sizeof(int) * (size_t)X->nf), q->nr = xmalloc(sizeof(int) * (size_t)X->nf);
+    }
+    q->frames = 0;
+    if (q->pnz == W->nz && q->pz0 == W->Z0 && q->Wo == G->Wo) goto sized;
+    q->Wo = G->Wo, q->used = 0, q->pz0 = W->Z0, q->pnz = W->nz;
+    uint8_t *need = xmalloc((size_t)X->nf);
+    need_of(X, G, W, need);
+    for (int64_t k = 0; k < X->nf; k++) {
+        q->off[k] = SIZE_MAX;
+        int r0, r1;
+        if (!need[k]) continue;
+        fbp_rows(G, W, (int)k, &r0, &r1);
+        if (r1 <= r0) continue;
+        q->off[k] = q->used, q->r0[k] = r0, q->nr[k] = r1 - r0, q->used += (size_t)(r1 - r0) * G->Wo;
+    }
+    free(need);
+sized:
+    if (alloc && q->used > q->cap) {   /* (kept across windows: its pages are touched once) */
+        if (q->pinned) gpipe_host_free(q->mem);
+        else free(q->mem);
+        q->cap = q->used + q->used / 16;
+        q->pinned = getenv("RECON_QWIN_PAGEABLE") == nullptr && (q->mem = gpipe_host(q->cap)) != nullptr;
+        if (!q->pinned) q->mem = xmalloc(sizeof(float) * q->cap);
+    }
+    return 4.0 * (double)q->used;
+}
+/* gpipe's mode-5 sink: frame k's band of filtered rows [r0, r0 + nr) -> its rows in the window */
+static void qwin_sink(void *u, int k, int r0, int nr, const float *rows)
+{
+    qwin *q = u;
+    if (k < 0 || k >= q->nf || q->off[k] == SIZE_MAX) return;
+    if (q->r0[k] < r0 || q->r0[k] + q->nr[k] > r0 + nr) {
+        fprintf(stderr, "recon: frame %d: filtered rows [%d, %d) lack [%d, %d)\n", k, r0, r0 + nr, q->r0[k], q->r0[k] + q->nr[k]);
+        return;
+    }
+    memcpy(q->mem + q->off[k], rows + (size_t)(q->r0[k] - r0) * q->Wo, sizeof(float) * (size_t)q->nr[k] * q->Wo);
+    q->frames++;
+}
+
+static float *qwin_dest(void *u, int k, int *r0, int *nr)
+{
+    qwin *q = u;
+    if (k < 0 || k >= q->nf || q->off[k] == SIZE_MAX) return nullptr;
+    *r0 = q->r0[k], *nr = q->nr[k];
+    q->frames++;
+    return q->mem + q->off[k];
+}
+
 static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st);
 static int rctx_box2(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st)
 {
@@ -612,7 +684,10 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
     double io0[4];
     upc_io(io0);
     if (bo->gpu) {   /* the device: CUDA_VISIBLE_DEVICES */
-        if (!(J.gpu = gpipe_new(P, G, R, S, P->H, bo->batch, bo->bp))) rc = 1;
+        const int e = G->vtap > 1 ? G->vtap - 1 : 0;   /* (fbp_rows: at most nz + 2 + 2 e rows a frame) */
+        if (!(J.gpu = gpipe_new(P, G, R, S, bo->qin ? R->nz + 2 + 2 * e : P->H, bo->qout && bo->batch < 8 ? 8 : bo->batch, bo->qout ? 5 : bo->bp))) rc = 1;
+        else if (bo->qout && bo->qout->pinned) gpipe_dest(J.gpu, qwin_dest, bo->qout);
+        else if (bo->qout) gpipe_sink(J.gpu, qwin_sink, bo->qout);
         else pin_pool(T, (size_t)P->H * P->Wst);
         J.acc[0] = vol;
         J.nacc = 1;
@@ -623,15 +698,35 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
         J.nfree = T;
     }
     if (!rc) {
-        par_for(njob, do_file, &J);
-        rc = J.bad;
+        if (bo->qin) {   /* the second pass: the window's filtered rows, frames in index order */
+            const qwin *q = bo->qin;
+            for (int64_t k = 0; k < nf && !rc; k++) {
+                if (!need[k]) continue;
+                int r0, r1;
+                fbp_rows(G, R, (int)k, &r0, &r1);
+                if (r1 <= r0) continue;
+                if (k >= q->nf || q->off[k] == SIZE_MAX || r0 < q->r0[k] || r1 > q->r0[k] + q->nr[k]) {
+                    fprintf(stderr, "recon: frame %lld rows [%d, %d) are not in the window\n", (long long)k, r0, r1);
+                    rc = 1;
+                    break;
+                }
+                rc = gpipe_feed(J.gpu, q->mem + q->off[k] + (size_t)(r0 - q->r0[k]) * q->Wo, r0, r1 - r0, (int)k, q->pinned);
+                J.done_frames++;
+            }
+        } else
+            par_for(njob, do_file, &J);
+        rc |= J.bad;
+        if (bo->qout && J.gpu) {
+            rc |= gpipe_drain(J.gpu);
+            if (!rc && bo->qout->frames != nneed) printf("recon: the window holds %lld of %lld frames\n", (long long)bo->qout->frames, (long long)nneed);
+        }
         if (bo->fc && J.fc_copies < njob) printf("recon: %lld of %d files decoded outside the window\n", (long long)(njob - J.fc_copies), njob);
         if (J.gpu && bo->bp == 3 && bo->sino) {
             int nb, W;
             const int *off;
             float *s = gpipe_sinograms(J.gpu, &nb, &W, &off);
             bo->sino(bo->u, s, nb, W, G, R);
-        } else if (J.gpu) rc |= gpipe_read(J.gpu, vol);
+        } else if (J.gpu && !bo->qout) rc |= gpipe_read(J.gpu, vol);
     }
     const double el = now_s() - J.t0;
     if (bo->verbose) {
@@ -639,7 +734,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
                J.ns[2] * 1e-9, J.ns[3] * 1e-9, J.ns[4] * 1e-9, J.gpu ? " (device: phase, filter, backprojection)" : "");
         if (J.gpu) printf("recon: device busy %.1f s of %.1f\n", gpipe_seconds(J.gpu), el);
     }
-    if (!rc) {
+    if (!rc && vol && !bo->qout) {
         const float scale = (float)(1e4 / A->p[0].pix_um * (X->split > 1 ? X->split : 1));   /* per pixel -> per cm, as ESRF's volumes; a split has 1 / split of the angles */
         for (int i = 1; i < J.nacc; i++)
             for (size_t v = 0; v < nv; v++) vol[v] += J.acc[i][v];

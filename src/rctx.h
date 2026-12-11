@@ -39,9 +39,19 @@ double rctx_fcache_bytes(const rctx *X, const fbp_geo *G, const fbp_roi *R);
 /* decode the window for R on all threads; nullptr on a read error. o (optional): the decode's time and bytes added */
 fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o);
 void rctx_fcache_free(fcache *c);
+/* the filtered rows of every frame a range of slices needs (vol's super-slab window): the first pass phase retrieves and filters
+   each frame once for the whole range on the device (its rows fbp_rows gives for the range), the second feeds each box of the range
+   its rows from here, frames in index order (deterministic sums). Bytes: rows x Wo floats */
+typedef struct qwin qwin;
+qwin *rctx_qwin_new(void);
+/* index the frames of range W (q's previous contents dropped); alloc: size q's memory for them. Returns the bytes */
+double rctx_qwin_plan(const rctx *X, const fbp_geo *G, const fbp_roi *W, qwin *q, int alloc);
+void rctx_qwin_free(qwin *q);
 typedef struct {
     int gpu, batch, bp, verbose;
     const fcache *fc;   /* nullptr: decode the containers */
+    qwin *qout;         /* first pass: fill this (planned for R) instead of reconstructing (vol unused) */
+    const qwin *qin;    /* second pass: the frames' filtered rows from here (device, bp 1 or 2) */
     /* bp 3 (raw sinograms): called with the device sinograms (nz x nbin x W) before the pipeline is freed */
     void (*sino)(void *u, float *d_sino, int nbin, int W, const fbp_geo *G, const fbp_roi *R);
     void *u;

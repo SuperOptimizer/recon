@@ -8,6 +8,7 @@
 #include "rctx.h"
 #include "zarr.h"
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,14 +57,54 @@ static int flush_slices(zarr *Z, const char *list, const uint8_t *u, int ny, int
     return 0;
 }
 
+/* the writes run on their own thread, one chunk block at a time, while the next block is reconstructed into the other buffer */
+typedef struct {
+    pthread_t th;
+    int on, rc;
+    zarr *Z;
+    const char *list;
+    const uint8_t *u;
+    int ny, nx, cz, slab;
+    long z0, z1;
+    obs o;
+} wjob;
+static void *wrun(void *p)
+{
+    wjob *w = p;
+    long a = w->z0, b = w->z1;
+    w->o = (obs){0};
+    w->rc = flush_slices(w->Z, w->list, w->u, w->ny, w->nx, w->cz, w->slab, &a, &b, &w->o);
+    return nullptr;
+}
+static int wjoin(wjob *w, obs *sum)
+{
+    if (!w->on) return 0;
+    pthread_join(w->th, nullptr);
+    w->on = 0, sum->write_s += w->o.write_s, sum->write_b += w->o.write_b;
+    return w->rc;
+}
+/* write slices [*z0, *z1) of u in the background (after the previous write); u is the writer's until the next wstart / wjoin */
+static int wstart(wjob *w, zarr *Z, const char *list, const uint8_t *u, int ny, int nx, int cz, int slab, long *z0, long *z1, obs *sum)
+{
+    const int rc = wjoin(w, sum);
+    if (rc) return rc;
+    *w = (wjob){.Z = Z, .list = list, .u = u, .ny = ny, .nx = nx, .cz = cz, .slab = slab, .z0 = *z0, .z1 = *z1};
+    *z0 = *z1 = -1;
+    if (pthread_create(&w->th, nullptr, wrun, w)) return 1;
+    w->on = 1;
+    return 0;
+}
+
+/* the super-slab window's most slices: past ~128 the Paganin margins' share is small (58 rows of 186) and the window's memory large */
+enum { SUPER_MAX = 128 };
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
-                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", nullptr};
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
-                      "[--bp 2] [--window GB (half the available RAM; 0 off)]") ||
+                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0]") ||
         !out)
         return 2;
     rctx X;
@@ -102,7 +143,9 @@ static int cmd_vol(int argc, char **argv)
        per slab (decompress, merge, recompress: 19 MB/s on full slices) */
     const int CZ = 128 % slab == 0 ? 128 : slab;
     const size_t plane = (size_t)bny * bnx;
-    uint8_t *u = xmalloc(plane * CZ);
+    uint8_t *ubuf[2] = {xmalloc(plane * CZ), xmalloc(plane * CZ)}, *u = ubuf[0];
+    int ucur = 0;
+    wjob wj = {0};
     long pz0 = -1, pz1 = -1;   /* slices held in u, not written yet */
     const double t0 = now_s(), lim = opt_f(&o, "minutes", 0) * 60;
     int rc = 0, done = 0;
@@ -121,13 +164,46 @@ static int cmd_vol(int argc, char **argv)
     }
     long wend = 0;
     fcache *fc = nullptr;
+    /* --super 1 (default with a window): the window holds filtered rows, not decoded frames: one first pass phase retrieves and
+       filters every frame the window's slices need, once, for all of them (the slab's band and margins once per window instead of
+       once per slab); each slab then only accumulates its sinograms from those rows and backprojects. 0: the decoded-frame window */
+    const int super = wgb > 0 && opt_i(&o, "super", 1) && bo.bp >= 1 && bo.bp <= 2 && X.fine < 1;
+    qwin *qw = super ? rctx_qwin_new() : nullptr;
     for (long z = 0; z < nz && !rc; z += slab) {
         if (slab_done(list, z)) continue;
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
             printf("vol: stopping before slab %ld (time limit); run again to continue\n", z);
             break;
         }
-        if (wgb > 0 && z >= wend) {   /* decode once for many slabs: the next window of slices, as many as fit in --window GB */
+        if (super && z >= wend) {   /* the next window's filtered rows: as many slabs as fit in --window GB */
+            fbp_roi W = R0;
+            const double ts = now_s();
+            const long most = ((nz - z < SUPER_MAX ? nz - z : SUPER_MAX) + slab - 1) / slab;
+            long lo_s = 1, hi_s = most;
+            W.Z0 = Z0 + z;
+            W.nz = (int)(most * slab < nz - z ? most * slab : nz - z);
+            if (rctx_qwin_plan(&X, &G, &W, qw, 0) <= wgb * 1e9) lo_s = most;   /* (the common case: one plan) */
+            while (lo_s < hi_s) {
+                const long mid = (lo_s + hi_s + 1) / 2;
+                W.nz = (int)(mid * slab < nz - z ? mid * slab : nz - z);
+                if (rctx_qwin_plan(&X, &G, &W, qw, 0) <= wgb * 1e9) lo_s = mid;
+                else hi_s = mid - 1;
+            }
+            const long m = lo_s * slab < nz - z ? lo_s * slab : nz - z;
+            W.nz = (int)m;
+            const double b = rctx_qwin_plan(&X, &G, &W, qw, 1), tsz = now_s() - ts, tf = now_s();
+            rbox_opt b1 = bo;
+            b1.qout = qw, b1.qin = nullptr, b1.fc = nullptr;
+            rbox_stat s1;
+            if ((rc = rctx_box(&X, &G, &W, &b1, nullptr, &s1))) break;
+            obs_add(&sum, &s1.o);
+            bo.qin = qw;
+            printf("vol: filtered rows of slices Z %.0f .. %.0f (%ld): %.1f GB, first pass %.1f s (%.1f s in the box; sized in %.1f s)\n", W.Z0, W.Z0 + m - 1, m,
+                   b / 1e9, now_s() - tf, s1.seconds, tsz);
+            fflush(stdout);
+            wend = z + m;
+        }
+        if (!super && wgb > 0 && z >= wend) {   /* decode once for many slabs: the next window of slices, as many as fit in --window GB */
             rctx_fcache_free(fc), bo.fc = fc = nullptr;
             fbp_roi W = R0;
             /* the most slabs (up to the rest, at most 1024 slices) whose window fits: bisection on the slab count */
@@ -154,7 +230,10 @@ static int cmd_vol(int argc, char **argv)
         }
         fbp_roi R = R0;
         R.Z0 = Z0 + z, R.nz = (int)(nz - z < slab ? nz - z : slab);
-        if (pz0 >= 0 && (z != pz1 || z / CZ != pz0 / CZ) && (rc = flush_slices(Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum))) break;
+        if (pz0 >= 0 && (z != pz1 || z / CZ != pz0 / CZ)) {
+            if ((rc = wstart(&wj, Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum))) break;
+            u = ubuf[ucur ^= 1];
+        }
         rbox_stat st;
         if ((rc = rctx_box(&X, &G, &R, &bo, v, &st))) break;
         if (!Z) {   /* the first slab: the window, then the array */
@@ -180,16 +259,21 @@ static int cmd_vol(int argc, char **argv)
         if (pz0 < 0) pz0 = z;
         pz1 = z + R.nz;
         obs_add(&sum, &st.o);
-        if ((pz1 % CZ == 0 || pz1 >= nz) && (rc = flush_slices(Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum))) break;
+        if (pz1 % CZ == 0 || pz1 >= nz) {
+            if ((rc = wstart(&wj, Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum))) break;
+            u = ubuf[ucur ^= 1];
+        }
         done++;
         printf("vol: slab %ld (%d slices) in %.1f s (decode %.0f thread s); %.1f min so far\n", z, R.nz, st.seconds, st.decode_s, (now_s() - t0) / 60);
         fflush(stdout);
     }
+    rc |= wjoin(&wj, &sum);
     if (Z && pz0 >= 0) rc |= flush_slices(Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum);
     if (Z) zarr_close(Z);
     rctx_fcache_free(fc);
+    rctx_qwin_free(qw);
     obs_report(&sum, "vol");
-    free(v), free(u), fbp_free(&G), rctx_free(&X);
+    free(v), free(ubuf[0]), free(ubuf[1]), fbp_free(&G), rctx_free(&X);
     return rc != 0;
 }
 RECON_CMD(vol, cmd_vol, "a volume as an 8-bit zarr, slab by slab on the device: vol --scroll DIR --calib FILE --out DIR.zarr [--z0 --nz --dx --slab --lo --hi --minutes]");

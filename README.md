@@ -117,6 +117,21 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   voxels differ by 1, the device's summation order). The u8 slices are written a zarr chunk's depth (128 slices) at a time: slab-sized
   writes rewrote each 128-deep chunk once per slab (decompress, merge, recompress; 19 MB/s on whole slices). A slab is listed as
   done once its chunk block is written, so a stopped run redoes at most one block
+- `vol --super 1` (the default with a window): the window holds filtered rows instead of decoded frames. A first pass phase
+  retrieves and ramp-filters every frame the window's slices need once, for all of them (the window's band and its Paganin margins,
+  not each slab's: 186 rows a frame instead of 8 x 74 for a 128-slice window), and sends each frame's filtered rows by DMA into pinned
+  host memory (PHerc0306B: 67.7 GB for 128 full slices; pinned once per run, ~15 s). Each 16-slice slab then only accumulates its
+  sinograms from those rows, frames in index order (deterministic sums), and backprojects. The u8 slices are written on a
+  background thread while the next block is reconstructed. Output: 0.05 % of voxels differ by 1 u8 step from `--super 0` (the
+  Paganin filter sees the window's band instead of the slab's; nothing differs by more); runs repeat bit for bit. PHerc0306B, 128
+  full slices, RTX 5060 Ti on a loaded host: first pass 32-44 s, slabs 6.0-6.6 s each (backprojection 4.9 s), ~90 s a window
+  against 153 s with `--super 0` (~3.1 h a full volume, was ~5.3 h on the same host load)
+- two-level backprojection (src/hbp.cu): window columns decimated in pairs at os 2 (one floor per row for four pairs, two or three
+  shared-memory reads per pair, branch-free: `RECON_HBP_PAIRS`, 0 the previous kernel) and the tile stage's floors on the FP32 pipe
+  (bit-identical). 4096^2 phantom, P 13000: decimation 60.9 -> 45.0 ms, tiles 23.9 -> 16.8 ms; the voxels agree with the previous
+  form to 1.2e-7 of the rms voxel. Its floor at the vol settings (8847^2, P 13000, tile 32, err 0.2 px, os 2): 9.5e10 window
+  samples + 2.7e10 tile samples a slice, two shared-memory reads each, ~0.075 s a slice at the card's shared-memory bandwidth;
+  measured 0.31 s a slice (0.37 before)
 - projections over a slow network share: `RECON_UPC_CACHE=DIR` keeps a least-recently-used copy of the compressed containers there
   (`RECON_UPC_CACHE_GB`, default 120), so repeat runs over one region read a local disk
 - then, on the 8-bit volume (`tools/ink/denoise_void.py`, `tools/ink/void2.py`): a linear Noise2Inverse filter fitted on the

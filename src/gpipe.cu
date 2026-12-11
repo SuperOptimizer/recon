@@ -49,6 +49,16 @@ struct gpipe {
     double ms[5], fbytes[5], fflops[5], idle, idle_max, final_s;
     int64_t gaps, qpairs;
     int err;
+    /* mode 5 (filtered rows to the host): each call's filtered rows go to slots 2 s, 2 s + 1 of ring slot s and down to h_stage[s];
+       the sink gets them when the slot is harvested (GP_RING calls later, or gpipe_drain) */
+    void (*sink)(void *u, int k, int r0, int nr, const float *rows);
+    void *sinku;
+    float *(*dest)(void *u, int k, int *r0, int *nr);   /* or: frame k's rows [*r0, *r0 + *nr) go straight to this pinned memory */
+    float *h_stage[GP_RING];
+    int pend_n[GP_RING], pend_k[GP_RING][2], pend_r0[GP_RING], pend_nr[GP_RING];
+    /* gpipe_feed: filtered rows from the host, staged in two pinned sets (h_qs, as h_par) */
+    float *h_qs[2];
+    double feed_s;
 };
 
 static int ck(cudaError_t e, const char *what)
@@ -384,7 +394,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
     const int nymax = fft_good(maxin + 2 * g->pm), N = G->nfft;
     g->px = gfft_new(g->nx), g->pf = gfft_new(N);
     g->slot = (size_t)maxin * G->Wo;
-    const size_t nxy = (size_t)nymax * g->nx, nw = (size_t)maxin * g->Ws, vox = (size_t)R->nz * R->ny * R->nx;
+    const size_t nxy = (size_t)nymax * g->nx, nw = (size_t)maxin * g->Ws, vox = mode == 5 ? 1 : (size_t)R->nz * R->ny * R->nx;
     int bad = !g->px || !g->pf || (G->W != g->Ws && fprintf(stderr, "gpipe: filter width %d is not the stitched width %d\n", G->W, g->Ws));
     bad = bad || ck(cudaMalloc((void **)&g->inb[0], sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->inb[1], sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->d_x, sizeof(float2) * nxy), "Paganin") ||
           ck(cudaMalloc((void **)&g->d_w, sizeof(float2) * (nxy > (size_t)maxin * N ? nxy : (size_t)maxin * N)), "FFT scratch") ||
@@ -407,7 +417,11 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         bad = bad || ck(cudaMalloc((void **)&g->d_fe, sizeof(float) * cap), "row times");
     }
     g->mode = mode;
-    if (mode) {
+    if (mode == 5) {
+        for (int r = 0; r < GP_RING && !bad; r++) bad = ck(cudaMallocHost((void **)&g->h_stage[r], sizeof(float) * 2 * g->slot), "pinned filtered rows");
+        if (cap < 2 * GP_RING) fprintf(stderr, "gpipe: mode 5 needs a batch of at least %d\n", 2 * GP_RING), bad = 1;
+        if (bad) return gpipe_free(g), nullptr;
+    } else if (mode) {
         /* each bin's row: the columns the box can reach at that angle (its diagonal around the centre's column), or all */
         const int nbin = G->nbin;
         g->Wsn = (int)ceil(R->dx * hypot(R->nx, R->ny)) + 6;
@@ -553,6 +567,10 @@ static void harvest(gpipe *g, int s, int next)
 {
     float e;
     cudaEventSynchronize(g->ev[s][3]);
+    if (g->sink && g->pend_n[s]) {
+        for (int i = 0; i < g->pend_n[s]; i++) g->sink(g->sinku, g->pend_k[s][i], g->pend_r0[s], g->pend_nr[s], g->h_stage[s] + (size_t)i * g->pend_nr[s] * g->G->Wo);
+        g->pend_n[s] = 0;
+    }
     if (cudaEventElapsedTime(&e, g->ev[s][4], g->ev[s][5]) == cudaSuccess) g->ms[0] += e;
     for (int i = 0; i < 3; i++)
         if (cudaEventElapsedTime(&e, g->ev[s][i], g->ev[s][i + 1]) == cudaSuccess) g->ms[i + 1] += e;
@@ -601,6 +619,32 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
             gfft_exec(g->pf, g->d_z, g->d_w, nr, 1, N, 1);
         }
         cudaEventRecord(g->ev[s][2], 0);
+        if (g->mode == 5) {   /* the filtered rows down to the host (ring slot s's stage), handed to the sink at its harvest */
+            const int fa = 2 * s, fb = two ? 2 * s + 1 : -1;
+            const size_t rb = sizeof(float) * (size_t)nr * G->Wo;
+            split_k<<<nb((long)nr * G->Wo), 256>>>(g->d_z, nr, N, G->Wo, g->d_q + (size_t)fa * g->slot, fb >= 0 ? g->d_q + (size_t)fb * g->slot : nullptr);
+            static int nod2h = -1;   /* RECON_QWIN_NOD2H=1: no copies down (timing diagnosis only: the window stays empty) */
+            if (nod2h < 0) nod2h = getenv("RECON_QWIN_NOD2H") != nullptr;
+            if (nod2h) {
+            } else if (g->dest)   /* each frame's own rows, device to pinned destination: no host copy */
+                for (int i = 0; i < (fb >= 0 ? 2 : 1); i++) {
+                    int q0, qn;
+                    float *d = g->dest(g->sinku, i ? kb : ka, &q0, &qn);
+                    if (!d) continue;
+                    if (q0 < r0 || q0 + qn > r0 + nr) {
+                        fprintf(stderr, "gpipe: frame %d: rows [%d, %d) not in the band [%d, %d)\n", i ? kb : ka, q0, q0 + qn, r0, r1);
+                        bad = 1;
+                        continue;
+                    }
+                    cudaMemcpyAsync(d, g->d_q + (size_t)(i ? fb : fa) * g->slot + (size_t)(q0 - r0) * G->Wo, sizeof(float) * (size_t)qn * G->Wo,
+                                    cudaMemcpyDeviceToHost, 0);
+                }
+            else {
+                cudaMemcpyAsync(g->h_stage[s], g->d_q + (size_t)fa * g->slot, rb, cudaMemcpyDeviceToHost, 0);
+                if (fb >= 0) cudaMemcpyAsync(g->h_stage[s] + (size_t)nr * G->Wo, g->d_q + (size_t)fb * g->slot, rb, cudaMemcpyDeviceToHost, 0);
+                g->pend_n[s] = fb >= 0 ? 2 : 1, g->pend_k[s][0] = ka, g->pend_k[s][1] = kb, g->pend_r0[s] = r0, g->pend_nr[s] = nr;
+            }
+        } else {
         if (g->n + 2 > g->cap) flush(g);
         const int fa = g->n, fb = two ? g->n + 1 : -1;
         split_k<<<nb((long)nr * G->Wo), 256>>>(g->d_z, nr, N, G->Wo, g->d_q + (size_t)fa * g->slot, fb >= 0 ? g->d_q + (size_t)fb * g->slot : nullptr);
@@ -608,6 +652,7 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
         if (fb >= 0) queue(g, fb, kb, r0, nr);
         g->n += fb >= 0 ? 2 : 1;
         if (g->n + 2 > g->cap) flush(g);
+        }
         /* the floors' bytes (obs.h): the upload; the Paganin 2-D FFT pair, complex, >= 2 passes each plus the elementwise filter and -log
            (6 x 8 B a padded pixel); the ramp FFT pair likewise per padded row sample, and split_k's complex read and two float writes */
         const int ny = fft_good(nin + 2 * g->pm);
@@ -624,6 +669,48 @@ int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r
     pthread_mutex_unlock(&g->mu);
     return bad;
 }
+
+void gpipe_sink(gpipe *g, void (*fn)(void *u, int k, int r0, int nr, const float *rows), void *u) { g->sink = fn, g->sinku = u; }
+void gpipe_dest(gpipe *g, float *(*fn)(void *u, int k, int *r0, int *nr), void *u) { g->dest = fn, g->sinku = u; }
+
+int gpipe_drain(gpipe *g)
+{
+    pthread_mutex_lock(&g->mu);
+    for (; g->nharv < g->ncall; g->nharv++) harvest(g, (int)(g->nharv % GP_RING), g->nharv + 1 < g->ncall);
+    const int bad = ck(cudaDeviceSynchronize(), "drain") || g->err;
+    pthread_mutex_unlock(&g->mu);
+    return bad;
+}
+
+int gpipe_feed(gpipe *g, const float *rows, int r0, int nr, int k, int pinned)
+{
+    if (nr > g->maxin || nr < 2) return fprintf(stderr, "gpipe: %d filtered rows (1 .. %d)\n", nr, g->maxin), -1;
+    pthread_mutex_lock(&g->mu);
+    const double t0 = now_s();
+    int bad = 0;
+    if (!g->h_qs[0] && !pinned)
+        bad = ck(cudaMallocHost((void **)&g->h_qs[0], sizeof(float) * g->slot * g->cap), "pinned rows") ||
+              ck(cudaMallocHost((void **)&g->h_qs[1], sizeof(float) * g->slot * g->cap), "pinned rows");
+    if (!bad) {
+        if (g->n + 1 > g->cap) flush(g);   /* (the other set's copies are done: flush waits for them) */
+        const size_t n = (size_t)nr * g->G->Wo;
+        const float *src = rows;
+        if (!pinned) {   /* through a pinned set */
+            float *hs = g->h_qs[g->hset] + (size_t)g->n * g->slot;
+            memcpy(hs, rows, sizeof(float) * n);
+            src = hs;
+        }
+        bad = ck(cudaMemcpyAsync(g->d_q + (size_t)g->n * g->slot, src, sizeof(float) * n, cudaMemcpyHostToDevice, 0), "feed");
+        queue(g, g->n, k, r0, nr);
+        g->n++;
+    }
+    g->feed_s += now_s() - t0;
+    g->err |= bad;
+    pthread_mutex_unlock(&g->mu);
+    return bad;
+}
+
+double gpipe_feed_seconds(const gpipe *g) { return g->feed_s; }
 
 int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, float *oa, float *ob)
 {
@@ -686,7 +773,8 @@ int gpipe_read(gpipe *g, float *vol)
     g->final_s += now_s() - t0;
     /* floor: the sinograms read (twice with the angular filter: it writes a copy) and the box written */
     g->fbytes[4] += g->mode ? (g->G->theta > 0 ? 3.0 : 1.0) * 4.0 * R->nz * g->G->nbin * g->Wsn + 4.0 * R->nz * R->ny * R->nx : 0;
-    if (g->mode) printf("gpipe: sinogram backprojection %.2f s for %d slices\n", now_s() - t0, R->nz);
+    if (g->mode) printf("gpipe: sinogram backprojection %.2f s for %d slices%s", now_s() - t0, R->nz, g->feed_s > 0 ? "" : "\n");
+    if (g->mode && g->feed_s > 0) printf(" (rows fed in %.2f s)\n", g->feed_s);
     int bad = ck(cudaDeviceSynchronize(), "backprojection") ||
               ck(cudaMemcpy(vol, g->d_vol, sizeof(float) * R->nz * R->ny * R->nx, cudaMemcpyDeviceToHost), "download box");
     pthread_mutex_unlock(&g->mu);
@@ -773,6 +861,8 @@ void gpipe_free(gpipe *g)
     for (size_t i = 0; i < sizeof c / sizeof *c; i++) cudaFree(c[i]);
     cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb);
     cudaFreeHost(g->h_fb), cudaFreeHost(g->h_par), cudaFreeHost(g->h_ang), cudaFreeHost(g->h_fe);
+    for (int r = 0; r < GP_RING; r++) cudaFreeHost(g->h_stage[r]);
+    cudaFreeHost(g->h_qs[0]), cudaFreeHost(g->h_qs[1]);
     for (int r = 0; r < GP_RING; r++)
         for (int i = 0; i < 6; i++) cudaEventDestroy(g->ev[r][i]);
     for (int i = 0; i < 2; i++) cudaEventDestroy(g->evfree[i]), cudaEventDestroy(g->evh[i]);

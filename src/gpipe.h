@@ -21,6 +21,18 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
 /* stitched transmissions of frames ka and kb (kb < 0: b unused), rows [a0, a1) of P->Wst floats each (host memory); the frames'
    rows [r0, r1) are filtered and queued. 0 ok */
 int gpipe_frames(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, int ka, int kb);
+/* mode 5 (the window's first pass): gpipe_frames phase retrieves and filters as usual, but sends each frame's filtered rows
+   [r0, r1) (Wo floats each) to fn instead of the sinograms; fn runs under the pipeline's lock, some calls later (rows: pinned, valid
+   during the call). gpipe_drain: every call's rows delivered. */
+void gpipe_sink(gpipe *g, void (*fn)(void *u, int k, int r0, int nr, const float *rows), void *u);
+/* or, with pinned host memory for them: fn gives frame k's destination and the rows [*r0, *r0 + *nr) it takes (nullptr: none); the
+   rows go there by DMA, done at gpipe_drain */
+void gpipe_dest(gpipe *g, float *(*fn)(void *u, int k, int *r0, int *nr), void *u);
+int gpipe_drain(gpipe *g);
+/* the second pass: frame k's filtered rows [r0, r0 + nr) (host, Wo floats each, as mode 5 delivered them) queued for the sinograms
+   (modes 1, 2) as gpipe_frames would have; nr <= maxin. 0 ok */
+int gpipe_feed(gpipe *g, const float *rows, int r0, int nr, int k, int pinned);   /* pinned: rows in pinned memory (copied by DMA) */
+double gpipe_feed_seconds(const gpipe *g);
 /* the device stage of prep_phase alone, for tests: oa / ob receive rows [r0, r1) of Wst floats (host) */
 int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, float *oa, float *ob);
 /* backproject what is queued and copy the box (nz x ny x nx) to the host. 0 ok */

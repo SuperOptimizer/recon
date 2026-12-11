@@ -12,6 +12,8 @@ struct hbp {
     hbp_geo g;
     int T, D, PG, L, ntx, nty, chunk;
     int ref;    /* 1: decim_k (the reference for decim2_k) */
+    int pairs;  /* decim3_k (os 2; RECON_HBP_PAIRS=0: decim2_k) */
+    int fast;   /* floors on the FP32 pipe (ffloor); RECON_HBP_F2I=1: the conversion instructions (A/B) */
     int span;   /* decim2_k: shared columns per row of a group over a super-tile (HB_ST x HB_ST tiles); 0: decim_k */
     float os;   /* window samples per detector column */   /* chunk: tiles per pass (the group rows of a pass fit the buffer) */
     float *d_cs, *d_gcs, *d_dec;   /* per row (cos, sin, u0, 0); per group (cos, sin); group rows: tiles x PG x L */
@@ -29,6 +31,19 @@ __device__ __forceinline__ float rowat(const float *__restrict__ r, int Wo, floa
     const float t = U - i, a = __ldg(r + i), b = __ldg(r + i + 1);
     if (interp && i >= 1 && i + 2 < Wo) return keys(__ldg(r + i - 1), a, b, __ldg(r + i + 2), t);
     return a + t * (b - a);
+}
+
+/* floor of u (|u| < 2^22) on the FP32 pipe: u + 1.5 2^23 rounds u to an integer in the mantissa's low bits; one step down where that
+   rounded up. The same i and t = u - i as (int)u, u - i for u >= 0 (truncation), without the conversion unit's quarter-rate F2I / I2F.
+   __fadd_rn keeps fast math from folding (u + C) - C into u */
+__device__ __forceinline__ int ffloor(float u, float *t)
+{
+    const float m = __fadd_rn(u, 12582912.0f);
+    float f = __fadd_rn(m, -12582912.0f);
+    int i = __float_as_int(m) - 0x4B400000;
+    if (f > u) f -= 1.0f, i -= 1;
+    *t = u - f;
+    return i;
 }
 
 __global__ void direct_k(hbp_geo g, const float *__restrict__ sino, const float4 *__restrict__ cs, float *__restrict__ out)
@@ -73,7 +88,7 @@ __global__ void decim_k(hbp_geo g, int T, int D, int PG, int L, float os, int nt
    (same U, same linear interpolation, same order), so the group rows agree bit for bit. Linear interpolation only */
 enum { HB_ST = 4, HB_J = 4 };
 __global__ void decim2_k(hbp_geo g, int T, int D, int PG, int L, float os, int ntx, int nty, int t0, int span, const float *__restrict__ sino,
-                         const float4 *__restrict__ cs, float *__restrict__ dec)
+                         const float4 *__restrict__ cs, float *__restrict__ dec, int fast)
 {
     extern __shared__ float4 sm4[];   /* D float4 (the rows' cos, sin, u0), D ints (first staged column), D x span floats */
     const int a = blockIdx.y, nsx = (ntx + HB_ST - 1) / HB_ST, st = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
@@ -115,8 +130,10 @@ __global__ void decim2_k(hbp_geo g, int T, int D, int PG, int L, float os, int n
 #pragma unroll
                 for (int m = 0; m < HB_J; m++) {
                     const float U = b + o[m];
-                    const int i = (int)U;
-                    const float t = U - i, va = row[i], vb = row[i + 1];
+                    float t;
+                    const int i = fast ? ffloor(U, &t) : (int)U;
+                    if (!fast) t = U - i;
+                    const float va = row[i], vb = row[i + 1];
                     acc[m] += va + t * (vb - va);
                 }
             } else {
@@ -137,9 +154,103 @@ __global__ void decim2_k(hbp_geo g, int T, int D, int PG, int L, float os, int n
     }
 }
 
+/* decim2_k at os 2 with window columns taken in pairs: columns 2p and 2p + 1 lie half a detector column apart, so one floor per row
+   serves a thread's pairs and the pair's samples share their staged values (two or three reads for two samples, not four). Each
+   thread HB_J2 pairs p, p + PQ, ...; neighbouring threads take neighbouring pairs (neighbouring staged columns: no bank conflicts).
+   The samples' positions are b + o (j) rounded once per row instead of per column: the group rows agree with decim2_k's to float
+   rounding (not bit for bit) */
+template <int HB_J2, int BL>
+__global__ void decim3_k(hbp_geo g, int T, int D, int PG, int L, int ntx, int nty, int t0, int span, const float *__restrict__ sino,
+                         const float4 *__restrict__ cs, float *__restrict__ dec)
+{
+    extern __shared__ float4 sm4[];
+    const int a = blockIdx.y, nsx = (ntx + HB_ST - 1) / HB_ST, st = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    const int stx = st % nsx, sty = t0 / ntx / HB_ST + st / nsx;
+    const int tx0 = stx * HB_ST, ty0 = sty * HB_ST, tx1 = min(tx0 + HB_ST, ntx) - 1, ty1 = min(ty0 + HB_ST, nty) - 1;
+    if (ty0 >= nty) return;
+    float4 *c4 = sm4;
+    int *s0 = (int *)(c4 + D);
+    float *sm = (float *)(s0 + D);
+    const int i0 = a * D, nd = min(D, g.P - i0);
+    const float h = 0.25f * (L - 1);   /* os 2 */
+    const float cx0 = g.x0 + (tx0 * T + 0.5f * (T - 1)) * g.dx, cx1 = g.x0 + (tx1 * T + 0.5f * (T - 1)) * g.dx;
+    const float cy0 = g.y0 + (ty0 * T + 0.5f * (T - 1)) * g.dx, cy1 = g.y0 + (ty1 * T + 0.5f * (T - 1)) * g.dx;
+    for (int r = tid; r < nd; r += nt) {
+        const float4 c = cs[i0 + r];
+        c4[r] = c;
+        s0[r] = (int)floorf(c.z + fminf(cx0 * c.x, cx1 * c.x) + fminf(cy0 * c.y, cy1 * c.y) - h) - 2;
+    }
+    __syncthreads();
+    for (int k = tid; k < nd * span; k += nt) {
+        const int r = k / span, col = s0[r] + k % span;
+        sm[k] = col >= 0 && col < g.Wo ? __ldg(sino + (size_t)(i0 + r) * g.Wo + col) : 0.0f;
+    }
+    __syncthreads();
+    const int ntl = (tx1 - tx0 + 1) * (ty1 - ty0 + 1), NP = (L + 1) / 2, PQ = (NP + HB_J2 - 1) / HB_J2, nout = ntl * PQ;
+    const float wmax = (float)(g.Wo - 1);
+    for (int k = tid; k < nout; k += nt) {
+        const int lt = k / PQ, p0 = k % PQ, tx = tx0 + lt % (tx1 - tx0 + 1), ty = ty0 + lt / (tx1 - tx0 + 1);
+        const float cx = g.x0 + (tx * T + 0.5f * (T - 1)) * g.dx, cy = g.y0 + (ty * T + 0.5f * (T - 1)) * g.dx;
+        float ae[HB_J2], ao[HB_J2];
+#pragma unroll
+        for (int m = 0; m < HB_J2; m++) ae[m] = ao[m] = 0;
+
+        for (int r = 0; r < nd; r++) {
+            const float4 c = c4[r];
+            const float b = c.z + cx * c.x + cy * c.y;
+            const float *row = sm + r * span - s0[r];
+            if (b - h >= 0.0f && b + h + 1.0f < wmax) {   /* every sample (and the extra column a pair may read) on the detector */
+                float t;
+                const int i = ffloor(b - h + (float)p0, &t);   /* sample 2 p0; sample 2 p0 + 1 is half a column on */
+                const float *q = row + i;
+                if (BL) {   /* branch-free: three reads, the odd sample's pair selected */
+                    const int lo = t < 0.5f;
+                    const float t2 = lo ? t + 0.5f : t - 0.5f;
+#pragma unroll
+                    for (int m = 0; m < HB_J2; m++) {
+                        const float va = q[m * PQ], vb = q[m * PQ + 1], vc = q[m * PQ + 2], x = lo ? va : vb, y = lo ? vb : vc;
+                        ae[m] += va + t * (vb - va), ao[m] += x + t2 * (y - x);
+                    }
+                } else if (t < 0.5f) {
+                    const float t2 = t + 0.5f;
+#pragma unroll
+                    for (int m = 0; m < HB_J2; m++) {
+                        const float va = q[m * PQ], d = q[m * PQ + 1] - va;
+                        ae[m] += va + t * d, ao[m] += va + t2 * d;
+                    }
+                } else {
+                    const float t2 = t - 0.5f;
+#pragma unroll
+                    for (int m = 0; m < HB_J2; m++) {
+                        const float va = q[m * PQ], vb = q[m * PQ + 1], vc = q[m * PQ + 2];
+                        ae[m] += va + t * (vb - va), ao[m] += vb + t2 * (vc - vb);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int m = 0; m < HB_J2; m++)
+                    for (int e = 0; e < 2; e++) {
+                        const float U = b + (2 * (p0 + m * PQ) + e - 0.5f * (L - 1)) * 0.5f;
+                        if (!(U >= 0.0f && U < wmax)) continue;
+                        const int i = (int)U;
+                        const float t = U - i, va = row[i], vb = row[i + 1];
+                        (e ? ao : ae)[m] += va + t * (vb - va);
+                    }
+            }
+        }
+        float *d = dec + ((size_t)(ty * ntx + tx - t0) * PG + a) * L;
+#pragma unroll
+        for (int m = 0; m < HB_J2; m++) {
+            const int j = 2 * (p0 + m * PQ);
+            if (j < L) d[j] = ae[m];
+            if (j + 1 < L) d[j + 1] = ao[m];
+        }
+    }
+}
+
 enum { HB_A = 16, HB_LMAX = 384 };   /* groups per shared-memory chunk; the longest window */
 /* tile backprojection: block per tile, 32 x 8 threads, each thread T / 8 rows of the tile; group rows staged in shared memory */
-__global__ void tile_k(hbp_geo g, int T, int PG, int L, float os, int ntx, int t0, const float *__restrict__ dec, const float2 *__restrict__ gcs, float *__restrict__ out)
+__global__ void tile_k(hbp_geo g, int T, int PG, int L, float os, int ntx, int t0, const float *__restrict__ dec, const float2 *__restrict__ gcs, float *__restrict__ out, int fast)
 {
     __shared__ float sh[HB_A * HB_LMAX];
     __shared__ float2 sc[HB_A];
@@ -162,13 +273,22 @@ __global__ void tile_k(hbp_geo g, int T, int PG, int L, float os, int ntx, int t
                 if (cyi >= T) break;
                 const float oy = (cyi - 0.5f * (T - 1)) * g.dx * os;
                 float s = 0;
-                for (int a = 0; a < na; a++) {
-                    const float u = h + ox * sc[a].x + oy * sc[a].y;
-                    const int i = (int)u;
-                    const float t = u - i, *r = sh + a * L;
-                    if (g.interp && i >= 1 && i + 2 < L) s += keys(r[i - 1], r[i], r[i + 1], r[i + 2], t);
-                    else s += r[i] + t * (r[i + 1] - r[i]);
-                }
+                if (fast)   /* linear: the same u, i, t and sum, the floor on the FP32 pipe */
+                    for (int a = 0; a < na; a++) {
+                        const float u = h + ox * sc[a].x + oy * sc[a].y;
+                        float t;
+                        const int i = ffloor(u, &t);
+                        const float *r = sh + a * L;
+                        s += r[i] + t * (r[i + 1] - r[i]);
+                    }
+                else
+                    for (int a = 0; a < na; a++) {
+                        const float u = h + ox * sc[a].x + oy * sc[a].y;
+                        const int i = (int)u;
+                        const float t = u - i, *r = sh + a * L;
+                        if (g.interp && i >= 1 && i + 2 < L) s += keys(r[i - 1], r[i], r[i + 1], r[i + 2], t);
+                        else s += r[i] + t * (r[i + 1] - r[i]);
+                    }
                 acc[(cxi / 32) * rows + k] += s;
             }
         }
@@ -186,6 +306,7 @@ hbp *hbp_new(const hbp_geo *g, const double *th, const double *u0, int T, double
     hbp *h = (hbp *)xcalloc(1, sizeof *h);
     h->g = *g, h->T = T;
     h->os = (float)(os > 0 ? os : 1);
+    h->fast = getenv("RECON_HBP_F2I") == nullptr;
     h->L = (int)ceil(T * g->dx * sqrt(2.0) * h->os) + 4;
     if (h->L > HB_LMAX) return fprintf(stderr, "hbp: window %d > %d\n", h->L, HB_LMAX), free(h), nullptr;
     double step = 0;   /* the largest step between neighbouring rows */
@@ -212,10 +333,18 @@ hbp *hbp_new(const hbp_geo *g, const double *th, const double *u0, int T, double
     const int sr = h->ntx * HB_ST;
     h->span = !g->interp && getenv("RECON_HBP_DECIM1") == nullptr ? (int)ceil((HB_ST - 1) * T * g->dx * sqrt(2.0) + (h->L - 1) / h->os) + 6 : 0;
     if (h->span && (size_t)h->D * h->span * 4 + (size_t)h->D * 20 > 99 * 1024) h->span = 0;
+    h->pairs = h->span && h->os == 2.0f ? (getenv("RECON_HBP_PAIRS") ? atoi(getenv("RECON_HBP_PAIRS")) : 4) : 0;   /* 4: x4 branch-free, the fastest */
+    if (h->pairs) h->span += 2;   /* (a pair may read one column past the last sample) */
+    if (h->span && (size_t)h->D * h->span * 4 + (size_t)h->D * 20 > 99 * 1024) h->span = 0, h->pairs = 0;
     if (h->span) {
         if (h->chunk < sr) h->chunk = sr;
         h->chunk = h->chunk / sr * sr;
         cudaFuncSetAttribute(decim2_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)((size_t)h->D * h->span * 4 + (size_t)h->D * 20));
+        const int shm = (int)((size_t)h->D * h->span * 4 + (size_t)h->D * 20);
+        cudaFuncSetAttribute(decim3_k<2, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
+        cudaFuncSetAttribute(decim3_k<2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
+        cudaFuncSetAttribute(decim3_k<4, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
+        cudaFuncSetAttribute(decim3_k<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
     }
     const size_t nd = per * h->chunk;
     if (cudaMalloc((void **)&h->d_cs, sizeof(float) * 4 * g->P) || cudaMalloc((void **)&h->d_gcs, sizeof(float) * 2 * h->PG) ||
@@ -254,13 +383,19 @@ void hbp_run(hbp *h, const float *sino, float *out)
         if (h->span && !h->ref) {
             const int nsx = (h->ntx + HB_ST - 1) / HB_ST, nsy = (n / h->ntx + HB_ST - 1) / HB_ST;
             const dim3 g3 = {(unsigned)(nsx * nsy), (unsigned)h->PG, 1};
+            const size_t shm = (size_t)h->D * h->span * 4 + (size_t)h->D * 20;
+            if (h->pairs == 1) decim3_k<2, 0><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
+            else if (h->pairs == 2) decim3_k<2, 1><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
+            else if (h->pairs == 3) decim3_k<4, 0><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
+            else if (h->pairs == 4) decim3_k<4, 1><<<g3, 256, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec);
+            else
             decim2_k<<<g3, 256, (size_t)h->D * h->span * 4 + (size_t)h->D * 20>>>(h->g, h->T, h->D, h->PG, h->L, h->os, h->ntx, h->nty, t0, h->span, sino,
-                                                                                (const float4 *)h->d_cs, h->d_dec);
+                                                                                (const float4 *)h->d_cs, h->d_dec, 0);   /* (ffloor is slower here) */
         } else
             decim_k<<<g1, b1>>>(h->g, h->T, h->D, h->PG, h->L, h->os, h->ntx, t0, sino, (const float4 *)h->d_cs, h->d_dec);
         if (hbp_timing) cudaEventRecord(e[1]);
         const dim3 b2 = {32, 8, 1}, g2 = {(unsigned)n, 1, 1};
-        tile_k<<<g2, b2>>>(h->g, h->T, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, (const float2 *)h->d_gcs, out);
+        tile_k<<<g2, b2>>>(h->g, h->T, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, (const float2 *)h->d_gcs, out, h->fast && !h->g.interp);
         if (hbp_timing) {
             float a, b;
             cudaEventRecord(e[2]), cudaEventSynchronize(e[2]);
@@ -350,8 +485,27 @@ static int hbp_compare(int P, int n, double dx, int T, double err, double os, in
                 float *c = (float *)xmalloc(sizeof(float) * np), *bb = (float *)xmalloc(sizeof(float) * np);
                 cudaMemcpy(c, d_c, sizeof(float) * np, cudaMemcpyDeviceToHost), cudaMemcpy(bb, d_b, sizeof(float) * np, cudaMemcpyDeviceToHost);
                 size_t ndiff = 0;
+                double dm = 0, r2 = 0;
+                for (size_t i = 0; i < np; i++) ndiff += c[i] != bb[i], dm = fmax(dm, fabs((double)c[i] - bb[i])), r2 += (double)bb[i] * bb[i];
+                const double rel = dm / sqrt(r2 / np + 1e-30);
+                printf("hbp: first forms: decimation %.1f ms, tiles %.1f ms; voxels differing from them: %zu of %zu, max |diff| %.2e of the rms voxel\n",
+                       hbp_ms[0], hbp_ms[1], ndiff, np, rel);
+                bad |= h->pairs ? rel > 1e-5 : ndiff != 0;   /* pairs: float rounding of the sample positions, not bit for bit */
+                free(c), free(bb);
+            }
+            {   /* the conversion-unit floors (fast 0) against the FP32-pipe ones: bit for bit */
+                hbp h0 = *h;
+                h0.fast = !h->fast;
+                cudaMemset(d_c, 0, sizeof(float) * np);
+                hbp_timing = 1, hbp_ms[0] = hbp_ms[1] = 0;
+                hbp_run(&h0, d_s, d_c);
+                hbp_timing = 0;
+                float *c = (float *)xmalloc(sizeof(float) * np), *bb = (float *)xmalloc(sizeof(float) * np);
+                cudaMemcpy(c, d_c, sizeof(float) * np, cudaMemcpyDeviceToHost), cudaMemcpy(bb, d_b, sizeof(float) * np, cudaMemcpyDeviceToHost);
+                size_t ndiff = 0;
                 for (size_t i = 0; i < np; i++) ndiff += c[i] != bb[i];
-                printf("hbp: first forms: decimation %.1f ms, tiles %.1f ms; voxels differing from them: %zu of %zu\n", hbp_ms[0], hbp_ms[1], ndiff, np);
+                printf("hbp: floors %s: decimation %.1f ms, tiles %.1f ms; voxels differing: %zu of %zu\n", h0.fast ? "on the FP32 pipe" : "by conversion",
+                       hbp_ms[0], hbp_ms[1], ndiff, np);
                 bad |= ndiff != 0;
                 free(c), free(bb);
             }

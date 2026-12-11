@@ -799,17 +799,13 @@ static int cmd_roi(int argc, char **argv)
     const size_t nv = (size_t)R.nz * R.ny * R.nx;
     float *vol = xmalloc(sizeof(float) * nv);
     rbox_stat st = {0};
-    /* device boxes decode (and glare-correct) every frame first, into memory, when that fits in half of MemAvailable: the GPU lock
+    /* device boxes decode (and glare-correct) every frame first, into memory, when that fits in half the memory left (recon_mem_avail:
+       the host's, or a cgroup limit's): the GPU lock
        (RECON_GPU_LOCK) then covers only flat field, stitch and the device's work. RECON_ROI_WINDOW=0: off */
     fcache *fc = nullptr;
     const char *rw = getenv("RECON_ROI_WINDOW");
     if (bo.gpu && X.fine < 1 && !(rw && !strcmp(rw, "0"))) {
-        double kb = 0;
-        char ln[256];
-        FILE *mf = fopen("/proc/meminfo", "r");
-        while (mf && fgets(ln, sizeof ln, mf))
-            if (sscanf(ln, "MemAvailable: %lf", &kb) == 1) break;
-        if (mf) fclose(mf);
+        const double kb = recon_mem_avail(nullptr) / 1024;
         const double need_b = rctx_fcache_bytes(&X, &G, &R), t0 = now_s();
         if (need_b <= kb * 1024 * 0.5 && (fc = rctx_fcache(&X, &G, &R, &st.o))) {
             bo.fc = fc;

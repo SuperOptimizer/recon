@@ -117,16 +117,6 @@ static void *pfrun(void *p)
     f->sec = now_s() - t;
     return nullptr;
 }
-static double mem_avail(void)   /* bytes */
-{
-    FILE *mf = fopen("/proc/meminfo", "r");
-    char ln[256];
-    double kb = 0;
-    while (mf && fgets(ln, sizeof ln, mf))
-        if (sscanf(ln, "MemAvailable: %lf", &kb) == 1) break;
-    if (mf) fclose(mf);
-    return kb * 1024;
-}
 /* the super-slab window at slice z: the most slabs (up to SUPER_MAX slices) whose filtered rows fit in wgb GB; plans qw for it */
 static long super_size(const rctx *X, const fbp_geo *G, const fbp_roi *R0, double Z0, long z, long nz, int slab, double wgb, qwin *qw)
 {
@@ -200,7 +190,7 @@ static int cmd_vol(int argc, char **argv)
     /* --window GB: decoded frames kept in RAM for the slabs of a window of slices (each container decoded once per window, not per
        slab); 0: decode per slab */
     double wgb = opt_f(&o, "window", -1);
-    if (wgb < 0) wgb = mem_avail() * 0.5 / 1e9;   /* default: half the RAM available now */
+    if (wgb < 0) wgb = recon_mem_avail(nullptr) * 0.5 / 1e9;   /* default: half the memory left now (the host's, or a cgroup limit's) */
     long wend = 0;
     fcache *fc = nullptr;
     /* --super 1 (default with a window): the window holds filtered rows, not decoded frames: one first pass phase retrieves and
@@ -252,7 +242,8 @@ static int cmd_vol(int argc, char **argv)
             if (prefetch && wend < nz) {   /* the next window's frames, decoded while this one's slabs run */
                 pf.X = &X, pf.G = &G, pf.W = R0;
                 pf.W.Z0 = Z0 + wend, pf.W.nz = (int)super_size(&X, &G, &R0, Z0, wend, nz, slab, wgb, qs);   /* (qs: sizing only, not qw's live plan) */
-                const double need = rctx_fcache_bytes(&X, &G, &pf.W), have = mem_avail() - 16e9;
+                double cap;   /* a margin of 16 GB, or a tenth of a smaller cgroup limit (systemd-run -p MemoryMax) */
+                const double av = recon_mem_avail(&cap), need = rctx_fcache_bytes(&X, &G, &pf.W), have = av - (cap * 0.1 < 16e9 ? cap * 0.1 : 16e9);
                 if (need <= have && !pthread_create(&pf.th, nullptr, pfrun, &pf)) pf.on = 1;
                 else printf("vol: next window's frames not prefetched (%.1f GB, %.1f GB of RAM free)\n", need / 1e9, have / 1e9);
             }

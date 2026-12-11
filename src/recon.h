@@ -27,6 +27,9 @@ void *xcalloc(size_t n, size_t k);
 /* whole file into memory (+1 zero byte); nullptr on failure */
 uint8_t *read_all(const char *path, size_t *n);
 int write_all(const char *path, const void *b, size_t n);   /* via a temporary file and rename; 0 ok */
+/* memory this process may still take, bytes: the host's MemAvailable, or less under a cgroup v2 limit (systemd-run -p MemoryMax=...:
+   the least memory.max - memory.current of its cgroup and their parents). cap: the smallest limit (else MemTotal), may be nullptr */
+double recon_mem_avail(double *cap);
 /* compressed arrays (zf.c): every array recon writes is a zarr v2 array, blosc-zstd with a byte shuffle; dtype "<f4", "<u2", "|u1"...
    chunk: nullptr for 64 along leading axes, 256 along the last two; attrs: a JSON object text or nullptr. Replaces an array at path
    (never a file). 0 ok */

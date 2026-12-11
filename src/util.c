@@ -75,6 +75,55 @@ uint8_t *read_all(const char *path, size_t *n)
     *n = (size_t)sz;
     return b;
 }
+static double meminfo(const char *key)   /* bytes */
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    char ln[256];
+    double kb = 0;
+    const size_t kn = strlen(key);
+    while (f && fgets(ln, sizeof ln, f))
+        if (!strncmp(ln, key, kn) && ln[kn] == ':') {
+            kb = strtod(ln + kn + 1, nullptr);
+            break;
+        }
+    if (f) fclose(f);
+    return kb * 1024;
+}
+static double cg_num(const char *dir, const char *name)   /* a cgroup file's number; -1 for "max" or absent */
+{
+    char p[4400], b[64] = "";
+    snprintf(p, sizeof p, "/sys/fs/cgroup%s/%s", dir, name);
+    FILE *f = fopen(p, "r");
+    const int ok = f && fgets(b, sizeof b, f);
+    if (f) fclose(f);
+    return ok && b[0] >= '0' && b[0] <= '9' ? strtod(b, nullptr) : -1;
+}
+double recon_mem_avail(double *cap)
+{
+    double av = meminfo("MemAvailable"), lim = meminfo("MemTotal");
+    char cg[4096] = "";
+    FILE *f = fopen("/proc/self/cgroup", "r");
+    char ln[4200];
+    while (f && fgets(ln, sizeof ln, f))
+        if (!strncmp(ln, "0::", 3)) {
+            snprintf(cg, sizeof cg, "%s", ln + 3);
+            cg[strcspn(cg, "\n")] = 0;
+        }
+    if (f) fclose(f);
+    for (size_t n = strlen(cg); n > 1;) {   /* the cgroup, then each parent */
+        const double mx = cg_num(cg, "memory.max"), cur = cg_num(cg, "memory.current");
+        if (mx >= 0 && cur >= 0) {
+            if (mx - cur < av) av = mx - cur;
+            if (mx < lim) lim = mx;
+        }
+        char *s = strrchr(cg, '/');
+        if (!s || s == cg) break;
+        *s = 0, n = strlen(cg);
+    }
+    if (cap) *cap = lim;
+    return av > 0 ? av : 0;
+}
+
 int write_all(const char *path, const void *b, size_t n)
 {
     char tmp[4200];
@@ -117,3 +166,13 @@ static int threads_cmd(int argc, char **argv)
     return 0;
 }
 RECON_CMD(threads, threads_cmd, "worker threads this process uses (affinity, cgroup quota, RECON_THREADS)");
+
+/* recon_mem_avail: positive, within its cap (under systemd-run -p MemoryMax=8G: cap 8 GB) */
+static int test_mem_avail(void)
+{
+    double cap;
+    const double av = recon_mem_avail(&cap);
+    printf("mem_avail: %.2f GB available, cap %.2f GB\n", av / 1e9, cap / 1e9);
+    return !(av > 0 && av <= cap);
+}
+RECON_TEST(mem_avail);

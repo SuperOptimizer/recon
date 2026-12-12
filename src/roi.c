@@ -95,7 +95,9 @@ static int file_band(const acq *A, const prep *P, const fbp_geo *G, const fbp_ro
     return 0;
 }
 
-/* the decode-once window: per file, every part's frames 0 .. n-1 of rows [a0, a1) as upc_read returns them */
+/* the decode-once window: per file, every part's frames 0 .. n-1 of rows [a0, a1) as upc_read_q returns them: a pband tree's as u16
+   cells and their table (half the memory: the next window's frames fit beside this one's filtered rows in a 40 GB budget), any other
+   as f32; glare-corrected bands (--sld) as f32 */
 typedef struct { upc_frames F[ACQ_MAXPART]; int a0, a1, n; } fc_file;
 struct fcache {
     int nscan, nfile;     /* files per scan (the most of any scan) */
@@ -121,7 +123,14 @@ static int fc_get(const fcache *c, int si, int fj, int n, int a0, int a1, int np
         const upc_frames *s = &e->F[p];
         const size_t W = (size_t)s->W;
         F[p] = (upc_frames){.f = xmalloc(sizeof(float) * (size_t)n * na * W), .n = n, .H = na, .W = s->W, .Hfull = s->Hfull, .step = s->step};
-        for (int i = 0; i < n; i++) memcpy(F[p].f + (size_t)i * na * W, s->f + ((size_t)i * nc + (a0 - e->a0)) * W, sizeof(float) * na * W);
+        if (s->q)   /* the cells' values: exactly what an f32 decode gives */
+            for (int i = 0; i < n; i++) {
+                const uint16_t *qs = s->q + ((size_t)i * nc + (a0 - e->a0)) * W;
+                float *d = F[p].f + (size_t)i * na * W;
+                for (size_t k = 0; k < (size_t)na * W; k++) d[k] = s->cell[qs[k]];
+            }
+        else
+            for (int i = 0; i < n; i++) memcpy(F[p].f + (size_t)i * na * W, s->f + ((size_t)i * nc + (a0 - e->a0)) * W, sizeof(float) * na * W);
     }
     return 1;
 }
@@ -141,10 +150,12 @@ static void fc_fill(void *u, int64_t ji)
     for (int p = 0; p < A->np; p++) {
         char path[1200];
         acq_file(&A->p[p], acq_find(&A->p[p], ACQ_PROJ, si), fj, path, sizeof path);
-        if (upc_read(path, &e->F[p], e->n, A0, A1)) {
+        static int f32w = -1;   /* RECON_FC_F32=1: the window as f32 even for a pband tree (A/B only; the sizing still counts u16) */
+        if (f32w < 0) f32w = getenv("RECON_FC_F32") && *getenv("RECON_FC_F32") == '1';
+        if ((c->sldc || f32w ? upc_read : upc_read_q)(path, &e->F[p], e->n, A0, A1)) {
             fprintf(stderr, "roi: cannot read %s\n", path);
             c->bad = 1;
-            for (int q = 0; q < p; q++) free(e->F[q].f);
+            for (int q = 0; q < p; q++) free(e->F[q].f), free(e->F[q].q), free(e->F[q].cell);
             free(e);
             return;
         }
@@ -190,11 +201,16 @@ double rctx_fcache_bytes(const rctx *X, const fbp_geo *G, const fbp_roi *R)
 {
     int nj;
     fcache *c = fc_plan(X, G, R, &nj);
-    double b = 0;
+    double b = 0, px = 4;
+    if (nj > 0 && !(X->P.sld_f > 0)) {   /* a pband tree's window holds u16 cells */
+        char path[1200];
+        acq_file(&X->A.p[0], acq_find(&X->A.p[0], ACQ_PROJ, c->js[0]), c->jf[0], path, sizeof path);
+        if (upc_is_pband(path) == 1) px = 2;
+    }
     for (int j = 0; j < nj; j++) {
         int R0, R1, A0, A1, last;
         if (!file_band(&X->A, &X->P, G, R, c->need, X->kbase[c->js[j]], c->js[j], c->jf[j], &R0, &R1, &A0, &A1, &last, 0))
-            for (int p = 0; p < X->A.np; p++) b += 4.0 * (last - c->jf[j] * X->A.p[0].fpf + 1) * (A1 - A0) * X->P.W;
+            for (int p = 0; p < X->A.np; p++) b += px * (last - c->jf[j] * X->A.p[0].fpf + 1) * (A1 - A0) * X->P.W;
     }
     rctx_fcache_free(c);
     return b;
@@ -226,7 +242,7 @@ void rctx_fcache_free(fcache *c)
     if (!c) return;
     for (size_t i = 0; c->f && i < (size_t)c->nscan * c->nfile; i++)
         if (c->f[i]) {
-            for (int p = 0; p < ACQ_MAXPART; p++) free(c->f[i]->F[p].f);
+            for (int p = 0; p < ACQ_MAXPART; p++) free(c->f[i]->F[p].f), free(c->f[i]->F[p].q), free(c->f[i]->F[p].cell);
             free(c->f[i]);
         }
     free(c->f), free(c->js), free(c->jf), free((void *)c->need), free(c);

@@ -181,6 +181,11 @@ static int cmd_vol(int argc, char **argv)
     const int CZ = 128 % slab == 0 ? 128 : slab;
     const size_t plane = (size_t)bny * bnx;
     uint8_t *ubuf[2] = {xmalloc(plane * CZ), xmalloc(plane * CZ)}, *u = ubuf[0];
+    /* touched now, so the memory left (recon_mem_avail) counts them before the window and the prefetch are sized: on full slices they
+       are 2 x 10 GB, and in a run longer than one chunk depth the second fills only after the first 128 slices (in a 40 GB budget a
+       window sized before then overran it) */
+    memset(ubuf[0], 0, plane * CZ);
+    if (nz > CZ) memset(ubuf[1], 0, plane * CZ);
     int ucur = 0;
     wjob wj = {0};
     long pz0 = -1, pz1 = -1;   /* slices held in u, not written yet */

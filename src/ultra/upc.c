@@ -110,7 +110,7 @@ int upc_hcrc(const uint8_t *c, size_t n)
    64-row band); `ultra unproj --check 1` verifies such a container whole. */
 /* recon's pband container: "PBC1" | u32 text length | text header (the .upc's, without its hcrc line, plus "codec pband") | pband
    stream (pband.h: its own header CRC and a CRC per band) */
-static int pbc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
+static int pbc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1, int cells)
 {
     uint32_t tl;
     memcpy(&tl, c + 4, 4);
@@ -123,8 +123,18 @@ static int pbc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r
     const int band = r1 > r0;
     if (band && (r0 < 0 || r1 > H)) return -1;
     const int rows = band ? r1 - r0 : H;
-    F->f = malloc((size_t)upto * rows * W * sizeof(float));
-    if (!F->f || pb_decode(s, sl, upto, band ? r0 : 0, band ? r1 : H, F->f, nullptr)) return free(F->f), F->f = nullptr, -1;
+    if (cells) {   /* the cells and their table: "PBD2" | u32 H, W, n, B, ncell | f32 step, gain, offset, rvar | f32 cell[ncell] */
+        uint32_t nc;
+        memcpy(&nc, s + 20, 4);
+        if (nc == 0 || nc > 65536 || 40 + (size_t)nc * 4 > sl) return -1;
+        F->q = malloc((size_t)upto * rows * W * sizeof(uint16_t)), F->cell = malloc((size_t)nc * sizeof(float)), F->ncell = (int)nc;
+        if (F->cell) memcpy(F->cell, s + 40, (size_t)nc * sizeof(float));
+        if (!F->q || !F->cell || pb_decode(s, sl, upto, band ? r0 : 0, band ? r1 : H, nullptr, F->q))
+            return free(F->q), free(F->cell), F->q = nullptr, F->cell = nullptr, -1;
+    } else {
+        F->f = malloc((size_t)upto * rows * W * sizeof(float));
+        if (!F->f || pb_decode(s, sl, upto, band ? r0 : 0, band ? r1 : H, F->f, nullptr)) return free(F->f), F->f = nullptr, -1;
+    }
     float step;
     memcpy(&step, s + 24, 4);
     F->n = upto, F->H = rows, F->W = W, F->step = step, F->Hfull = H;
@@ -134,7 +144,7 @@ static int pbc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r
 int upc_decode(const uint8_t *c, size_t n, upc_frames *F, int upto, int r0, int r1)
 {
     memset(F, 0, sizeof *F);
-    if (n >= 8 && !memcmp(c, "PBC1", 4)) return pbc_decode(c, n, F, upto, r0, r1);
+    if (n >= 8 && !memcmp(c, "PBC1", 4)) return pbc_decode(c, n, F, upto, r0, r1, 0);
     uint32_t tl, nf;
     uint64_t el;
     size_t pel, p;
@@ -170,20 +180,46 @@ static uint8_t *load(const char *path, size_t *n)
     return b;
 }
 
-int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
+static uint8_t *load_tree(const char *path, size_t *n)
 {
-    size_t n;
-    uint8_t *c = load(path, &n);
+    uint8_t *c = load(path, n);
     const size_t pl = strlen(path);
     if (!c && pl > 4 && pl < 4096 && !strcmp(path + pl - 4, ".upc")) {   /* recon: a converted tree holds X.h5.pbd for X.h5.upc */
         char alt[4096];
         memcpy(alt, path, pl - 4), memcpy(alt + pl - 4, ".pbd", 5);
-        c = load(alt, &n);
+        c = load(alt, n);
     }
+    return c;
+}
+int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
+{
+    size_t n;
+    uint8_t *c = load_tree(path, &n);
     if (!c) return memset(F, 0, sizeof *F), -1;
     const int rc = upc_decode(c, n, F, upto, r0, r1);
     free(c);
     return rc;
+}
+int upc_read_q(const char *path, upc_frames *F, int upto, int r0, int r1)
+{
+    size_t n;
+    uint8_t *c = load_tree(path, &n);
+    if (!c) return memset(F, 0, sizeof *F), -1;
+    memset(F, 0, sizeof *F);
+    const int rc = n >= 8 && !memcmp(c, "PBC1", 4) ? pbc_decode(c, n, F, upto, r0, r1, 1) : upc_decode(c, n, F, upto, r0, r1);
+    free(c);
+    return rc;
+}
+int upc_is_pband(const char *path)
+{
+    char m[4] = {0}, alt[4096];
+    FILE *f = fopen(path, "rb");
+    const size_t pl = strlen(path);
+    if (!f && pl > 4 && pl < 4096 && !strcmp(path + pl - 4, ".upc")) memcpy(alt, path, pl - 4), memcpy(alt + pl - 4, ".pbd", 5), f = fopen(alt, "rb");
+    if (!f) return -1;
+    const int ok = fread(m, 1, 4, f) == 4;
+    fclose(f);
+    return ok ? !memcmp(m, "PBC1", 4) : -1;
 }
 
 /* ---------- tests ---------- */

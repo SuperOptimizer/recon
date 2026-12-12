@@ -117,7 +117,7 @@ void obs_report(const obs *o, const char *what)
         static const char *const gk[OBS_GPU] = {"gpu.upload", "gpu.phase", "gpu.filter", "gpu.sino", "gpu.final"},
                                  *const gm[OBS_GPU] = {"bytes at the pinned host-to-device bandwidth", "Paganin FFTs' bytes at DRAM bandwidth",
                                                        "ramp-filter FFTs' bytes at DRAM bandwidth", "sinogram accumulation's bytes at DRAM bandwidth",
-                                                       "sinograms read and box written at DRAM bandwidth"};
+                                                       "the two-level sums' shared-memory reads at its bandwidth, or sinograms read and box written at DRAM bandwidth"};
         for (int i = 0; i < OBS_GPU; i++) {
             if (!(o->g_ms[i] > 0)) continue;
             const double t = o->g_ms[i] * 1e-3, fl = o->g_floor_ms[i] * 1e-3, x = fl > 0 ? t / fl : 0;

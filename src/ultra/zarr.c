@@ -17,9 +17,10 @@
 #include <zstd.h>
 #include "../third_party/volcomp.h"
 
-/* blosc zstd level of every u8 array written: 3 (measured on a 0.8 Gvox p_ink box: 5 took 52-70 s of CPU for 268 MB, 3 18 s for
-   277 MB, 1 8-9 s for 292 MB); the metadata names the same level */
-#define ZCLEVEL 3
+/* blosc zstd level of every u8 array written: 1 (a 0.8 Gvox p_ink box: 5 took 52-70 s of CPU for 268 MB, 3 18 s for 277 MB, 1 8-9 s
+   for 292 MB; vol u8 chunks of PHerc0306B: 1300 MB/s a thread at 1 against 200 at 3, both 1.48x, so a 128-slice block written
+   at level 3 took longer than reconstructing it on a loaded host); the metadata names the same level */
+#define ZCLEVEL 1
 #define ZSTR2(x) #x
 #define ZSTR(x) ZSTR2(x)
 #define ZCLEVEL_S ZSTR(ZCLEVEL)

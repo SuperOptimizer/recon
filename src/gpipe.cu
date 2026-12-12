@@ -47,7 +47,7 @@ struct gpipe {
     cudaEvent_t ev[GP_RING][6], evfree[2], evh[2];
     int freed[2], hset, hused[2];
     int64_t ncall, nharv;
-    double ms[5], fbytes[5], fflops[5], idle, idle_max, final_s;
+    double ms[5], fbytes[5], fflops[5], fsmem[5], idle, idle_max, final_s;   /* fsmem: shared-memory bytes (the two-level sums) */
     int64_t gaps, qpairs;
     int err;
     /* mode 5 (filtered rows to the host): each call's filtered rows go to slots 2 s, 2 s + 1 of ring slot s and down to h_stage[s];
@@ -574,6 +574,9 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
             u0[b] = G->c + G->uoff - off[b];
         }
         const size_t ns = (size_t)R->nz * nbin * g->Wsn;
+        /* (tile 64 when its window fits hbp's longest, 384 samples; else 32: a coarse grid's window is longer) */
+        const double hbos = G->hbp_os > 0 ? G->hbp_os : 2;
+        const int hbtile = getenv("RECON_HBP_T") ? atoi(getenv("RECON_HBP_T")) : ceil(64 * R->dx * sqrt(2.0) * hbos) + 4 <= 384 ? 64 : 32;
         const hbp_geo hg = {.P = nbin, .Wo = g->Wsn, .u0 = 0, .x0 = (float)R->x0, .y0 = (float)R->y0, .dx = (float)R->dx, .nx = R->nx, .ny = R->ny, .interp = G->interp};
         /* tile 64 (RECON_HBP_T=32: the more accurate tile), error 0.2 px, windows sampled twice per column. Tile 32 on the disc phantom
            (P 13000) gave the direct sum's error in flat regions and +4 % on rims at 6.7x its speed (2026-12-02); tile 64 is 14 % faster
@@ -581,7 +584,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         bad = ck(cudaMalloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
               ck(cudaMalloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
               ck(cudaMalloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(cudaMalloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
-              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, getenv("RECON_HBP_T") ? atoi(getenv("RECON_HBP_T")) : 64, G->hbp_err > 0 ? G->hbp_err : 0.2, G->hbp_os > 0 ? G->hbp_os : 2)));
+              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, hbtile, G->hbp_err > 0 ? G->hbp_err : 0.2, hbos)));
         if (mode == 3 && !bad) {   /* unit weights in place of the half-acquisition ones: rows go to the sinograms unfiltered */
             float *one = (float *)xmalloc(sizeof(float) * G->W);
             for (int u = 0; u < G->W; u++) one[u] = 1;
@@ -1001,7 +1004,7 @@ int gpipe_read(gpipe *g, float *vol)
             sn = g->d_tmp;
         }
         float *o = g->d_vol + (size_t)iz * R->ny * R->nx;
-        if (g->mode == 2) hbp_run(g->hb, sn, o);
+        if (g->mode == 2) hbp_run(g->hb, sn, o), g->fsmem[4] += hbp_smem_bytes(g->hb);
         else hbp_direct(g->hb, sn, o);
     }
     cudaDeviceSynchronize();
@@ -1062,9 +1065,13 @@ void gpipe_obs(gpipe *g, obs *o)
     o->g_busy = g->sec, o->g_idle = g->idle, o->g_idle_max = g->idle_max, o->g_gaps = g->gaps;
     for (int i = 0; i < 4; i++) o->g_ms[i] = g->ms[i];
     o->g_ms[4] = g->final_s * 1e3;
+    int sm = 0, khz = 0;   /* shared memory: 32 banks of 4 bytes a clock per multiprocessor */
+    cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, 0), cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, 0);
+    const double smb = (double)sm * khz * 1e3 * 128;
     for (int i = 0; i < 5; i++) {
-        const double bt = i == 0 ? o->h2d_pin_gbs : o->dram_gbs, fb = bt > 0 ? g->fbytes[i] / (bt * 1e9) : 0, ff = o->fp32_tflops > 0 ? g->fflops[i] / (o->fp32_tflops * 1e12) : 0;
-        o->g_floor_ms[i] = (fb > ff ? fb : ff) * 1e3;
+        const double bt = i == 0 ? o->h2d_pin_gbs : o->dram_gbs, fb = bt > 0 ? g->fbytes[i] / (bt * 1e9) : 0, ff = o->fp32_tflops > 0 ? g->fflops[i] / (o->fp32_tflops * 1e12) : 0,
+                     fs = smb > 0 ? g->fsmem[i] / smb : 0, f = fb > ff ? fb : ff;
+        o->g_floor_ms[i] = (f > fs ? f : fs) * 1e3;
     }
 }
 

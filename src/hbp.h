@@ -25,6 +25,8 @@ typedef struct hbp hbp;
 hbp *hbp_new(const hbp_geo *g, const double *th, const double *u0, int T, double err, double os);
 void hbp_free(hbp *h);
 int hbp_groups(const hbp *h);   /* D */
+/* the two-level form's shared-memory bytes read per slice (its floor at the card's shared-memory bandwidth) */
+double hbp_smem_bytes(const hbp *h);
 /* out (device, ny x nx) += the two-level backprojection of sino (device, P x Wo) */
 void hbp_run(hbp *h, const float *sino, float *out);
 /* the direct sum over all rows instead (the reference) */

@@ -273,12 +273,19 @@ __global__ void decim3_k(hbp_geo g, int T, int D, int PG, int L, int ntx, int nt
         }
         float *d = dec + ((size_t)(ty * ntx + tx - t0) * PG + a) * L;
         if ((dbg & 4) && ae[0] != 12345.0f) continue;
+        if (!(L & 1) && !(dbg & 32))   /* an even row (tile 64: L 186): each pair one 8-byte store (j even: aligned) */
 #pragma unroll
-        for (int m = 0; m < HB_J2; m++) {
-            const int j = 2 * (p0 + m * PQ);
-            if (j < L) d[j] = ae[m];
-            if (j + 1 < L) d[j + 1] = ao[m];
-        }
+            for (int m = 0; m < HB_J2; m++) {
+                const int j = 2 * (p0 + m * PQ);
+                if (j < L) *(float2 *)(d + j) = make_float2(ae[m], ao[m]);
+            }
+        else
+#pragma unroll
+            for (int m = 0; m < HB_J2; m++) {
+                const int j = 2 * (p0 + m * PQ);
+                if (j < L) d[j] = ae[m];
+                if (j + 1 < L) d[j + 1] = ao[m];
+            }
     }
 }
 
@@ -466,6 +473,12 @@ void hbp_free(hbp *h)
 }
 
 int hbp_groups(const hbp *h) { return h->D; }
+double hbp_smem_bytes(const hbp *h)
+{
+    /* the window samples (P rows x tiles x L, a pair of samples from three staged reads) and the tile samples (voxels x groups, two
+       reads each), 4 bytes a read */
+    return 4.0 * (1.5 * (double)h->g.P * h->ntx * h->nty * h->L + 2.0 * (double)h->g.nx * h->g.ny * h->PG);
+}
 
 double hbp_ms[2];   /* with hbp_timing set: ms of the decimation and tile kernels (hbpcmp) */
 static int hb_dbg = -1, hb_nt = 256;   /* diagnostics: RECON_HBP_DBG bits (1 no staging, 2 no sums, 4 no writes), RECON_HBP_NT threads */

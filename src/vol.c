@@ -318,8 +318,10 @@ static int cmd_vol(int argc, char **argv)
                       "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--prefetch 1|0] [--stage DIR (OUT.stage)]") ||
         !out)
         return 2;
+    const double tp = now_s();
     rctx X;
     if (rctx_open(&X, &o)) return 1;
+    const double t_open = now_s() - tp;
     const double dx = opt_f(&o, "dx", 1);
     fbp_geo G;
     if (rctx_geo(&X, dx, &G)) return fprintf(stderr, "vol: bad geometry\n"), 1;
@@ -391,6 +393,7 @@ static int cmd_vol(int argc, char **argv)
     const int prefetch = super && !overlap && opt_i(&o, "prefetch", 1);
     pfjob pf = {0};
     qwin *qs = prefetch ? rctx_qwin_new() : nullptr;
+    const double t_first = now_s();
     for (long z = 0; z < nz && !rc; z += slab) {
         if (slab_done(list, z)) continue;
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
@@ -528,7 +531,9 @@ static int cmd_vol(int argc, char **argv)
     if (pf.on) pthread_join(pf.th, nullptr), rctx_fcache_free(pf.fc);
     if (fp.on) pthread_join(fp.th, nullptr);
     if (Z && pz0 >= 0) rc |= st_block(&S, &pz0, &pz1);
+    const double tl = now_s();
     rc |= st_close(&S, &sum);
+    printf("vol: opened in %.1f s, its loop began %.1f s in (start-up); after the last slab: %.1f s (the last block's write)\n", t_open, t_first - tp, now_s() - tl);
     if (Z) zarr_close(Z);
     rctx_fcache_free(fc);
     rctx_qwin_free(qw), rctx_qwin_free(qs), rctx_qwin_free(qn);

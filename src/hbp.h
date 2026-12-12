@@ -29,6 +29,8 @@ int hbp_groups(const hbp *h);   /* D */
 double hbp_smem_bytes(const hbp *h);
 /* out (device, ny x nx) += the two-level backprojection of sino (device, P x Wo) */
 void hbp_run(hbp *h, const float *sino, float *out);
+/* two slices at once (the tile stage shares each voxel's positions between them; bit-identical to two hbp_run) */
+void hbp_run2(hbp *h, const float *sino0, const float *sino1, float *out0, float *out1);
 /* the direct sum over all rows instead (the reference) */
 void hbp_direct(const hbp *h, const float *sino, float *out);
 #ifdef __cplusplus

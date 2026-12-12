@@ -31,6 +31,7 @@ struct gpipe {
     int mode, Wsn, *h_fb, *d_fb, *d_off;
     float *h_fe, *d_fe;   /* rolling shutter: per frame, the bin shift of its row r0 (in steps of the split's bin grid) */
     float *d_tmp;    /* one slice of sinogram rows (the angular filter) */
+    float *d_tmp2;   /* a second, for two-level backprojection two slices at once (allocated on first use) */
     float *d_taps;   /* the Wiener angular filter's taps */
     float *d_sino;
     hbp *hb;
@@ -595,7 +596,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         if (!bad && ck(cudaMallocHost((void **)&g->h_fb, sizeof(int) * 2 * cap), "pinned bins")) bad = 1;
         if (!bad) printf("gpipe: %d slices of %d x %d sinogram rows (%.2f GB), %s backprojection%s\n", R->nz, nbin, g->Wsn, ns * 4e-9,
                          mode == 2 ? "two-level" : "direct", mode == 2 ? "" : " from the sinograms");
-        if (mode == 2 && !bad) printf("gpipe: two-level: tiles 32, groups of %d angles\n", hbp_groups(g->hb));
+        if (mode == 2 && !bad) printf("gpipe: two-level: tiles %d, groups of %d angles%s\n", hbtile, hbp_groups(g->hb), getenv("RECON_HBP_ONE") ? "" : ", slices in pairs");
         if (mode == 3 && !bad) printf("gpipe: raw (unfiltered) sinograms over the stitched detector for iterative reconstruction\n");
         free(off), free(th), free(u0);
         if (bad) return gpipe_free(g), nullptr;
@@ -977,8 +978,19 @@ int gpipe_read(gpipe *g, float *vol)
     for (; g->nharv < g->ncall; g->nharv++) harvest(g, (int)(g->nharv % GP_RING), g->nharv + 1 < g->ncall);
     const fbp_roi *R = g->R;
     const double t0 = now_s();
+    /* two-level: slices in pairs (hbp_run2: each voxel's positions serve both; bit-identical; 8847^2 tile 64: 1.16x), when a second
+       angular-filter buffer fits; RECON_HBP_ONE=1: one at a time */
+    static int one = -1;
+    if (one < 0) one = getenv("RECON_HBP_ONE") != nullptr;
+    const int filt = g->G->theta > 0;
+    int two = g->mode == 2 && !one && R->nz > 1;
+    if (two && filt && !g->d_tmp2 && cudaMalloc((void **)&g->d_tmp2, sizeof(float) * (size_t)g->G->nbin * g->Wsn) != cudaSuccess)
+        g->d_tmp2 = nullptr, cudaGetLastError(), two = 0;
+    const float *psn = nullptr;   /* a slice waiting for its pair */
+    float *po = nullptr;
     for (int iz = 0; g->mode && g->mode != 3 && iz < R->nz; iz++) {
         const float *sn = g->d_sino + (size_t)iz * g->G->nbin * g->Wsn;
+        float *const tmp = psn == g->d_tmp ? g->d_tmp2 : g->d_tmp;
         if (g->G->theta > 0 && g->G->thetaw) {
             if (!g->d_taps) {   /* design once, from the middle slice */
                 const int mid = R->nz / 2, K = 7;
@@ -990,8 +1002,8 @@ int gpipe_read(gpipe *g, float *vol)
                 cudaMemcpy(g->d_taps, h, sizeof h, cudaMemcpyHostToDevice);
             }
             const dim3 gr = {(unsigned)((g->Wsn + 255) / 256), (unsigned)g->G->nbin, 1};
-            thetaf_k<<<gr, 256, 0, g->cs>>>(sn, g->d_off, g->G->nbin, g->Wsn, g->d_taps, 7, g->d_tmp);
-            sn = g->d_tmp;
+            thetaf_k<<<gr, 256, 0, g->cs>>>(sn, g->d_off, g->G->nbin, g->Wsn, g->d_taps, 7, tmp);
+            sn = tmp;
         } else if (g->G->theta > 0) {
             const int st = g->G->split > 1 ? g->G->split : 1;
             /* the rolling shutter's linear split between bins is one more blur, of variance 1/6 bin^2 on average: the box of width W
@@ -1000,11 +1012,13 @@ int gpipe_read(gpipe *g, float *vol)
             const double w2 = g->G->theta * g->G->theta + (g->G->rowtime != 0 ? 2.0 : 0.0);
             const float a = (float)(w2 / 24 / ((double)st * st));
             const dim3 gr = {(unsigned)((g->Wsn + 255) / 256), (unsigned)g->G->nbin, 1};
-            theta_k<<<gr, 256, 0, g->cs>>>(sn, g->d_off, g->G->nbin, g->Wsn, a, st, st > 1 ? g->G->part : 0, g->d_tmp);
-            sn = g->d_tmp;
+            theta_k<<<gr, 256, 0, g->cs>>>(sn, g->d_off, g->G->nbin, g->Wsn, a, st, st > 1 ? g->G->part : 0, tmp);
+            sn = tmp;
         }
         float *o = g->d_vol + (size_t)iz * R->ny * R->nx;
-        if (g->mode == 2) hbp_run(g->hb, sn, o), g->fsmem[4] += hbp_smem_bytes(g->hb);
+        if (g->mode == 2 && two && !psn && iz + 1 < R->nz) psn = sn, po = o;
+        else if (g->mode == 2 && psn) hbp_run2(g->hb, psn, sn, po, o), psn = nullptr, g->fsmem[4] += 2 * hbp_smem_bytes(g->hb);
+        else if (g->mode == 2) hbp_run(g->hb, sn, o), g->fsmem[4] += hbp_smem_bytes(g->hb);
         else hbp_direct(g->hb, sn, o);
     }
     cudaDeviceSynchronize();
@@ -1101,7 +1115,7 @@ void gpipe_free(gpipe *g)
     for (size_t i = 0; i < sizeof f / sizeof *f; i++) cudaFree(f[i]);
     float2 *c[] = {g->d_x, g->d_w, g->d_p, g->d_t, g->d_ph, g->d_z};
     for (size_t i = 0; i < sizeof c / sizeof *c; i++) cudaFree(c[i]);
-    cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb);
+    cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_tmp2), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb);
     cudaFreeHost(g->h_fb), cudaFreeHost(g->h_par), cudaFreeHost(g->h_ang), cudaFreeHost(g->h_fe);
     for (int r = 0; r < GP_RING; r++) cudaFreeHost(g->h_stage[r]);
     for (int p = 0; p < ACQ_MAXPART; p++) cudaFree(g->d_dark[p]), cudaFree(g->d_f0[p]), cudaFree(g->d_f1[p]), cudaFree(g->d_stripe[p]);

@@ -125,18 +125,6 @@ static void bw_flush(bitw *w)
 
 
 /* decoder row passes, small so their state stays in registers */
-typedef struct { uint32_t X[NLANE]; const uint8_t *p, *pe, *rp, *end; uint64_t racc; int rna; } rstate;
-__attribute__((noinline)) static void row_ctx(const int32_t *restrict ru, const int32_t *restrict ruu, int W, uint8_t *restrict cx)
-{
-    for (int x = 0; x < W; x++) cx[x] = (uint8_t)ctx_up(ru, ruu, x);
-}
-__attribute__((noinline)) static void row_tokens(rstate *restrict S, size_t k, const uint8_t *restrict cx, int W, const uint8_t *restrict sym,
-                                                 const uint32_t (*restrict fc)[NTOK], int32_t *restrict rc)
-{
-    uint32_t X[NLANE] = {S->X[0], S->X[1], S->X[2], S->X[3]};
-    const uint8_t *p = S->p, *const pe = S->pe, *rp = S->rp, *const end = S->end;
-    uint64_t racc = S->racc;
-    int rna = S->rna;
 #define PB_TOK(XS, x)                                                                                                       \
     do {                                                                                                                    \
         const uint32_t slot = (XS) & (TOT - 1);                                                                             \
@@ -156,8 +144,24 @@ __attribute__((noinline)) static void row_tokens(rstate *restrict S, size_t k, c
             racc >>= nbits, rna -= nbits;                                                                                   \
             z = 1u << ex | (uint32_t)((t - 32) & 1) << (ex - 1) | lo;                                                       \
         }                                                                                                                   \
-        rc[x] = unzz(z);                                                                                                    \
+        rc[x] = unzz(z), rc[(x) + mo] = (int32_t)((z + 1) >> 1);                                                             \
     } while (0)
+typedef struct { uint32_t X[NLANE]; const uint8_t *p, *pe, *rp, *end; uint64_t racc; int rna; } rstate;
+/* from the two rows' residual magnitudes (mu, muu: what PB_TOK stores mo past the residuals): ctx_up without its four abs */
+__attribute__((noinline)) static void row_ctx(const int32_t *restrict mu, const int32_t *restrict muu, int W, uint8_t *restrict cx)
+{
+    for (int x = 0; x < W; x++) {
+        const uint32_t s = ((uint32_t)mu[x - 1] + 2 * (uint32_t)mu[x] + (uint32_t)mu[x + 1] + (uint32_t)muu[x]) >> 1, c = 31 - (uint32_t)__builtin_clz(2 * s + 1);
+        cx[x] = (uint8_t)(c < NCTX ? c : NCTX - 1);
+    }
+}
+__attribute__((noinline)) static void row_tokens(rstate *restrict S, size_t k, const uint8_t *restrict cx, int W, const uint8_t *restrict sym,
+                                                 const uint32_t (*restrict fc)[NTOK], int32_t *restrict rc, ptrdiff_t mo)
+{
+    uint32_t X[NLANE] = {S->X[0], S->X[1], S->X[2], S->X[3]};
+    const uint8_t *p = S->p, *const pe = S->pe, *rp = S->rp, *const end = S->end;
+    uint64_t racc = S->racc;
+    int rna = S->rna;
     int x = 0;
     for (; x < W && (k & (NLANE - 1)); x++, k++) PB_TOK(X[k & (NLANE - 1)], x);
     uint32_t X0 = X[0], X1 = X[1], X2 = X[2], X3 = X[3];   /* lanes 0..3 in order: four symbols a step, the lanes in registers */
@@ -169,7 +173,6 @@ __attribute__((noinline)) static void row_tokens(rstate *restrict S, size_t k, c
     }
     X[0] = X0, X[1] = X1, X[2] = X2, X[3] = X3;
     for (; x < W; x++, k++) PB_TOK(X[k & (NLANE - 1)], x);
-#undef PB_TOK
     S->X[0] = X[0], S->X[1] = X[1], S->X[2] = X[2], S->X[3] = X[3], S->p = p, S->rp = rp, S->racc = racc, S->rna = rna;
 }
 /* the serial part of an interior row: pixels 2 .. W-2 from the row's partial sums, W and WW; -1 when a cell leaves [0, qmax] */
@@ -185,6 +188,63 @@ __attribute__((noinline)) static int row_chain(uint16_t *restrict crow, const in
         crow[x] = (uint16_t)v, b = a, a = v;
     }
     return 0;
+}
+
+/* row y + 1's tokens (into rc) and row y's serial chain (from rcc) in one loop: the rANS lanes and the prediction chain are
+   independent, so their latencies overlap. k: a multiple of NLANE. 0, or -1 when a cell leaves [0, qmax] */
+__attribute__((noinline)) static int row_fused(rstate *restrict S, const uint8_t *restrict cx, int W, const uint8_t *restrict sym,
+                                               const uint32_t (*restrict fc)[NTOK], int32_t *restrict rc, ptrdiff_t mo, uint16_t *restrict crow,
+                                               const int64_t *restrict part, const int32_t *restrict rcc, int64_t w0, int64_t w4, int64_t qmax)
+{
+    uint32_t X0 = S->X[0], X1 = S->X[1], X2 = S->X[2], X3 = S->X[3];
+    const uint8_t *p = S->p, *const pe = S->pe, *rp = S->rp, *const end = S->end;
+    uint64_t racc = S->racc;
+    int rna = S->rna, bad = 0;
+    int64_t a = crow[1], b = crow[0];
+#define PB_CH(xx)                                                                                                           \
+    do {                                                                                                                    \
+        int64_t pp_ = (part[xx] + w0 * a + w4 * b) >> 12;                                                                   \
+        pp_ = pp_ < 0 ? 0 : pp_ > qmax ? qmax : pp_;                                                                        \
+        const int64_t v_ = pp_ + rcc[xx];                                                                                   \
+        bad |= (uint64_t)v_ > (uint64_t)qmax;                                                                               \
+        crow[xx] = (uint16_t)v_, b = a, a = v_;                                                                             \
+    } while (0)
+    int x = 0, xc = 2;
+    for (; x + 3 < W && xc + 4 < W; x += 4, xc += 4) {
+        PB_TOK(X0, x);
+        PB_CH(xc);
+        PB_TOK(X1, x + 1);
+        PB_CH(xc + 1);
+        PB_TOK(X2, x + 2);
+        PB_CH(xc + 2);
+        PB_TOK(X3, x + 3);
+        PB_CH(xc + 3);
+    }
+    for (; xc + 1 < W; xc++) PB_CH(xc);
+#undef PB_CH
+    uint32_t X[NLANE] = {X0, X1, X2, X3};
+    for (; x < W; x++) PB_TOK(X[x & (NLANE - 1)], x);
+    S->X[0] = X[0], S->X[1] = X[1], S->X[2] = X[2], S->X[3] = X[3], S->p = p, S->rp = rp, S->racc = racc, S->rna = rna;
+    return bad ? -1 : 0;
+}
+
+/* an interior row's taps that do not depend on its own pixels, columns 1 .. W-2, in three passes of few live registers (one pass of
+   ten taps spilled its weights: 32 % of the decode in it) */
+__attribute__((noinline)) static void row_part(const uint16_t *restrict cn, const uint16_t *restrict cnn, const uint16_t *restrict a1, const uint16_t *restrict a1n,
+                                               const uint16_t *restrict a1s, const uint16_t *restrict a2, int W, const int32_t *restrict w, int64_t *restrict part)
+{
+    {
+        const int64_t w1 = w[1], w2 = w[2], w3 = w[3], w5 = w[5], c0 = (int64_t)w[12] + 2048;
+        for (int x = 1; x < W - 1; x++) part[x] = c0 + w1 * cn[x] + w2 * cn[x - 1] + w3 * cn[x + 1] + w5 * cnn[x];
+    }
+    {
+        const int64_t w6 = w[6], w7 = w[7], w8 = w[8];
+        for (int x = 1; x < W - 1; x++) part[x] += w6 * a1[x] + w7 * a1[x - 1] + w8 * a1[x + 1];
+    }
+    {
+        const int64_t w9 = w[9], w10 = w[10], w11 = w[11];
+        for (int x = 1; x < W - 1; x++) part[x] += w9 * a1n[x] + w10 * a1s[x] + w11 * a2[x];
+    }
 }
 
 /* one band: payload into a malloc'd buffer */
@@ -337,7 +397,8 @@ static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, u
     S.p = p;
     const size_t N = (size_t)nb * W;
     uint16_t *ring = malloc(sizeof(uint16_t) * N * 3);
-    int32_t *ra = calloc((size_t)3 * (W + 2), sizeof(int32_t));
+    const ptrdiff_t mo = (ptrdiff_t)3 * (W + 2);   /* rows of residuals, then of their magnitudes */
+    int32_t *ra = calloc((size_t)6 * (W + 2), sizeof(int32_t));
     const int32_t qmax = h->ncell - 1;
     int64_t *part = malloc(sizeof(int64_t) * (size_t)W);
     uint8_t *cx = malloc((size_t)W);
@@ -345,27 +406,35 @@ static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, u
     int bad = 0;
     for (int f = 0; f < upto && !bad; f++) {
         uint16_t *C = ring + (size_t)(f % 3) * N, *P1 = f ? ring + (size_t)((f + 2) % 3) * N : nullptr, *P2 = f > 1 ? ring + (size_t)((f + 1) % 3) * N : nullptr;
-        memset(ra, 0, sizeof(int32_t) * 3 * (W + 2));
+        memset(ra, 0, sizeof(int32_t) * 6 * (W + 2));
+        static int nofuse = -1;   /* RECON_PB_NOFUSE=1: each row's tokens before its chain (A/B) */
+        if (nofuse < 0) nofuse = getenv("RECON_PB_NOFUSE") != nullptr;
+        /* row 0's tokens; then in row yy's pass row yy + 1's contexts and tokens (fused with row yy's chain when that is fast) */
+        row_ctx(ra + 1 + 2 * (W + 2) + mo, ra + 1 + (W + 2) + mo, W, cx);
+        row_tokens(&S, k, cx, W, sym, (const uint32_t (*)[NTOK])fc, ra + 1, mo);
+        k += (size_t)W;
         for (int yy = 0; yy < nb; yy++) {
-            int32_t *rc = ra + 1 + (size_t)(yy % 3) * (W + 2), *ru = ra + 1 + (size_t)((yy + 2) % 3) * (W + 2), *ruu = ra + 1 + (size_t)((yy + 1) % 3) * (W + 2);
-            /* 1: the row's contexts; 2: its residuals (four independent rANS lanes); 3: the prediction chain */
-            row_ctx(ru, ruu, W, cx);
-            row_tokens(&S, k, cx, W, sym, (const uint32_t (*)[NTOK])fc, rc);
-            k += (size_t)W;
+            int32_t *rc = ra + 1 + (size_t)(yy % 3) * (W + 2), *rn = ra + 1 + (size_t)((yy + 1) % 3) * (W + 2),
+                    *rcm = ra + 1 + (size_t)((yy + 2) % 3) * (W + 2);   /* rows yy, yy + 1 and yy - 1 */
+            const int next = yy + 1 < nb;
+            if (next) row_ctx(rc + mo, rcm + mo, W, cx);   /* row yy + 1's: from rows yy and yy - 1 */
             const int fastrow = P2 && yy >= 2 && yy + 1 < nb && W > 4;
             uint16_t *crow = C + (size_t)yy * W;
+            int tok = next;   /* row yy + 1's tokens still to decode */
             if (fastrow) {   /* the taps that do not depend on this row's pixels, for the whole row at once */
                 const uint16_t *cn = C + (size_t)(yy - 1) * W, *cnn = cn - W, *a1 = P1 + (size_t)yy * W, *a1n = a1 - W, *a1s = a1 + W, *a2 = P2 + (size_t)yy * W;
-                for (int x = 1; x < W - 1; x++)
-                    part[x] = (int64_t)w[1] * cn[x] + (int64_t)w[2] * cn[x - 1] + (int64_t)w[3] * cn[x + 1] + (int64_t)w[5] * cnn[x] + (int64_t)w[6] * a1[x] +
-                              (int64_t)w[7] * a1[x - 1] + (int64_t)w[8] * a1[x + 1] + (int64_t)w[9] * a1n[x] + (int64_t)w[10] * a1s[x] + (int64_t)w[11] * a2[x] +
-                              w[12] + 2048;
+                row_part(cn, cnn, a1, a1n, a1s, a2, W, w, part);
                 for (int x = 0; x < 2 && !bad; x++) {
                     const int32_t v2 = predict(C, P1, P2, yy, x, nb, W, w, qmax) + rc[x];
                     if (v2 < 0 || v2 > qmax) bad = 1;
                     else crow[x] = (uint16_t)v2;
                 }
-                if (!bad && row_chain(crow, part, rc, W, w[0], w[4], qmax)) bad = 1;
+                if (!bad) {
+                    if (next && !nofuse && !(k & (NLANE - 1))) {
+                        if (row_fused(&S, cx, W, sym, (const uint32_t (*)[NTOK])fc, rn, mo, crow, part, rc, w[0], w[4], qmax)) bad = 1;
+                        k += (size_t)W, tok = 0;
+                    } else if (row_chain(crow, part, rc, W, w[0], w[4], qmax)) bad = 1;
+                }
                 if (!bad) {
                     const int32_t v2 = predict(C, P1, P2, yy, W - 1, nb, W, w, qmax) + rc[W - 1];
                     if (v2 < 0 || v2 > qmax) bad = 1;
@@ -377,6 +446,10 @@ static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, u
                     if (v2 < 0 || v2 > qmax) bad = 1;
                     else crow[x] = (uint16_t)v2;
                 }
+            if (!bad && tok) {
+                row_tokens(&S, k, cx, W, sym, (const uint32_t (*)[NTOK])fc, rn, mo);
+                k += (size_t)W;
+            }
             if (bad) break;
             const int y = b0 + yy;
             if (y >= r0 && y < r1) {

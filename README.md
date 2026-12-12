@@ -147,8 +147,13 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   voxels differ by 1 from the float window (0.05 % of that from the larger window alone), none by more. PHerc0306B, 128 full
   slices under a 40 GB memory limit, the same loaded host: windows 4 x 32 -> 2 x 64 slices, frames decoded 180.6 k -> 151.0 k,
   run 108.8 -> 81.9 s (~2.8 h a full volume at that rate)
-- `vol --overlap 1` (off by default): the next window's first pass on its own thread while this window's slabs run. Both queue on
-  the device's default stream, so the first pass's calls wait behind the backprojection: 172 s against 137 s without it
+- `vol --overlap 1` (off by default): the next window's first pass on its own thread while this window's slabs run, its device work
+  on a non-blocking stream of its own (the slabs stay on the default stream), so it runs beside the backprojection. Output
+  identical at the same windows. 128 x 1024^2 (`--window 9`): run 57.5 -> 51.0 s. 128 full slices under 40 GB it loses: two live
+  windows mean 48-slice windows instead of 64 (165.8 k frames decoded instead of 151.0 k), the first pass's kernels share the
+  device with the backprojection's (its calls wait 28 s on their ring), and the cgroup sits at its limit (writes 190 MB/s):
+  run 107.7 s against 66.1 s without it, back to back on the same host. Once the idle is gone the slabs' backprojection bounds
+  the run (gpu.final 32 of 66 s)
 - flat field, destriping, beam normalisation and stitching run on the device when the parts have no shear or row offset and the
   glare correction is off (`RECON_GPU_PREP=0`: on the host): the raw parts are uploaded from pinned buffers and the stitched rows
   go straight to phase retrieval. 32 x 1024^2 box of PHerc0306B: host prep 139 thread s -> 7, first pass 15.1 -> 10.7 s, upload

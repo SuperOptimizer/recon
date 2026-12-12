@@ -187,7 +187,7 @@ __global__ void gfft_pass_k(const int2 *__restrict__ stg, int ns, const float2 *
     }
 }
 
-static void gf_pass(const gfft *F, int sa, int sb, const float2 *x, float2 *y, int batch, long es, long bs, int inv)
+static void gf_pass(const gfft *F, int sa, int sb, const float2 *x, float2 *y, int batch, long es, long bs, int inv, cudaStream_t cs)
 {
     long len = 1;
     for (int s = sa; s < sb; s++) len *= F->rad[s];
@@ -201,7 +201,7 @@ static void gf_pass(const gfft *F, int sa, int sb, const float2 *x, float2 *y, i
     static int attr;
     if (!attr) attr = 1, cudaFuncSetAttribute(gfft_pass_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(sizeof(float2) * 2 * GF_SLOTS));
     const dim3 grid((unsigned)((span + G - 1) / G), (unsigned)(rows ? batch : nunit));
-    gfft_pass_k<<<grid, 256, shm>>>(F->stg + sa, sb - sa, F->tw, x, y, (int)len, (int)L, nunit, G, early, batch, es, bs, inv && sa == 0, inv && sb == F->ns, rows);
+    gfft_pass_k<<<grid, 256, shm, cs>>>(F->stg + sa, sb - sa, F->tw, x, y, (int)len, (int)L, nunit, G, early, batch, es, bs, inv && sa == 0, inv && sb == F->ns, rows);
 }
 
 __global__ void gfft_copy_k(const float2 *__restrict__ w, float2 *__restrict__ x, int n, int B, long es, long bs, int cj)
@@ -214,13 +214,16 @@ __global__ void gfft_copy_k(const float2 *__restrict__ w, float2 *__restrict__ x
     x[b * bs + j * es] = v;
 }
 
-void gfft_exec(const gfft *F, void *xv, void *wv, int batch, long es, long bs, int inv)
+void gfft_exec(const gfft *F, void *xv, void *wv, int batch, long es, long bs, int inv) { gfft_exec_s(F, xv, wv, batch, es, bs, inv, nullptr); }
+
+void gfft_exec_s(const gfft *F, void *xv, void *wv, int batch, long es, long bs, int inv, void *csv)
 {
     float2 *a = (float2 *)xv, *b = (float2 *)wv;
+    const cudaStream_t cs = (cudaStream_t)csv;
     if (F->ns == 0) return;
     if (F->s0 >= 0) {   /* shared-memory passes: one in place, or two (x -> w -> x) */
         const int rows = es == 1;
-        if (F->n <= (rows ? GF_SLOTS : GF_SLOTS / 8)) return gf_pass(F, 0, F->ns, a, a, batch, es, bs, inv);
+        if (F->n <= (rows ? GF_SLOTS : GF_SLOTS / 8)) return gf_pass(F, 0, F->ns, a, a, batch, es, bs, inv, cs);
         int s0 = -1;
         long R = 1, best = 0;
         for (int s = 0; s < F->ns; s++) {
@@ -231,7 +234,7 @@ void gfft_exec(const gfft *F, void *xv, void *wv, int batch, long es, long bs, i
             R *= F->rad[s];
         }
         if (s0 > 0) {
-            gf_pass(F, 0, s0, a, b, batch, es, bs, inv), gf_pass(F, s0, F->ns, b, a, batch, es, bs, inv);
+            gf_pass(F, 0, s0, a, b, batch, es, bs, inv, cs), gf_pass(F, s0, F->ns, b, a, batch, es, bs, inv, cs);
             return;
         }
     }
@@ -240,14 +243,14 @@ void gfft_exec(const gfft *F, void *xv, void *wv, int batch, long es, long bs, i
     for (int s = 0; s < F->ns; s++) {
         const int r = F->rad[s], m = len / r;
         const long tot = (long)batch * m * st;
-        gfft_stage_k<<<(unsigned)((tot + 255) / 256), 256>>>(r, m, st, F->tw + F->toff[s], a, b, batch, es, bs, inv && s == 0, inv && s == F->ns - 1, rows);
+        gfft_stage_k<<<(unsigned)((tot + 255) / 256), 256, 0, cs>>>(r, m, st, F->tw + F->toff[s], a, b, batch, es, bs, inv && s == 0, inv && s == F->ns - 1, rows);
         float2 *t = a;
         a = b, b = t;
         len = m, st *= r;
     }
     if (a != (float2 *)xv) {
         const long tot = (long)F->n * batch;
-        gfft_copy_k<<<(unsigned)((tot + 255) / 256), 256>>>(a, (float2 *)xv, F->n, batch, es, bs, 0);
+        gfft_copy_k<<<(unsigned)((tot + 255) / 256), 256, 0, cs>>>(a, (float2 *)xv, F->n, batch, es, bs, 0);
     }
 }
 

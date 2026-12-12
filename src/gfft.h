@@ -11,6 +11,8 @@ gfft *gfft_new(int n);   /* nullptr if n has a prime factor > 5 */
 void gfft_free(gfft *);
 /* x: device data in place; w: device scratch of the same extent. Asynchronous on the default stream */
 void gfft_exec(const gfft *F, void *x, void *w, int batch, long es, long bs, int inv);
+/* the same on stream cs */
+void gfft_exec_s(const gfft *F, void *x, void *w, int batch, long es, long bs, int inv, void *cs);   /* cs: a cudaStream_t */
 #ifdef __cplusplus
 }
 #endif

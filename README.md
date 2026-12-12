@@ -226,7 +226,8 @@ volume against the published reconstruction of the same scan. Everything else is
   --f32 FILE` (the production path): `d` dense wrap (the First Letters ink box, r ~1430 px, 256 x 512 x 256), `o` outer papyrus with
   sheet edges (x0 -2350, y0 1350, Z0 -7064, 128 x 512 x 512, r ~2640), `a` air outside the holder (x0 -4150, y0 600, r ~4100).
 - `qual.py BOX LABEL=prefix ... [--pub P.npy:z0] [--direct LABEL]` prints, per variant: the split-half S/N per band and its change
-  against the first label; the FSC against the published volume (`tools/wind/pubgrid.py` output); and diagnostics: the split-half
+  against the first label; the FSC against the published volume (`tools/wind/pubgrid.py` output, registered again to each variant by
+  sub-voxel phase correlation, since geometry changes move the image); and diagnostics: the split-half
   FSC 0.143 crossing, noise sd in air and papyrus (half the halves' difference), papyrus/air contrast and CNR, the edge width across
   sheet surfaces (contrast over the edges' gradient, the gradient taken as the halves' dot product so noise does not shorten it),
   rings and streaks (the structure both halves share in air: the ring part is its radial profile about the axis), the u8 window's
@@ -251,6 +252,12 @@ Each judged by eye against the default on the same crops, with split-half checks
   angles over the FBP, no visible difference, about 200x the FBP's time
 - learned blurry-direction sharpening (a filter fitted from split halves): the learned gain stays within 0.96-1.06, so nothing beyond `--theta`
 - `--rot` (resampling rotation correction): its apparent gain was resampling blur
+- centre and tilt (`tools/qual`, 2026-12-11): the stored axis is the best of -0.5 / 0 / +0.5 px on the dense box (tangential S/N
+  -1..-6 % either side); the outer box prefers +0.5 by +0.2..+5.6 % tangentially; today's re-measured offset and axis (+0.79 px) lose
+  2-21 % in the top shells. `--tilt` (recon geom: ~7e-4 px per row) is now a phase ramp in the ramp filter, not a linear
+  interpolation along the rows (that low-passed them: noise -11 %, edge width +0.04 px, so its S/N numbers were smoothing). As a
+  shift alone, +7e-4 helps the outer box (3-D S/N +10..+15 % at 0.15-0.30 cyc/px, from a low base) and costs the dense one
+  (-1..-4 %); -7e-4 the reverse on the outer box; 3.5e-4 is near neutral. The boxes disagree, so no tilt is the default
 - detector distortion (villa's polynomial map): beyond a plane, HA against TA and opposite views agree to 0.07-0.11 px rms, so there is
   nothing to map. The plane itself, a shear of TA against HA of 1.7e-3 (0306B) / 2.1e-3 (0125) columns per row and a 0.3-row offset, is
   measured by `recon calib` (written as comments; `--shear 1` makes them live lines that the stitch applies): no split-half gain at

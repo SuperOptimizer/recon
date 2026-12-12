@@ -91,8 +91,17 @@ res = [one(l, p) for l, p in labs]
 refo = next((o for o in res if o['label'] == ref), res[0])
 if pub:
     pp, _, pz = pub.partition(':'); P = np.load(pp).astype(np.float32)[int(pz or 0):int(pz or 0) + nz]
-    hP = H(P)
+    from numpy.fft import fftn, ifftn
+    def reg(F, P):   # P shifted onto F by phase correlation (sub-voxel, parabolic peak): geometry changes move the image
+        X = fftn(F - F.mean()) * np.conj(fftn(P - P.mean())); c = np.real(ifftn(X / np.maximum(np.abs(X), 1e-12)))
+        i = np.unravel_index(np.argmax(c), c.shape); d = []
+        for ax, n in enumerate(c.shape):
+            m = [i[0], i[1], i[2]]; m[ax] = (i[ax] - 1) % n; a0 = c[tuple(m)]; m[ax] = (i[ax] + 1) % n; a2 = c[tuple(m)]; a1 = c[i]
+            s = i[ax] + 0.5 * (a0 - a2) / (a0 - 2 * a1 + a2 + 1e-30); d.append(s - n if s > n / 2 else s)
+        k = np.meshgrid(*[fftfreq(n) for n in P.shape], indexing='ij')
+        return np.real(ifftn(fftn(P) * np.exp(-2j * np.pi * sum(kk * dd for kk, dd in zip(k, d))))).astype(np.float32), d
     for o in res:
+        Pr, o['pub_shift'] = reg(o['_F'], P); hP = H(Pr)
         hF = H(o['_F']); x = np.real(hF * np.conj(hP))
         o['fsc_pub'] = [float(x[(f3 >= a) & (f3 < b)].sum() / np.sqrt((np.abs(hF[(f3 >= a) & (f3 < b)]) ** 2).sum() * (np.abs(hP[(f3 >= a) & (f3 < b)]) ** 2).sum()))
                         for a, b in bands(E3)]
@@ -111,7 +120,7 @@ for o in res:
                                          ' '.join('%+6.1f%%' % (100 * (a / b - 1)) for a, b in zip(o['sn_' + k], refo['sn_' + k]))))
     print('  S/N 3-D   %s   vs %s: %s' % (' '.join('%8.3f' % v for v in o['sn_3d']), refo['label'],
                                        ' '.join('%+6.1f%%' % (100 * (a / b - 1)) for a, b in zip(o['sn_3d'], refo['sn_3d']))))
-    if 'fsc_pub' in o: print('  FSC vs published (3-D shells) %s' % ' '.join('%.3f' % v for v in o['fsc_pub']))
+    if 'fsc_pub' in o: print('  FSC vs published (3-D shells) %s   (published shifted by z %+.2f y %+.2f x %+.2f)' % ((' '.join('%.3f' % v for v in o['fsc_pub']),) + tuple(o['pub_shift'])))
     fmt = lambda k, f: (f % o[k]) if o.get(k) is not None else '-'
     print('  diag: split-half FSC 0.143 at %s cyc/px; noise sd air %s papyrus %s 1/cm; contrast %s, CNR %s; edge width %s px; air %.0f %%' % (
         fmt('fsc_half_0143', '%.3f'), fmt('noise_air', '%.5f'), fmt('noise_pap', '%.5f'), fmt('contrast', '%.4f'), fmt('cnr', '%.1f'),

@@ -181,6 +181,21 @@ __global__ void hf_k(float2 *__restrict__ z, int nr, int N, const float *__restr
     const float h = hf[t % N];
     z[t] = make_float2(z[t].x * h, z[t].y * h);
 }
+/* the ramp filter and, per row, the axis tilt's shift (--tilt: row r0 + r sits w = tilt (r0 + r - hc) columns off; out[j] = in[j + w]) as
+   a phase ramp: a band-limited sub-pixel shift, no interpolation blur. Its impulse response is real (H(-f) = conj H(f), the Nyquist bin
+   real), so the two frames packed as real and imaginary parts stay apart */
+__global__ void hft_k(float2 *__restrict__ z, int nr, int N, const float *__restrict__ hf, float tilt, int r0, float hc)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (long)nr * N) return;
+    const int k = (int)(t % N), r = (int)(t / N);
+    const float h = hf[k], w = tilt * ((float)(r0 + r) - hc);
+    float c, s;
+    if (2 * k == N) c = cospif(w), s = 0;
+    else sincospif(2.0f * (float)(2 * k < N ? k : k - N) / (float)N * w, &s, &c);
+    const float2 v = z[t];
+    z[t] = make_float2(h * (v.x * c - v.y * s), h * (v.x * s + v.y * c));
+}
 __global__ void split_k(const float2 *__restrict__ z, int nr, int N, int Wo, float *__restrict__ qa, float *__restrict__ qb)
 {
     const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -677,6 +692,14 @@ static void flush(gpipe *g)
     if (g->hused[g->hset]) cudaEventSynchronize(g->evh[g->hset]);
 }
 
+/* --tilt applied in the ramp filter (hft_k: a phase ramp per row) instead of by linear interpolation along the filtered rows (sino_at):
+   that interpolation low-passed the rows (PHerc0306B, tilt 7e-4: noise -11 %, edge width +0.04 px). RECON_TILT_LIN=1: the old way */
+static int tilt_f(const fbp_geo *G)
+{
+    static int lin = -1;
+    if (lin < 0) lin = getenv("RECON_TILT_LIN") != nullptr;
+    return G->tilt != 0 && !lin;
+}
 /* queue frame k, whose filtered rows [r0, r0 + nr) are in slot f */
 static void queue(gpipe *g, int f, int k, int r0, int nr)
 {
@@ -691,7 +714,7 @@ static void queue(gpipe *g, int f, int k, int r0, int nr)
         hp[iz] = make_float4(0, 0, 0, 0);
         if (fbp_slice_w(G, R, g->S, k, iz, &wgt, &iv, &fv) && iv - r0 >= 0 && iv - r0 + 1 < nr) {   /* w: the axis shift at this row */
             const int a = G->vtap, lz = a < 2 || (iv - r0 - (a - 1) >= 0 && iv - r0 + a < nr);   /* Lanczos taps all in the band */
-            hp[iz] = make_float4(wgt, (float)(iv - r0), lz ? fv : fv + 2.0f, (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1)))), g->qpairs++;
+            hp[iz] = make_float4(wgt, (float)(iv - r0), lz ? fv : fv + 2.0f, tilt_f(G) && g->mode != 3 ? 0.0f : (float)(G->tilt * (iv + fv - 0.5 * (G->H - 1)))), g->qpairs++;
         }
     }
     if (g->h_fb) g->h_fb[(size_t)g->hset * cap + f] = G->bin[k];
@@ -789,7 +812,8 @@ static int frames(gpipe *g, const float *a, const float *b, const double *wa, co
         zpad_k<<<nb((long)nr * N), 256, 0, g->cs>>>(g->d_ph, nr, G->W, g->d_wh, G->uoff, N, g->d_z);
         if (g->mode != 3) {   /* mode 3 keeps the -log rows unfiltered */
             gfft_exec_s(g->pf, g->d_z, g->d_w, nr, 1, N, 0, g->cs);
-            hf_k<<<nb((long)nr * N), 256, 0, g->cs>>>(g->d_z, nr, N, g->d_hf);
+            if (tilt_f(G)) hft_k<<<nb((long)nr * N), 256, 0, g->cs>>>(g->d_z, nr, N, g->d_hf, (float)G->tilt, r0, 0.5f * (G->H - 1));
+            else hf_k<<<nb((long)nr * N), 256, 0, g->cs>>>(g->d_z, nr, N, g->d_hf);
             gfft_exec_s(g->pf, g->d_z, g->d_w, nr, 1, N, 1, g->cs);
         }
         cudaEventRecord(g->ev[s][2], g->cs);

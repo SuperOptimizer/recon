@@ -5,11 +5,12 @@
 #   o  outer papyrus: the scroll's outer wraps and sheet edges, r ~2640 (Z0 -7064, 128 x 512 x 512)
 #   a  air: outside the holder, r ~4100 (Z0 -7064, 128 x 512 x 256): rings, streaks, air noise (its artifact numbers are the meaningful ones)
 # Then: qual.py (the measures; headline split-half S/N and FSC against the published volume), qpng.py (crops). Run it under the GPU
-# lock. Env: RB (recon binary), TREE (projection tree, default $PROJ_ROOT/PHerc0306B), CACHE (calibration, $RECON_WORK/cache/0306B), BOXES ("d o a").
+# lock. Env: RB (recon binary), TREE (projection tree, default $PROJ_ROOT/PHerc0306B), CACHE (calibration cache, $RECON_WORK/cache/0306B), CALIB ($CACHE/calib.txt), BOXES ("d o a").
 D=$1; V=$2; shift 2
 RB=${RB:-recon}
 TREE=${TREE:-${PROJ_ROOT:-proj}/PHerc0306B}
 C=${CACHE:-${RECON_WORK:-work}/cache/0306B}
+CALIB=${CALIB:-$C/calib.txt}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID RECON_THREADS=${RECON_THREADS:-16}
 mkdir -p "$D" || exit 1
 for b in ${BOXES:-d o a}; do
@@ -23,7 +24,7 @@ for b in ${BOXES:-d o a}; do
     o=$D/${V}_${b}_$h
     [ -s $o.f32 ] && continue
     rm -rf $o.zarr
-    $RB vol --scroll $TREE --cache $C --calib $C/calib.txt --theta 0.909 --lo -0.08 --hi 0.27 $g --split 2 --part $h --out $o.zarr --f32 $o.f32 "$@" > $o.log 2>&1
+    $RB vol --scroll $TREE --cache $C --calib $CALIB --theta 0.909 --lo -0.08 --hi 0.27 $g --split 2 --part $h --out $o.zarr --f32 $o.f32 "$@" > $o.log 2>&1
     echo "qual: $V $b$h rc $? $(grep -c . $o.log) lines; $(grep 'run report' $o.log)"
     rm -rf $o.zarr
   done

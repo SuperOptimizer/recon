@@ -23,8 +23,10 @@ struct gfft {
     long toff[GF_MAXST];   /* stage s's twiddles in tw: m (r - 1) of them, e^{-2 pi i p u / len} */
     float2 *tw;
     int s0;   /* -1: one kernel per stage (RECON_GFFT_STAGES=1) */
+    int2 *stg;   /* device: per stage (radix, twiddle offset) for the passes (a struct argument indexed by stage lived in local memory:
+                    ncu, 59-82 % of the pass's L1 sectors) */
 };
-typedef struct { int ns, rad[GF_MAXST]; long toff[GF_MAXST]; } gf_stages;   /* a pass's stages (kernel argument) */
+
 
 gfft *gfft_new(int n)
 {
@@ -53,6 +55,10 @@ gfft *gfft_new(int n)
     }
     const char *ev = getenv("RECON_GFFT_STAGES");
     F->s0 = ev && *ev == '1' ? -1 : 0;
+    int2 hs[GF_MAXST];
+    for (int s = 0; s < F->ns; s++) hs[s] = make_int2(F->rad[s], (int)F->toff[s]);
+    if (cudaMalloc((void **)&F->stg, sizeof(int2) * GF_MAXST) != cudaSuccess) return free(h), free(F), nullptr;
+    cudaMemcpy(F->stg, hs, sizeof(int2) * GF_MAXST, cudaMemcpyHostToDevice);
     if (cudaMalloc((void **)&F->tw, sizeof(float2) * (size_t)(tot + 1)) != cudaSuccess) return free(h), free(F), nullptr;
     cudaMemcpy(F->tw, h, sizeof(float2) * (size_t)(tot + 1), cudaMemcpyHostToDevice);
     free(h);
@@ -62,7 +68,7 @@ gfft *gfft_new(int n)
 void gfft_free(gfft *F)
 {
     if (!F) return;
-    cudaFree(F->tw);
+    cudaFree(F->tw), cudaFree(F->stg);
     free(F);
 }
 
@@ -110,23 +116,26 @@ __global__ void gfft_stage_k(int r, int m, int st, const float2 *__restrict__ tw
     float2 *o = y + b * bs + (long)(q + (long)st * r * p) * es;
     const long sm = (long)st * m * es, so = (long)st * es;
     const float2 *w = tw + (long)p * (r - 1);
-    float2 v[5];
-    for (int i = 0; i < r; i++) {
-        v[i] = a[i * sm];
-        if (cin) v[i].y = -v[i].y;
-    }
-    float2 z[5];
+    float2 v[5], z[5];
+#pragma unroll
+    for (int i = 0; i < 5; i++)   /* (constant indices: v, z stay in registers) */
+        if (i < r) {
+            v[i] = a[i * sm];
+            if (cin) v[i].y = -v[i].y;
+        }
     gf_bfly(r, v, w, z);
-    for (int u = 0; u < r; u++) {
-        if (cout) z[u].y = -z[u].y;
-        o[u * so] = z[u];
-    }
+#pragma unroll
+    for (int u = 0; u < 5; u++)
+        if (u < r) {
+            if (cout) z[u].y = -z[u].y;
+            o[u * so] = z[u];
+        }
 }
 
 /* one pass out of shared memory (see struct gfft): a block holds G units of len elements, slot (k, g) at k G + g. Unit g's element k
    is c + L k of transform b; it is written back to element len c + k (early: pass A) or c + L k (pass B). Rows (es == 1): the block's
    units are consecutive c of transform blockIdx.y; columns: consecutive transforms b of unit c = blockIdx.y (coalesced either way) */
-__global__ void gfft_pass_k(gf_stages S, const float2 *__restrict__ tw, const float2 *x, float2 *y, int len, int L, int nunit, int G,
+__global__ void gfft_pass_k(const int2 *__restrict__ stg, int ns, const float2 *__restrict__ tw, const float2 *x, float2 *y, int len, int L, int nunit, int G,
                             int early, int B, long es, long bs, int cin, int cout, int rows)
 {
     extern __shared__ float2 gsm[];
@@ -143,18 +152,23 @@ __global__ void gfft_pass_k(gf_stages S, const float2 *__restrict__ tw, const fl
     }
     __syncthreads();
     int st = 1, ln = len;
-    for (int s = 0; s < S.ns; s++) {
-        const int r = S.rad[s], m = ln / r, nb = G * m * st;
+    for (int s = 0; s < ns; s++) {
+        const int2 sr = __ldg(stg + s);
+        const int r = sr.x, m = ln / r, nb = G * m * st;
         for (int i = threadIdx.x; i < nb; i += T) {
             const int g = i % G, q = i / G % st, p = i / (G * st);
             const long c = rows ? u0 + g : blockIdx.y;
             if (c >= nunit) continue;   /* (a row's units past its last) */
             const long pg = early ? c + (long)L * p : p;   /* the global butterfly's p: its twiddles */
-            const float2 *w = tw + S.toff[s] + pg * (r - 1);
+            const float2 *w = tw + sr.y + pg * (r - 1);
             float2 v[5], z[5];
-            for (int t = 0; t < r; t++) v[t] = a[(q + st * (p + t * m)) * G + g];
+#pragma unroll
+            for (int t = 0; t < 5; t++)   /* (constant indices: v, z stay in registers) */
+                if (t < r) v[t] = a[(q + st * (p + t * m)) * G + g];
             gf_bfly(r, v, w, z);
-            for (int u = 0; u < r; u++) o[(q + st * (r * p + u)) * G + g] = z[u];
+#pragma unroll
+            for (int u = 0; u < 5; u++)
+                if (u < r) o[(q + st * (r * p + u)) * G + g] = z[u];
         }
         __syncthreads();
         float2 *t = a;
@@ -175,10 +189,8 @@ __global__ void gfft_pass_k(gf_stages S, const float2 *__restrict__ tw, const fl
 
 static void gf_pass(const gfft *F, int sa, int sb, const float2 *x, float2 *y, int batch, long es, long bs, int inv)
 {
-    gf_stages S;
     long len = 1;
-    S.ns = sb - sa;
-    for (int s = sa; s < sb; s++) S.rad[s - sa] = F->rad[s], S.toff[s - sa] = F->toff[s], len *= F->rad[s];
+    for (int s = sa; s < sb; s++) len *= F->rad[s];
     const int early = sa == 0, rows = es == 1;
     const long L = F->n / len;   /* pass A: L units (c + L k); pass B: R = L units (c + R k) */
     int G = (int)(GF_SLOTS / len);
@@ -189,7 +201,7 @@ static void gf_pass(const gfft *F, int sa, int sb, const float2 *x, float2 *y, i
     static int attr;
     if (!attr) attr = 1, cudaFuncSetAttribute(gfft_pass_k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(sizeof(float2) * 2 * GF_SLOTS));
     const dim3 grid((unsigned)((span + G - 1) / G), (unsigned)(rows ? batch : nunit));
-    gfft_pass_k<<<grid, 256, shm>>>(S, F->tw, x, y, (int)len, (int)L, nunit, G, early, batch, es, bs, inv && sa == 0, inv && sb == F->ns, rows);
+    gfft_pass_k<<<grid, 256, shm>>>(F->stg + sa, sb - sa, F->tw, x, y, (int)len, (int)L, nunit, G, early, batch, es, bs, inv && sa == 0, inv && sb == F->ns, rows);
 }
 
 __global__ void gfft_copy_k(const float2 *__restrict__ w, float2 *__restrict__ x, int n, int B, long es, long bs, int cj)

@@ -226,7 +226,17 @@ __global__ void decim3_k(hbp_geo g, int T, int D, int PG, int L, int ntx, int nt
                 float t;
                 const int i = ffloor(b - h + (float)p0, &t);   /* sample 2 p0; sample 2 p0 + 1 is half a column on */
                 const float *q = row + i;
-                if (BL) {   /* branch-free: three reads, the odd sample's pair selected */
+                if (BL == 2) {   /* branch-free with per-row weights: the even sample (1 - t, t) on (va, vb), the odd one (wa, wb, wc)
+                                    on (va, vb, vc); fused multiply-adds, no selects per sample (float rounding differs from BL 1) */
+                    const int lo = t < 0.5f;
+                    const float t2 = lo ? t + 0.5f : t - 0.5f, e0 = 1.0f - t, wa = lo ? 1.0f - t2 : 0.0f, wb = lo ? t2 : 1.0f - t2, wc = lo ? 0.0f : t2;
+#pragma unroll
+                    for (int m = 0; m < HB_J2; m++) {
+                        const float va = q[m * PQ], vb = q[m * PQ + 1], vc = q[m * PQ + 2];
+                        ae[m] = fmaf(t, vb, fmaf(e0, va, ae[m]));
+                        ao[m] = fmaf(wc, vc, fmaf(wb, vb, fmaf(wa, va, ao[m])));
+                    }
+                } else if (BL) {   /* branch-free: three reads, the odd sample's pair selected */
                     const int lo = t < 0.5f;
                     const float t2 = lo ? t + 0.5f : t - 0.5f;
 #pragma unroll
@@ -421,7 +431,7 @@ hbp *hbp_new(const hbp_geo *g, const double *th, const double *u0, int T, double
     const int sr = h->ntx * HB_ST;
     h->span = !g->interp && getenv("RECON_HBP_DECIM1") == nullptr ? (int)ceil((HB_ST - 1) * T * g->dx * sqrt(2.0) + (h->L - 1) / h->os) + 6 : 0;
     if (h->span && (size_t)h->D * h->span * 4 + (size_t)h->D * 20 > 99 * 1024) h->span = 0;
-    h->pairs = h->span && h->os == 2.0f ? (getenv("RECON_HBP_PAIRS") ? atoi(getenv("RECON_HBP_PAIRS")) : 4) : 0;   /* 4: x4 branch-free, the fastest */
+    h->pairs = h->span && h->os == 2.0f ? (getenv("RECON_HBP_PAIRS") ? atoi(getenv("RECON_HBP_PAIRS")) : 5) : 0;   /* 5: x4 branch-free with per-row weights, the fastest (4: selects) */
     if (h->pairs) h->span += 2;   /* (a pair may read one column past the last sample) */
     if (h->span && (size_t)h->D * h->span * 4 + (size_t)h->D * 20 > 99 * 1024) h->span = 0, h->pairs = 0;
     if (h->span) {
@@ -433,6 +443,7 @@ hbp *hbp_new(const hbp_geo *g, const double *th, const double *u0, int T, double
         cudaFuncSetAttribute(decim3_k<2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
         cudaFuncSetAttribute(decim3_k<4, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
         cudaFuncSetAttribute(decim3_k<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
+        cudaFuncSetAttribute(decim3_k<4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shm);
     }
     const size_t nd = per * h->chunk;
     if (cudaMalloc((void **)&h->d_cs, sizeof(float) * 4 * g->P) || cudaMalloc((void **)&h->d_gcs, sizeof(float) * 2 * h->PG) ||
@@ -478,6 +489,7 @@ void hbp_run(hbp *h, const float *sino, float *out)
             else if (h->pairs == 2) decim3_k<2, 1><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
             else if (h->pairs == 3) decim3_k<4, 0><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
             else if (h->pairs == 4) decim3_k<4, 1><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
+            else if (h->pairs == 5) decim3_k<4, 2><<<g3, hb_nt, shm>>>(h->g, h->T, h->D, h->PG, h->L, h->ntx, h->nty, t0, h->span, sino, (const float4 *)h->d_cs, h->d_dec, hb_dbg);
             else
             decim2_k<<<g3, 256, (size_t)h->D * h->span * 4 + (size_t)h->D * 20>>>(h->g, h->T, h->D, h->PG, h->L, h->os, h->ntx, h->nty, t0, h->span, sino,
                                                                                 (const float4 *)h->d_cs, h->d_dec, 0);   /* (ffloor is slower here) */

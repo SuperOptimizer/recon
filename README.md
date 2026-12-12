@@ -216,6 +216,27 @@ Evaluation boxes (PHerc0306B): the ink box (First Letters, r 1430 px) and an out
 curve, the row time and the villa A/B tests lies on the sample holder's wall; the codec curve and the row time were measured again on
 the papyrus boxes (above) and hold there.
 
+### Quality measures (`tools/qual`)
+
+recon is judged by two headline numbers: the split-half S/N per frequency band (two reconstructions from the even and the odd
+projections; in-plane tangential / radial sectors and 3-D shells, Tukey-windowed) and the Fourier shell correlation of the full
+volume against the published reconstruction of the same scan. Everything else is a diagnostic.
+
+- `qual.sh DIR VAR [vol options]` reconstructs the split halves of three benchmark boxes of PHerc0306B with `vol --split 2 --part 0|1
+  --f32 FILE` (the production path): `d` dense wrap (the First Letters ink box, r ~1430 px, 256 x 512 x 256), `o` outer papyrus with
+  sheet edges (x0 -2350, y0 1350, Z0 -7064, 128 x 512 x 512, r ~2640), `a` air outside the holder (x0 -4150, y0 600, r ~4100).
+- `qual.py BOX LABEL=prefix ... [--pub P.npy:z0] [--direct LABEL]` prints, per variant: the split-half S/N per band and its change
+  against the first label; the FSC against the published volume (`tools/wind/pubgrid.py` output); and diagnostics: the split-half
+  FSC 0.143 crossing, noise sd in air and papyrus (half the halves' difference), papyrus/air contrast and CNR, the edge width across
+  sheet surfaces (contrast over the edges' gradient, the gradient taken as the halves' dot product so noise does not shorten it),
+  rings and streaks (the structure both halves share in air: the ring part is its radial profile about the axis), the u8 window's
+  use, and with `--direct` each variant's error against the exact direct backprojection (`--bp 1`) of the same recipe.
+- `qpng.py` writes before / after crops (the middle slice of each variant, a 2x zoom below).
+
+`vol` itself ends its run report with image diagnostics from its u8 output: the share of voxels clipped at 0 and 255, the levels
+holding 0.1-99.9 % of voxels, the entropy; air and papyrus split per slab by Otsu's threshold (means, air sd, contrast, CNR); and
+rings, the rms of the air pixels' radial profile about the axis on each slab's middle slice less its 15-px running mean.
+
 `tools/ultra-*.diff` are changes recon needed in ultra; both are merged there and in `src/ultra`.
 
 ## Licence

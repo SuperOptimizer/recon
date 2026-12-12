@@ -308,14 +308,95 @@ static long super_size(const rctx *X, const fbp_geo *G, const fbp_roi *R0, doubl
     return lo_s * slab < nz - z ? lo_s * slab : nz - z;
 }
 
+/* The run report's image diagnostics, from the u8 output (the split-half S/N and the comparison with the published volume, the
+   headline quality numbers, need two halves or another volume: tools/qual). Per run: the u8 range's use (clipped at 0 and 255, the
+   0.1-99.9 % levels, entropy); air and papyrus split by Otsu's threshold on each slab's histogram: their means, air's sd, contrast and
+   CNR; rings: on each slab's middle slice, the mean of its air pixels per 1-px ring about the axis, less that profile's 15-px running
+   mean, rms over rings (u8 levels; papyrus excluded, so the scroll's own wraps do not count as rings). */
+typedef struct {
+    uint64_t h[256];
+    double air_n, air_s, air_s2, pap_n, pap_s, ring2, ringw;
+    int nslab;
+} vq;
+static void vq_slab(vq *q, const uint8_t *u, int nz, int ny, int nx, double cx, double cy, double rad)
+{
+    uint64_t h[256] = {0};
+    const size_t nv = (size_t)nz * ny * nx;
+    for (size_t i = 0; i < nv; i++) h[u[i]]++;
+    for (int k = 0; k < 256; k++) q->h[k] += h[k];
+    /* Otsu on levels 1..254 (clipped voxels left out) */
+    double n = 0, m = 0;
+    for (int k = 1; k < 255; k++) n += (double)h[k], m += (double)k * h[k];
+    if (n < 1) return;
+    double n0 = 0, m0 = 0, best = -1;
+    int thr = 128;
+    for (int k = 1; k < 254; k++) {
+        n0 += (double)h[k], m0 += (double)k * h[k];
+        const double n1 = n - n0;
+        if (n0 < 1 || n1 < 1) continue;
+        const double d = m0 / n0 - (m - m0) / n1, b = n0 * n1 * d * d;
+        if (b > best) best = b, thr = k;
+    }
+    for (int k = 1; k < 255; k++)
+        if (k <= thr) q->air_n += (double)h[k], q->air_s += (double)k * h[k], q->air_s2 += (double)k * k * h[k];
+        else q->pap_n += (double)h[k], q->pap_s += (double)k * h[k];
+    /* rings on the middle slice: air pixels' mean per radius about the axis, less its running mean */
+    const uint8_t *sl = u + (size_t)(nz / 2) * ny * nx;
+    const int nr = (int)rad + 2;
+    double *sr = calloc((size_t)nr, sizeof(double)), *cr = calloc((size_t)nr, sizeof(double));
+    for (int iy = 0; iy < ny; iy++)
+        for (int ix = 0; ix < nx; ix++) {
+            const uint8_t a = sl[(size_t)iy * nx + ix];
+            const double rr = hypot(ix - cx, iy - cy);
+            if (a == 0 || a > thr || rr >= rad) continue;
+            sr[(int)rr] += a, cr[(int)rr] += 1;
+        }
+    enum { HW = 7, MINC = 64 };
+    for (int k = HW; k + HW < nr; k++) {
+        if (cr[k] < MINC) continue;
+        double s = 0, c = 0;
+        for (int j = k - HW; j <= k + HW; j++)
+            if (cr[j] >= MINC) s += sr[j] / cr[j], c += 1;
+        const double d = sr[k] / cr[k] - s / c;
+        q->ring2 += d * d, q->ringw += 1;
+    }
+    free(sr), free(cr);
+    q->nslab++;
+}
+static void vq_report(const vq *q, double lo, double hi)
+{
+    double n = 0, e = 0;
+    for (int k = 0; k < 256; k++) n += (double)q->h[k];
+    if (n < 1) return;
+    int p0 = 0, p1 = 255;
+    double c = 0;
+    for (int k = 0; k < 256; k++) {
+        const double pk = q->h[k] / n;
+        if (pk > 0) e -= pk * log2(pk);
+        if (c < 0.001 * n && c + (double)q->h[k] >= 0.001 * n) p0 = k;
+        if (c < 0.999 * n && c + (double)q->h[k] >= 0.999 * n) p1 = k;
+        c += (double)q->h[k];
+    }
+    printf("vol: quality: u8 window %.5g .. %.5g 1/cm: %.3f %% of voxels clipped at 0, %.3f %% at 255; 0.1-99.9 %% at levels %d .. %d; entropy %.2f bits\n",
+           lo, hi, 100 * q->h[0] / n, 100 * q->h[255] / n, p0, p1, e);
+    if (q->air_n > 0 && q->pap_n > 0) {
+        const double am = q->air_s / q->air_n, sd = sqrt(fmax(q->air_s2 / q->air_n - am * am, 0)), pm = q->pap_s / q->pap_n;
+        printf("vol: quality: air (Otsu per slab) mean %.1f sd %.2f, papyrus mean %.1f: contrast %.1f levels, CNR %.1f (%.1f %% air)\n", am, sd, pm, pm - am,
+               (pm - am) / fmax(sd, 1e-9), 100 * q->air_n / (q->air_n + q->pap_n));
+    }
+    if (q->ringw > 0) printf("vol: quality: rings (air about the axis, middle slice of %d slabs): rms %.3f levels\n", q->nslab, sqrt(q->ring2 / q->ringw));
+}
+
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
-                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap", nullptr};
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap",
+                                        "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
-                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--prefetch 1|0] [--stage DIR (OUT.stage)]") ||
+                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--prefetch 1|0] [--stage DIR (OUT.stage)] "
+                      "[--split 2 --part 0|1 (a split half)] [--f32 FILE (the attenuation too, raw f32 z-major: evaluation)]") ||
         !out)
         return 2;
     const double tp = now_s();
@@ -394,6 +475,10 @@ static int cmd_vol(int argc, char **argv)
     pfjob pf = {0};
     qwin *qs = prefetch ? rctx_qwin_new() : nullptr;
     const double t_first = now_s();
+    /* --f32 FILE: the box's attenuation (1/cm) as raw f32, slice-major, beside the u8 array (evaluation: split halves, metrics) */
+    FILE *f32 = opt_s(&o, "f32", nullptr) ? fopen(opt_s(&o, "f32", nullptr), "wb") : nullptr;
+    if (opt_s(&o, "f32", nullptr) && !f32) return fprintf(stderr, "vol: cannot write %s\n", opt_s(&o, "f32", nullptr)), 1;
+    vq Q = {0};
     for (long z = 0; z < nz && !rc; z += slab) {
         if (slab_done(list, z)) continue;
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
@@ -519,6 +604,11 @@ static int cmd_vol(int argc, char **argv)
             const float q = (v[i] - l) * s + 0.5f;
             ub[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
         }
+        vq_slab(&Q, ub, R.nz, bny, bnx, -R0.x0 / dx, -R0.y0 / dx, X.axis / dx);
+        if (f32 && (fseeko(f32, (off_t)z * plane * 4, SEEK_SET) || fwrite(v, sizeof(float), nv, f32) != nv)) {
+            fprintf(stderr, "vol: cannot write the f32 box\n"), rc = 1;
+            break;
+        }
         if ((rc = st_post(&S, z, R.nz))) break;
         if (pz0 < 0) pz0 = z;
         pz1 = z + R.nz;
@@ -538,6 +628,8 @@ static int cmd_vol(int argc, char **argv)
     rctx_fcache_free(fc);
     rctx_qwin_free(qw), rctx_qwin_free(qs), rctx_qwin_free(qn);
     obs_report(&sum, "vol");
+    vq_report(&Q, lo, hi);
+    if (f32 && fclose(f32)) rc = 1;
     free(v), fbp_free(&G), rctx_free(&X);
     return rc != 0;
 }

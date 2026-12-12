@@ -81,6 +81,16 @@ def one(lab, pre):
         ring = (prof - run)[ok]; o['ring_rms'] = float(np.sqrt((ring ** 2 * cnt[ok]).sum() / cnt[ok].sum())) if ok.any() else None
         # streaks: what is left of the shared part in air once the rings are taken out
         o['streak_rms'] = float(np.sqrt(max(cov - (ring ** 2 * cnt[ok]).sum() / max(cnt[ok].sum(), 1) if ok.any() else cov, 0)))
+    if x0 <= 0 <= x0 + nx - 1 and y0 <= 0 <= y0 + ny - 1:   # the box holds the axis: rings from full annuli (all voxels)
+        # a ring is the same in every direction, papyrus is not: the radial profile in 8 sectors, high-passed; ring power = the
+        # squared sector mean less its sampling variance (the between-sector spread / 8), so structure does not count as rings
+        rmax = int(min(-x0, x0 + nx - 1, -y0, y0 + ny - 1)); Rr = R.astype(np.int64); inn = Rr < rmax; Fm = F.mean(0)
+        sec = ((np.arctan2(y0 + yy, x0 + xx) + np.pi) / (2 * np.pi) * 8).astype(np.int64) % 8; hps = []
+        for s_ in range(8):
+            m_ = inn & (sec == s_); c_ = np.bincount(Rr[m_], minlength=rmax); p_ = np.bincount(Rr[m_], Fm[m_], minlength=rmax) / np.maximum(c_, 1)
+            hps.append(p_ - ndi.uniform_filter1d(p_, 15))
+        hps = np.array(hps); mu = hps.mean(0); var = hps.var(0, ddof=1) / 8; pw = mu ** 2 - var
+        for a_, b_ in ((3, 30), (30, 100), (100, rmax)): o['ring_c_%d_%d' % (a_, b_)] = float(np.sqrt(max(pw[a_:b_].mean(), 0)))
     u = np.clip(np.rint(255 * (F - LO) / (HI - LO)), 0, 255).astype(np.uint8); h = np.bincount(u.ravel(), minlength=256) / u.size
     o['u8_clip0'], o['u8_clip255'] = float(h[0]), float(h[255]); c = np.cumsum(h)
     o['u8_p001'], o['u8_p999'] = int(np.searchsorted(c, 0.001)), int(np.searchsorted(c, 0.999))
@@ -127,6 +137,8 @@ for o in res:
         fmt('edge_width', '%.2f'), 100 * o['air_frac']))
     print('  diag: %s rms %s (rings %s, streaks %s) 1/cm; u8 clipped %.3f %% / %.3f %%, 0.1-99.9 %% at %d..%d' % (
         'air artifacts' if o['air_frac'] > 0.5 else 'shared structure in the gaps (not artifacts here)', fmt('air_artifact_rms', '%.5f'), fmt('ring_rms', '%.5f'), fmt('streak_rms', '%.5f'), 100 * o['u8_clip0'], 100 * o['u8_clip255'], o['u8_p001'], o['u8_p999']))
+    rk = [k for k in o if k.startswith('ring_c_')]
+    if rk: print('  rings about the axis (common to 8 sectors of the slab mean, high-passed, rms 1/cm): %s' % ', '.join('r %s-%s px %.5f' % (k.split('_')[2], k.split('_')[3], o[k]) for k in rk))
     if 'err_direct_rel' in o: print('  vs direct backprojection: rms error %.4f of the rms voxel, %.2f %% of u8 voxels off by more than 1' % (o['err_direct_rel'], 100 * o['err_direct_u8_gt1']))
 if jout:
     json.dump([{k: v for k, v in o.items() if k != '_F'} for o in res], open(jout, 'w'), indent=1)

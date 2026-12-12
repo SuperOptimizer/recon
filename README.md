@@ -169,7 +169,7 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   slice at 8847^2, bit-identical (`RECON_HBP_DBG`: 1 no staging, 2 no sums, 4 no writes, 8 the previous staging; diagnostics); the tile
   stage's floor as u + 2^23 rounded down (u >= 0 there): tiles 79.6 -> 75.6 ms, bit-identical; the tile stage with the tile size a
   template constant (tile_t: its accumulators had been indexed at run time and lived in local memory, 54 % of its L1 sectors):
-  tiles 76.5 -> 68.7 ms a slice, bit-identical (`RECON_HBP_TILEK=1`: tile_k); the decimation with per-row weights (fused multiply-adds, no per-sample selects; `RECON_HBP_PAIRS=4`: the selects): 169.4 -> 158.8 ms a slice, 169 of 33.5 M u8 voxels differ by 1. In the decimation ncu shows
+  tiles 76.5 -> 68.7 ms a slice, bit-identical (`RECON_HBP_TILEK=1`: tile_k); the decimation with per-row weights (fused multiply-adds, no per-sample selects; `RECON_HBP_PAIRS=4`: the selects): 169.4 -> 158.8 ms a slice, 169 of 33.5 M u8 voxels differ by 1. `RECON_HBP_T=64` (tile 64): hbp 227 -> 195 ms a slice, u8 rms error against the direct sum 0.89 -> 0.94 (not the default). In the decimation ncu shows
   shared loads at 2.1-way bank conflicts (a warp spans ~3 tiles' runs of staged columns); padding each tile's threads to whole warps
   removes them but idles lanes and is slower at every pair width (pairs 4: 181 -> 338 ms). `tools/ncu/csbuild.sh` builds a glibc,
   dynamically linked recon that Nsight Compute can instrument (`tools/ncu/ncu.sh` runs it on chosen kernels); recon itself stays static

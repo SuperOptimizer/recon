@@ -580,7 +580,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         bad = ck(cudaMalloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
               ck(cudaMalloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
               ck(cudaMalloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(cudaMalloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
-              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, 32, G->hbp_err > 0 ? G->hbp_err : 0.2, G->hbp_os > 0 ? G->hbp_os : 2)));
+              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, getenv("RECON_HBP_T") ? atoi(getenv("RECON_HBP_T")) : 32, G->hbp_err > 0 ? G->hbp_err : 0.2, G->hbp_os > 0 ? G->hbp_os : 2)));
         if (mode == 3 && !bad) {   /* unit weights in place of the half-acquisition ones: rows go to the sinograms unfiltered */
             float *one = (float *)xmalloc(sizeof(float) * G->W);
             for (int u = 0; u < G->W; u++) one[u] = 1;

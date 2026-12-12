@@ -22,8 +22,18 @@ CFLAGS := $(LIBC) -std=c23 -O3 -march=native $(FPFLAGS) -g -pthread -D_GNU_SOURC
 CUFLAGS := $(LIBC) -O3 $(FPFLAGS) -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h \
           --cuda-arch=1200a --cuda-fast-math
 LIBS   := -L$(CUDA)/lib64 -lcudart -lcurl -lzstd -lblosc -lz -lm -lpthread
-OBJ    := $(patsubst src/%.c,$(B)/%.o,$(wildcard src/*.c)) $(patsubst src/%.cu,$(B)/%.cu.o,$(wildcard src/*.cu)) $(USRC:%=$(B)/ultra_%.o)
+# (the sources sorted: the link order is wildcard's, which follows the locale)
+OBJ    := $(patsubst src/%.c,$(B)/%.o,$(sort $(wildcard src/*.c))) $(patsubst src/%.cu,$(B)/%.cu.o,$(sort $(wildcard src/*.cu))) $(USRC:%=$(B)/ultra_%.o)
 
+# With microbuild on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild; or MB=path) and B=build, build/recon
+# comes from BUILD (the same commands and bytes, cached by content); MB=, another B, or no microbuild: the rules below.
+MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
+ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
+$(B)/recon: mb ;
+mb:
+	@MCC='$(MCC)' CUDA='$(CUDA)' LIBC='$(LIBC)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :recon
+.PHONY: mb
+else
 $(B)/recon: $(OBJ)
 	$(MCC) $(LIBC) -o $@ $(OBJ) $(LIBS)
 $(B)/%.o: src/%.c | $(B)
@@ -34,6 +44,7 @@ $(B)/%.cu.o: src/%.cu | $(B)
 	$(MCC) $(CUFLAGS) -c $< -o $@
 $(B):
 	mkdir -p $(B)
+endif
 check: $(B)/recon
 	$(B)/recon test
 clean:

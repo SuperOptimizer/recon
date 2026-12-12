@@ -28,6 +28,9 @@ void gpipe_sink(gpipe *g, void (*fn)(void *u, int k, int r0, int nr, const float
 /* or, with pinned host memory for them: fn gives frame k's destination and the rows [*r0, *r0 + *nr) it takes (nullptr: none); the
    rows go there by DMA, done at gpipe_drain */
 void gpipe_dest(gpipe *g, float *(*fn)(void *u, int k, int *r0, int *nr), void *u);
+/* on: the filtered rows gpipe_dest delivers and gpipe_feed takes are IEEE half floats (Wo halves a row; the pointers above then point
+   at halves), converted on the device. 0 ok */
+int gpipe_qhalf(gpipe *g, int on);
 int gpipe_drain(gpipe *g);
 /* the second pass: frame k's filtered rows [r0, r0 + nr) (host, Wo floats each, as mode 5 delivered them) queued for the sinograms
    (modes 1, 2) as gpipe_frames would have; nr <= maxin. 0 ok */

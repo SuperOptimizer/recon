@@ -12,6 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zstd.h>
 
 static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 
@@ -41,58 +45,208 @@ static int slab_done(const char *list, long z)
     return hit;
 }
 
-/* write the held slices [*z0, *z1) (u: the chunk block's slices from its first) and list their slabs as done */
-static int flush_slices(zarr *Z, const char *list, const uint8_t *u, int ny, int nx, int cz, int slab, long *z0, long *z1, obs *sum)
-{
-    const size_t plane = (size_t)ny * nx;
-    const int64_t lo[3] = {*z0, 0, 0}, n[3] = {*z1 - *z0, 1, 1}, bn[3] = {n[0], ny, nx};
-    const double t = now_s();
-    if (zarr_write(Z, lo, bn, u + (size_t)(*z0 % cz) * plane)) return 1;
-    sum->write_s += now_s() - t, sum->write_b += (double)n[0] * plane;
-    FILE *f = fopen(list, "a");
-    if (!f) return 1;
-    for (long z = *z0; z < *z1; z += slab) fprintf(f, "%ld\n", z);
-    fclose(f);
-    *z0 = *z1 = -1;
-    return 0;
-}
-
-/* the writes run on their own thread, one chunk block at a time, while the next block is reconstructed into the other buffer */
+/* The u8 slices go to the array through a staging directory on disk, not through RAM: a zarr chunk is 128 slices deep, so a chunk
+   block can only be written once its 128 slices exist, and holding them (twice, to write one block while the next fills) took
+   2 x 10 GB of a 40 GB budget on full slices. Instead each slab is staged as it comes: its rows cut into bands of a chunk's height
+   (128), each band zstd-1 compressed into a file of its own (DIR/s<z>_y<band>.zst); when the block is complete a second thread
+   reads its slabs back band by band (one band of 128 x 128 x nx at a time) and writes the band's chunks, then deletes the files it
+   read. RAM: two slab buffers and the bands in flight. Both threads run behind the device; the slab loop waits only for a free slab
+   buffer. */
+enum { ST_BAND = 128 };
 typedef struct {
-    pthread_t th;
-    int on, rc;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t ts, tf;
+    int ths, thf, stop, rc;
+    char dir[1100];
     zarr *Z;
     const char *list;
-    const uint8_t *u;
-    int ny, nx, cz, slab;
-    long z0, z1;
-    obs o;
-} wjob;
-static void *wrun(void *p)
+    int ny, nx, slab, nband;
+    uint8_t *buf[2];
+    long bz[2];
+    int bn[2], full[2], cur;   /* full: posted, not staged yet; cur: the slot the slab loop fills next */
+    long posted, staged;   /* slabs posted / staged, in order */
+    long fq[64][3];   /* flush queue: block [z0, z1), slabs posted before it */
+    int fh, ft;
+    obs o;   /* the flush thread's write times (joined at the end) */
+    double stage_s, stage_raw, stage_z;   /* the stage thread's: seconds, bytes in and out */
+} stager;
+
+static void st_name(const stager *S, long z, int b, char *p, size_t n) { snprintf(p, n, "%s/s%ld_y%d.zst", S->dir, z, b); }
+
+typedef struct { stager *S; const uint8_t *u; long z; int nz, err; double zb; pthread_mutex_t mu; } st_cjob;
+static void st_cband(void *a, int64_t b)
 {
-    wjob *w = p;
-    long a = w->z0, b = w->z1;
-    w->o = (obs){0};
-    w->rc = flush_slices(w->Z, w->list, w->u, w->ny, w->nx, w->cz, w->slab, &a, &b, &w->o);
+    st_cjob *J = a;
+    const stager *S = J->S;
+    const int y0 = (int)b * ST_BAND, yn = S->ny - y0 < ST_BAND ? S->ny - y0 : ST_BAND;
+    const size_t row = (size_t)yn * S->nx, raw = row * J->nz, cap = ZSTD_compressBound(raw);
+    uint8_t *t = xmalloc(raw), *c = xmalloc(cap);
+    for (int k = 0; k < J->nz; k++) memcpy(t + k * row, J->u + ((size_t)k * S->ny + y0) * S->nx, row);
+    const size_t cn = ZSTD_compress(c, cap, t, raw, 1);
+    char p[1200];
+    st_name(S, J->z, (int)b, p, sizeof p);
+    FILE *f = ZSTD_isError(cn) ? nullptr : fopen(p, "wb");
+    const int ok = f && fwrite(c, 1, cn, f) == cn;
+    if (f && fclose(f)) f = nullptr;
+    pthread_mutex_lock(&J->mu);
+    J->err |= !ok || !f, J->zb += ok ? (double)cn : 0;
+    pthread_mutex_unlock(&J->mu);
+    free(t), free(c);
+}
+static void *st_stage(void *a)
+{
+    stager *S = a;
+    pthread_mutex_lock(&S->mu);
+    for (int s = 0;; s ^= 1) {
+        while (!S->full[s] && !S->stop) pthread_cond_wait(&S->cv, &S->mu);
+        if (!S->full[s]) break;
+        pthread_mutex_unlock(&S->mu);
+        const double t = now_s();
+        st_cjob J = {.S = S, .u = S->buf[s], .z = S->bz[s], .nz = S->bn[s]};
+        pthread_mutex_init(&J.mu, nullptr);
+        par_for(S->nband, st_cband, &J);
+        pthread_mutex_destroy(&J.mu);
+        pthread_mutex_lock(&S->mu);
+        S->stage_s += now_s() - t, S->stage_raw += (double)S->bn[s] * S->ny * S->nx, S->stage_z += J.zb;
+        if (J.err) S->rc = fprintf(stderr, "vol: cannot stage slab %ld in %s\n", S->bz[s], S->dir), 1;
+        S->full[s] = 0, S->staged++;
+        pthread_cond_broadcast(&S->cv);
+    }
+    pthread_mutex_unlock(&S->mu);
     return nullptr;
 }
-static int wjoin(wjob *w, obs *sum)
+
+typedef struct { const stager *S; uint8_t *t; long z0; int nsl, b, err; } st_djob;
+static void st_dslab(void *a, int64_t i)
 {
-    if (!w->on) return 0;
-    pthread_join(w->th, nullptr);
-    w->on = 0, sum->write_s += w->o.write_s, sum->write_b += w->o.write_b;
-    return w->rc;
+    st_djob *J = a;
+    const stager *S = J->S;
+    const long z = J->z0 + i * S->slab;
+    const int y0 = J->b * ST_BAND, yn = S->ny - y0 < ST_BAND ? S->ny - y0 : ST_BAND;
+    const size_t row = (size_t)yn * S->nx;
+    char p[1200];
+    st_name(S, z, J->b, p, sizeof p);
+    FILE *f = fopen(p, "rb");
+    long cn = -1;
+    if (f && !fseek(f, 0, SEEK_END)) cn = ftell(f), rewind(f);
+    uint8_t *c = cn > 0 ? xmalloc((size_t)cn) : nullptr;
+    const int ok = c && fread(c, 1, (size_t)cn, f) == (size_t)cn;
+    if (f) fclose(f);
+    const unsigned long long rn = ok ? ZSTD_getFrameContentSize(c, (size_t)cn) : 0;
+    /* the slab's slices go to their place in the band's block: (z - z0) slices in, nz of them (the last slab may be short) */
+    const int bad = !ok || rn == ZSTD_CONTENTSIZE_ERROR || rn == ZSTD_CONTENTSIZE_UNKNOWN || rn % row || ZSTD_isError(ZSTD_decompress(J->t + i * S->slab * row, (size_t)rn, c, (size_t)cn));
+    if (bad) J->err = 1;
+    free(c);
 }
-/* write slices [*z0, *z1) of u in the background (after the previous write); u is the writer's until the next wstart / wjoin */
-static int wstart(wjob *w, zarr *Z, const char *list, const uint8_t *u, int ny, int nx, int cz, int slab, long *z0, long *z1, obs *sum)
+/* block [z0, z1): every band read back from its slabs' files and written; then the files deleted and the slabs listed as done */
+static int st_flush(stager *S, long z0, long z1, obs *o)
 {
-    const int rc = wjoin(w, sum);
+    const int nsl = (int)((z1 - z0 + S->slab - 1) / S->slab);
+    uint8_t *t = xmalloc((size_t)(z1 - z0) * ST_BAND * S->nx);
+    int rc = 0;
+    for (int b = 0; b < S->nband && !rc; b++) {
+        const int y0 = b * ST_BAND, yn = S->ny - y0 < ST_BAND ? S->ny - y0 : ST_BAND;
+        st_djob J = {.S = S, .t = t, .z0 = z0, .nsl = nsl, .b = b};
+        par_for(nsl, st_dslab, &J);
+        if (J.err) { rc = fprintf(stderr, "vol: cannot read back staged slices %ld .. %ld band %d from %s\n", z0, z1 - 1, b, S->dir), 1; break; }
+        /* the band's rows are slice-major in t ((z - z0) x yn x nx): the box [z0, z1) x [y0, y0 + yn) x [0, nx) */
+        const int64_t lo[3] = {z0, y0, 0}, n[3] = {z1 - z0, yn, S->nx};
+        const double tw = now_s();
+        if (zarr_write(S->Z, lo, n, t)) { rc = 1; break; }
+        o->write_s += now_s() - tw, o->write_b += (double)n[0] * n[1] * n[2];
+        for (int i = 0; i < nsl; i++) {
+            char p[1200];
+            st_name(S, z0 + (long)i * S->slab, b, p, sizeof p);
+            unlink(p);
+        }
+    }
+    free(t);
     if (rc) return rc;
-    *w = (wjob){.Z = Z, .list = list, .u = u, .ny = ny, .nx = nx, .cz = cz, .slab = slab, .z0 = *z0, .z1 = *z1};
+    FILE *f = fopen(S->list, "a");
+    if (!f) return 1;
+    for (long z = z0; z < z1; z += S->slab) fprintf(f, "%ld\n", z);
+    return fclose(f) != 0;
+}
+static void *st_flushrun(void *a)
+{
+    stager *S = a;
+    pthread_mutex_lock(&S->mu);
+    for (;;) {
+        while (S->fh == S->ft && !S->stop) pthread_cond_wait(&S->cv, &S->mu);
+        if (S->fh == S->ft) break;
+        const long z0 = S->fq[S->fh % 64][0], z1 = S->fq[S->fh % 64][1], need = S->fq[S->fh % 64][2];
+        while (S->staged < need) pthread_cond_wait(&S->cv, &S->mu);   /* (the stage thread drains before it stops) */
+        const int bad = S->rc;
+        pthread_mutex_unlock(&S->mu);
+        obs o = {0};
+        const int rc = bad ? 1 : st_flush(S, z0, z1, &o);
+        pthread_mutex_lock(&S->mu);
+        S->o.write_s += o.write_s, S->o.write_b += o.write_b, S->rc |= rc, S->fh++;
+        pthread_cond_broadcast(&S->cv);
+    }
+    pthread_mutex_unlock(&S->mu);
+    return nullptr;
+}
+static int st_open(stager *S, const char *dir, const char *list, int ny, int nx, int slab)
+{
+    *S = (stager){.list = list, .ny = ny, .nx = nx, .slab = slab, .nband = (ny + ST_BAND - 1) / ST_BAND};
+    snprintf(S->dir, sizeof S->dir, "%s", dir);
+    if (mkdir(dir, 0755) && errno != EEXIST) return fprintf(stderr, "vol: cannot make the staging directory %s\n", dir), 1;
+    pthread_mutex_init(&S->mu, nullptr), pthread_cond_init(&S->cv, nullptr);
+    for (int s = 0; s < 2; s++) S->buf[s] = xmalloc((size_t)slab * ny * nx);
+    S->ths = !pthread_create(&S->ts, nullptr, st_stage, S);
+    S->thf = S->ths && !pthread_create(&S->tf, nullptr, st_flushrun, S);
+    return !S->thf;
+}
+/* the slab buffer to fill next (waits while the stage thread still reads it) */
+static uint8_t *st_slot(stager *S)
+{
+    pthread_mutex_lock(&S->mu);
+    while (S->full[S->cur]) pthread_cond_wait(&S->cv, &S->mu);
+    uint8_t *u = S->buf[S->cur];
+    pthread_mutex_unlock(&S->mu);
+    return u;
+}
+/* the filled slot holds slices [z, z + nz): staged in the background */
+static int st_post(stager *S, long z, int nz)
+{
+    pthread_mutex_lock(&S->mu);
+    S->bz[S->cur] = z, S->bn[S->cur] = nz, S->full[S->cur] = 1, S->posted++, S->cur ^= 1;
+    pthread_cond_broadcast(&S->cv);
+    const int rc = S->rc;
+    pthread_mutex_unlock(&S->mu);
+    return rc;
+}
+/* block [z0, z1) (all its slabs posted) to the array in the background */
+static int st_block(stager *S, long *z0, long *z1)
+{
+    pthread_mutex_lock(&S->mu);
+    while (S->ft - S->fh == 64) pthread_cond_wait(&S->cv, &S->mu);
+    S->fq[S->ft % 64][0] = *z0, S->fq[S->ft % 64][1] = *z1, S->fq[S->ft % 64][2] = S->posted, S->ft++;
+    pthread_cond_broadcast(&S->cv);
+    const int rc = S->rc;
+    pthread_mutex_unlock(&S->mu);
     *z0 = *z1 = -1;
-    if (pthread_create(&w->th, nullptr, wrun, w)) return 1;
-    w->on = 1;
-    return 0;
+    return rc;
+}
+/* drain both threads, then remove the (empty) staging directory */
+static int st_close(stager *S, obs *sum)
+{
+    pthread_mutex_lock(&S->mu);
+    S->stop = 1;
+    pthread_cond_broadcast(&S->cv);
+    pthread_mutex_unlock(&S->mu);
+    if (S->ths) pthread_join(S->ts, nullptr);
+    if (S->thf) pthread_join(S->tf, nullptr);
+    sum->write_s += S->o.write_s, sum->write_b += S->o.write_b;
+    if (S->stage_raw > 0)
+        printf("vol: staged %.2f GB of slices as %.2f GB (zstd-1, %.1fx) in %.1f s of the stage thread (%.0f MB/s)\n", S->stage_raw / 1e9, S->stage_z / 1e9,
+               S->stage_raw / (S->stage_z > 0 ? S->stage_z : 1), S->stage_s, S->stage_raw / (S->stage_s > 0 ? S->stage_s : 1) / 1e6);
+    if (!S->rc) rmdir(S->dir);   /* only when empty: files of a failed run stay for a look */
+    free(S->buf[0]), free(S->buf[1]);
+    pthread_mutex_destroy(&S->mu), pthread_cond_destroy(&S->cv);
+    return S->rc;
 }
 
 /* the super-slab window's most slices: past ~128 the Paganin margins' share is small (58 rows of 186) and the window's memory large */
@@ -117,6 +271,26 @@ static void *pfrun(void *p)
     f->sec = now_s() - t;
     return nullptr;
 }
+/* the next window's first pass (phase retrieval + filter into its filtered rows) on its own thread while this window's slabs run:
+   the device queues both, so it backprojects while the host decodes (vol --overlap) */
+typedef struct {
+    pthread_t th;
+    int on, rc;
+    const rctx *X;
+    const fbp_geo *G;
+    fbp_roi W;
+    rbox_opt bo;
+    rbox_stat s;
+    double sec, b;
+} fpjob;
+static void *fprun(void *p)
+{
+    fpjob *f = p;
+    const double t = now_s();
+    f->rc = rctx_box(f->X, f->G, &f->W, &f->bo, nullptr, &f->s);
+    f->sec = now_s() - t;
+    return nullptr;
+}
 /* the super-slab window at slice z: the most slabs (up to SUPER_MAX slices) whose filtered rows fit in wgb GB; plans qw for it */
 static long super_size(const rctx *X, const fbp_geo *G, const fbp_roi *R0, double Z0, long z, long nz, int slab, double wgb, qwin *qw)
 {
@@ -137,11 +311,11 @@ static long super_size(const rctx *X, const fbp_geo *G, const fbp_roi *R0, doubl
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
-                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", nullptr};
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
-                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--prefetch 1|0]") ||
+                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--prefetch 1|0] [--stage DIR (OUT.stage)]") ||
         !out)
         return 2;
     rctx X;
@@ -177,25 +351,26 @@ static int cmd_vol(int argc, char **argv)
     const size_t ns = (size_t)slab * bny * bnx;
     float *v = xmalloc(sizeof(float) * ns);
     /* u8 slices are written a zarr chunk's depth at a time (128 slices): a slab-sized write would rewrite each chunk of its block once
-       per slab (decompress, merge, recompress: 19 MB/s on full slices) */
+       per slab (decompress, merge, recompress: 19 MB/s on full slices). The block's slices wait in the staging directory (stager) */
     const int CZ = 128 % slab == 0 ? 128 : slab;
     const size_t plane = (size_t)bny * bnx;
-    uint8_t *ubuf[2] = {xmalloc(plane * CZ), xmalloc(plane * CZ)}, *u = ubuf[0];
-    /* touched now, so the memory left (recon_mem_avail) counts them before the window and the prefetch are sized: on full slices they
-       are 2 x 10 GB, and in a run longer than one chunk depth the second fills only after the first 128 slices (in a 40 GB budget a
-       window sized before then overran it) */
-    memset(ubuf[0], 0, plane * CZ);
-    if (nz > CZ) memset(ubuf[1], 0, plane * CZ);
-    int ucur = 0;
-    wjob wj = {0};
-    long pz0 = -1, pz1 = -1;   /* slices held in u, not written yet */
+    char sdir[1100];
+    snprintf(sdir, sizeof sdir, "%s", opt_s(&o, "stage", ""));
+    if (!*sdir) snprintf(sdir, sizeof sdir, "%s.stage", out);
+    stager S;
+    if (st_open(&S, sdir, list, bny, bnx, slab)) return 1;
+    S.Z = Z;
+    /* the slab buffers touched now, so the memory left (recon_mem_avail) counts them before the window and the prefetch are sized */
+    memset(S.buf[0], 0, (size_t)slab * plane), memset(S.buf[1], 0, (size_t)slab * plane);
+    long pz0 = -1, pz1 = -1;   /* slices posted to the stager, their block not queued yet */
     const double t0 = now_s(), lim = opt_f(&o, "minutes", 0) * 60;
     int rc = 0, done = 0;
     obs sum = {0};
     /* --window GB: decoded frames kept in RAM for the slabs of a window of slices (each container decoded once per window, not per
        slab); 0: decode per slab */
     double wgb = opt_f(&o, "window", -1);
-    if (wgb < 0) wgb = recon_mem_avail(nullptr) * 0.5 / 1e9;   /* default: half the memory left now (the host's, or a cgroup limit's) */
+    const int wdef = wgb < 0;
+    if (wdef) wgb = recon_mem_avail(nullptr) * 0.5 / 1e9;   /* default: half the memory left now (the host's, or a cgroup limit's) */
     long wend = 0;
     fcache *fc = nullptr;
     /* --super 1 (default with a window): the window holds filtered rows, not decoded frames: one first pass phase retrieves and
@@ -203,9 +378,17 @@ static int cmd_vol(int argc, char **argv)
        once per slab); each slab then only accumulates its sinograms from those rows and backprojects. 0: the decoded-frame window */
     const int super = wgb > 0 && opt_i(&o, "super", 1) && bo.bp >= 1 && bo.bp <= 2 && X.fine < 1;
     qwin *qw = super ? rctx_qwin_new() : nullptr;
+    /* --overlap 1: the next window's first pass runs on its own thread while this window's slabs run, into a second window (two
+       live: by default each sized to 0.4 of the memory left, not half); the frames' prefetch is then off. Off by default: both passes
+       queue on the default stream, so the first pass's calls wait behind the slabs' backprojection (128 full slices under 40 GB:
+       172 s with it, its first passes 30-36 s instead of 17, 25 s of its threads blocked in the device's calls) */
+    const int overlap = super && opt_i(&o, "overlap", 0);
+    if (overlap && wdef) wgb *= 0.8;
+    qwin *qn = overlap ? rctx_qwin_new() : nullptr;
+    fpjob fp = {0};
     /* --prefetch 1 (default with --super): the next window's frames are decoded into RAM while this window's slabs run, when they
        fit in the RAM then available less 16 GB; its first pass then reads them instead of decoding */
-    const int prefetch = super && opt_i(&o, "prefetch", 1);
+    const int prefetch = super && !overlap && opt_i(&o, "prefetch", 1);
     pfjob pf = {0};
     qwin *qs = prefetch ? rctx_qwin_new() : nullptr;
     for (long z = 0; z < nz && !rc; z += slab) {
@@ -213,6 +396,22 @@ static int cmd_vol(int argc, char **argv)
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
             printf("vol: stopping before slab %ld (time limit); run again to continue\n", z);
             break;
+        }
+        int fresh = 0;   /* a window starts at z */
+        if (super && z >= wend && fp.on) {   /* this window's first pass ran in the background */
+            const double tj = now_s();
+            pthread_join(fp.th, nullptr);
+            fp.on = 0;
+            if (fp.rc) { rc = 1; break; }
+            if (fp.W.Z0 == Z0 + z) {   /* (not when slabs listed as done moved the window) */
+                qwin *t = qw;
+                qw = qn, qn = t;
+                obs_add(&sum, &fp.s.o);
+                bo.qin = qw;
+                wend = z + fp.W.nz, fresh = 1;
+                printf("vol: filtered rows of slices Z %.0f .. %.0f (%d): %.1f GB, first pass %.1f s behind the slabs (waited %.1f s)\n", fp.W.Z0,
+                       fp.W.Z0 + fp.W.nz - 1, fp.W.nz, fp.b / 1e9, fp.sec, now_s() - tj);
+            }
         }
         if (super && z >= wend) {   /* the next window's filtered rows: as many slabs as fit in --window GB */
             fbp_roi W = R0;
@@ -243,7 +442,17 @@ static int cmd_vol(int argc, char **argv)
             printf("vol: filtered rows of slices Z %.0f .. %.0f (%ld): %.1f GB, first pass %.1f s (%.1f s in the box; sized in %.1f s)%s", W.Z0, W.Z0 + m - 1, m,
                    b / 1e9, now_s() - tf, s1.seconds, tsz, pfc ? "; frames prefetched" : "\n");
             if (pfc) printf(" (%.1f s, waited %.1f s)\n", pf.sec, tw);
-            wend = z + m;
+            wend = z + m, fresh = 1;
+        }
+        if (fresh && overlap && wend < nz) {   /* the next window's first pass, now */
+            fp = (fpjob){.X = &X, .G = &G, .W = R0, .bo = bo};
+            fp.W.Z0 = Z0 + wend, fp.W.nz = (int)super_size(&X, &G, &R0, Z0, wend, nz, slab, wgb, qn);
+            fp.b = rctx_qwin_plan(&X, &G, &fp.W, qn, 1);
+            fp.bo.qout = qn, fp.bo.qin = nullptr, fp.bo.fc = nullptr;
+            if (!pthread_create(&fp.th, nullptr, fprun, &fp)) fp.on = 1;
+            else printf("vol: next window's first pass not started (no thread)\n");
+        }
+        if (fresh) {
             if (prefetch && wend < nz) {   /* the next window's frames, decoded while this one's slabs run */
                 pf.X = &X, pf.G = &G, pf.W = R0;
                 pf.W.Z0 = Z0 + wend, pf.W.nz = (int)super_size(&X, &G, &R0, Z0, wend, nz, slab, wgb, qs);   /* (qs: sizing only, not qw's live plan) */
@@ -281,10 +490,7 @@ static int cmd_vol(int argc, char **argv)
         }
         fbp_roi R = R0;
         R.Z0 = Z0 + z, R.nz = (int)(nz - z < slab ? nz - z : slab);
-        if (pz0 >= 0 && (z != pz1 || z / CZ != pz0 / CZ)) {
-            if ((rc = wstart(&wj, Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum))) break;
-            u = ubuf[ucur ^= 1];
-        }
+        if (pz0 >= 0 && (z != pz1 || z / CZ != pz0 / CZ) && (rc = st_block(&S, &pz0, &pz1))) break;
         rbox_stat st;
         if ((rc = rctx_box(&X, &G, &R, &bo, v, &st))) break;
         if (!Z) {   /* the first slab: the window, then the array */
@@ -300,34 +506,34 @@ static int cmd_vol(int argc, char **argv)
             /* always blosc-zstd: nothing new is written raw (--blosc 0 is refused) */
             if (!opt_i(&o, "blosc", 1)) { fprintf(stderr, "vol: --blosc 0 (raw chunks) is no longer written\n"), rc = 1; break; }
             if (!(Z = zarr_create(out, 0, shape, chunk, 1, X.A.p[0].pix_um * dx, a))) { rc = 1; break; }
+            S.Z = Z;
             printf("vol: window %.5g .. %.5g 1/cm\n", lo, hi);
         }
         const size_t nv = (size_t)R.nz * plane;
         const float s = (float)(255 / (hi - lo)), l = (float)lo;
-        uint8_t *ub = u + (size_t)(z % CZ) * plane;
+        uint8_t *ub = st_slot(&S);
         for (size_t i = 0; i < nv; i++) {
             const float q = (v[i] - l) * s + 0.5f;
             ub[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
         }
+        if ((rc = st_post(&S, z, R.nz))) break;
         if (pz0 < 0) pz0 = z;
         pz1 = z + R.nz;
         obs_add(&sum, &st.o);
-        if (pz1 % CZ == 0 || pz1 >= nz) {
-            if ((rc = wstart(&wj, Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum))) break;
-            u = ubuf[ucur ^= 1];
-        }
+        if ((pz1 % CZ == 0 || pz1 >= nz) && (rc = st_block(&S, &pz0, &pz1))) break;
         done++;
         printf("vol: slab %ld (%d slices) in %.1f s (decode %.0f thread s); %.1f min so far\n", z, R.nz, st.seconds, st.decode_s, (now_s() - t0) / 60);
         fflush(stdout);
     }
     if (pf.on) pthread_join(pf.th, nullptr), rctx_fcache_free(pf.fc);
-    rc |= wjoin(&wj, &sum);
-    if (Z && pz0 >= 0) rc |= flush_slices(Z, list, u, bny, bnx, CZ, slab, &pz0, &pz1, &sum);
+    if (fp.on) pthread_join(fp.th, nullptr);
+    if (Z && pz0 >= 0) rc |= st_block(&S, &pz0, &pz1);
+    rc |= st_close(&S, &sum);
     if (Z) zarr_close(Z);
     rctx_fcache_free(fc);
-    rctx_qwin_free(qw), rctx_qwin_free(qs);
+    rctx_qwin_free(qw), rctx_qwin_free(qs), rctx_qwin_free(qn);
     obs_report(&sum, "vol");
-    free(v), free(ubuf[0]), free(ubuf[1]), fbp_free(&G), rctx_free(&X);
+    free(v), fbp_free(&G), rctx_free(&X);
     return rc != 0;
 }
 RECON_CMD(vol, cmd_vol, "a volume as an 8-bit zarr, slab by slab on the device: vol --scroll DIR --calib FILE --out DIR.zarr [--z0 --nz --dx --slab --lo --hi --minutes]");

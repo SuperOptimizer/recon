@@ -588,11 +588,42 @@ struct qwin {
     size_t *off;        /* per frame: its rows' first float in mem, SIZE_MAX: none */
     int *r0, *nr;
     int pinned;         /* mem from gpipe_host (DMA both ways), else malloc (copies through pinned buffers) */
+    int half;           /* rows held as IEEE half floats (2 bytes, not 4: twice the window in the same RAM); RECON_QWIN_F32=1: floats */
     double pz0;         /* the range last planned (Z0, nz): a second plan of it only sizes the memory */
     int pnz;
     _Atomic int64_t frames;
 };
-qwin *rctx_qwin_new(void) { return xcalloc(1, sizeof(qwin)); }
+qwin *rctx_qwin_new(void)
+{
+    qwin *q = xcalloc(1, sizeof(qwin));
+    q->half = getenv("RECON_QWIN_F32") == nullptr;
+    return q;
+}
+static size_t qwin_es(const qwin *q) { return q->half ? 2 : 4; }
+/* float -> IEEE half, round to nearest even (as gpipe's f2h; for rows that come through the sink) */
+static uint16_t f2h_host(float f)
+{
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    const uint32_t s = (x >> 16) & 0x8000u, E = (x >> 23) & 0xffu;
+    uint32_t m = x & 0x7fffffu;
+    if (E == 0xffu) return (uint16_t)(s | 0x7c00u | (m ? 0x200u : 0));
+    const int e = (int)E - 112;
+    if (e >= 31) return (uint16_t)(s | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)s;
+        m |= 0x800000u;
+        const int sh = 14 - e;
+        uint32_t h = m >> sh;
+        const uint32_t r = m & ((1u << sh) - 1), hf = 1u << (sh - 1);
+        if (r > hf || (r == hf && (h & 1))) h++;
+        return (uint16_t)(s | h);
+    }
+    uint32_t h = ((uint32_t)e << 10) | (m >> 13);
+    const uint32_t r = m & 0x1fffu;
+    if (r > 0x1000u || (r == 0x1000u && (h & 1))) h++;
+    return (uint16_t)(s | h);
+}
 void rctx_qwin_free(qwin *q)
 {
     if (!q) return;
@@ -625,10 +656,11 @@ sized:
         if (q->pinned) gpipe_host_free(q->mem);
         else free(q->mem);
         q->cap = q->used + q->used / 16;
-        q->pinned = getenv("RECON_QWIN_PAGEABLE") == nullptr && (q->mem = gpipe_host(q->cap)) != nullptr;
-        if (!q->pinned) q->mem = xmalloc(sizeof(float) * q->cap);
+        const size_t fl = (q->cap * qwin_es(q) + 3) / 4;   /* (the allocators count floats) */
+        q->pinned = getenv("RECON_QWIN_PAGEABLE") == nullptr && (q->mem = gpipe_host(fl)) != nullptr;
+        if (!q->pinned) q->mem = xmalloc(sizeof(float) * fl);
     }
-    return 4.0 * (double)q->used;
+    return (double)qwin_es(q) * (double)q->used;
 }
 /* gpipe's mode-5 sink: frame k's band of filtered rows [r0, r0 + nr) -> its rows in the window */
 static void qwin_sink(void *u, int k, int r0, int nr, const float *rows)
@@ -639,7 +671,13 @@ static void qwin_sink(void *u, int k, int r0, int nr, const float *rows)
         fprintf(stderr, "recon: frame %d: filtered rows [%d, %d) lack [%d, %d)\n", k, r0, r0 + nr, q->r0[k], q->r0[k] + q->nr[k]);
         return;
     }
-    memcpy(q->mem + q->off[k], rows + (size_t)(q->r0[k] - r0) * q->Wo, sizeof(float) * (size_t)q->nr[k] * q->Wo);
+    const float *src = rows + (size_t)(q->r0[k] - r0) * q->Wo;
+    const size_t n = (size_t)q->nr[k] * q->Wo;
+    if (q->half) {
+        uint16_t *d = (uint16_t *)q->mem + q->off[k];
+        for (size_t i = 0; i < n; i++) d[i] = f2h_host(src[i]);
+    } else
+        memcpy(q->mem + q->off[k], src, sizeof(float) * n);
     q->frames++;
 }
 
@@ -649,7 +687,7 @@ static float *qwin_dest(void *u, int k, int *r0, int *nr)
     if (k < 0 || k >= q->nf || q->off[k] == SIZE_MAX) return nullptr;
     *r0 = q->r0[k], *nr = q->nr[k];
     q->frames++;
-    return q->mem + q->off[k];
+    return (float *)((char *)q->mem + q->off[k] * qwin_es(q));
 }
 
 static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st);
@@ -721,7 +759,10 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
             if (J.gprep) pin_pool(T, (size_t)P->H * (P->np * P->W > P->Wst ? P->np * P->W : P->Wst));
         }
         if (rc) {
-        } else if (bo->qout && bo->qout->pinned) gpipe_dest(J.gpu, qwin_dest, bo->qout);
+        } else if (bo->qout && bo->qout->pinned) {
+            gpipe_dest(J.gpu, qwin_dest, bo->qout);
+            rc = gpipe_qhalf(J.gpu, bo->qout->half);
+        }
         else if (bo->qout) gpipe_sink(J.gpu, qwin_sink, bo->qout);
         else pin_pool(T, (size_t)P->H * P->Wst);
         J.acc[0] = vol;
@@ -735,6 +776,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
     if (!rc) {
         if (bo->qin) {   /* the second pass: the window's filtered rows, frames in index order */
             const qwin *q = bo->qin;
+            rc = gpipe_qhalf(J.gpu, q->half);
             for (int64_t k = 0; k < nf && !rc; k++) {
                 if (!need[k]) continue;
                 int r0, r1;
@@ -745,7 +787,8 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
                     rc = 1;
                     break;
                 }
-                rc = gpipe_feed(J.gpu, q->mem + q->off[k] + (size_t)(r0 - q->r0[k]) * q->Wo, r0, r1 - r0, (int)k, q->pinned);
+                rc = gpipe_feed(J.gpu, (const float *)((const char *)q->mem + (q->off[k] + (size_t)(r0 - q->r0[k]) * q->Wo) * qwin_es(q)), r0, r1 - r0, (int)k,
+                                q->pinned);
                 J.done_frames++;
             }
         } else

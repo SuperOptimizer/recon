@@ -137,6 +137,18 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   their own threads while this window's slabs run on the device (when they fit in the RAM then available less 16 GB), and the next
   first pass reads them instead of decoding. Two windows over 128 slices of PHerc0306B (`--window 50`: 80 + 48 slices): the second
   first pass 40.6 -> 17.0 s (its decode, 31.4 s, done during the slabs); output identical
+- `vol` stages its u8 slices on disk, not in RAM: a 128-deep chunk block can only be written once its 128 slices exist, and holding
+  them (twice: one block written while the next fills) took 2 x 10 GB on full slices. Each slab's rows are cut into bands of 128 and
+  zstd-1 compressed into files of their own (`--stage DIR`, default `OUT.stage`, removed when empty at the end); once a block is
+  complete a second thread reads it back band by band and writes the band's chunks, then deletes the files. RAM: two slab buffers
+  (2.5 GB). Output identical (128 x 1024^2, slabs of 16 and 24)
+- the window's filtered rows are held as IEEE half floats (converted on the device, half the bytes each way; `RECON_QWIN_F32=1`:
+  floats): twice the window in the same RAM, so fewer windows and fewer Paganin margin rows decoded. 128 x 1024^2: 0.20 % of u8
+  voxels differ by 1 from the float window (0.05 % of that from the larger window alone), none by more. PHerc0306B, 128 full
+  slices under a 40 GB memory limit, the same loaded host: windows 4 x 32 -> 2 x 64 slices, frames decoded 180.6 k -> 151.0 k,
+  run 108.8 -> 81.9 s (~2.8 h a full volume at that rate)
+- `vol --overlap 1` (off by default): the next window's first pass on its own thread while this window's slabs run. Both queue on
+  the device's default stream, so the first pass's calls wait behind the backprojection: 172 s against 137 s without it
 - flat field, destriping, beam normalisation and stitching run on the device when the parts have no shear or row offset and the
   glare correction is off (`RECON_GPU_PREP=0`: on the host): the raw parts are uploaded from pinned buffers and the stitched rows
   go straight to phase retrieval. 32 x 1024^2 box of PHerc0306B: host prep 139 thread s -> 7, first pass 15.1 -> 10.7 s, upload

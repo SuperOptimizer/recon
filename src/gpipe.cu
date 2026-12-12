@@ -58,6 +58,9 @@ struct gpipe {
     int pend_n[GP_RING], pend_k[GP_RING][2], pend_r0[GP_RING], pend_nr[GP_RING];
     /* gpipe_feed: filtered rows from the host, staged in two pinned sets (h_qs, as h_par) */
     float *h_qs[2];
+    /* gpipe_qhalf: the filtered rows cross to and from the host as IEEE half floats (d_qh: their device side, slot by slot as d_q) */
+    int qhalf;
+    unsigned short *d_qh;
     double feed_s;
     /* flat field, stripes, beam normalisation and stitching on the device (gpipe_prep_init; gpipe_parts) */
     const prep *P;
@@ -184,6 +187,45 @@ __global__ void split_k(const float2 *__restrict__ z, int nr, int N, int Wo, flo
     const float2 v = z[(long)r * N + j];
     qa[t] = v.x;
     if (qb) qb[t] = v.y;
+}
+/* IEEE half <-> float, round to nearest even (subnormals kept; no cuda_fp16.h) */
+__device__ __forceinline__ unsigned short f2h(float f)
+{
+    const unsigned x = __float_as_uint(f), s = (x >> 16) & 0x8000u, E = (x >> 23) & 0xffu;
+    unsigned m = x & 0x7fffffu;
+    if (E == 0xffu) return (unsigned short)(s | 0x7c00u | (m ? 0x200u : 0));
+    const int e = (int)E - 112;   /* the half's biased exponent */
+    if (e >= 31) return (unsigned short)(s | 0x7c00u);
+    if (e <= 0) {
+        if (e < -10) return (unsigned short)s;
+        m |= 0x800000u;
+        const int sh = 14 - e;
+        unsigned h = m >> sh;
+        const unsigned r = m & ((1u << sh) - 1), hf = 1u << (sh - 1);
+        if (r > hf || (r == hf && (h & 1))) h++;
+        return (unsigned short)(s | h);
+    }
+    unsigned h = ((unsigned)e << 10) | (m >> 13);
+    const unsigned r = m & 0x1fffu;
+    if (r > 0x1000u || (r == 0x1000u && (h & 1))) h++;   /* (a carry rounds up into the exponent, to infinity at the top) */
+    return (unsigned short)(s | h);
+}
+__device__ __forceinline__ float h2f(unsigned short h)
+{
+    const unsigned s = (unsigned)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+    if (!e) return (s ? -1.0f : 1.0f) * (float)m * 5.9604644775390625e-8f;
+    if (e == 31) return __uint_as_float(s | 0x7f800000u | (m << 13));
+    return __uint_as_float(s | ((e + 112) << 23) | (m << 13));
+}
+__global__ void f2h_k(const float *__restrict__ a, unsigned short *__restrict__ b, long n)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n) b[t] = f2h(a[t]);
+}
+__global__ void h2f_k(const unsigned short *__restrict__ a, float *__restrict__ b, long n)
+{
+    const long t = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n) b[t] = h2f(a[t]);
 }
 /* thread per voxel: the batch's frames, each a band of filtered rows; par (per frame and slice): weight, first row in the band, the
    fraction toward the next; ang: U at (0, 0) and per ix, per iy */
@@ -751,7 +793,11 @@ static int frames(gpipe *g, const float *a, const float *b, const double *wa, co
             static int nod2h = -1;   /* RECON_QWIN_NOD2H=1: no copies down (timing diagnosis only: the window stays empty) */
             if (nod2h < 0) nod2h = getenv("RECON_QWIN_NOD2H") != nullptr;
             if (nod2h) {
-            } else if (g->dest)   /* each frame's own rows, device to pinned destination: no host copy */
+            } else if (g->dest) {   /* each frame's own rows, device to pinned destination: no host copy */
+                if (g->qhalf) {   /* (halves: converted on the device, half the bytes down) */
+                    f2h_k<<<nb((long)nr * G->Wo), 256>>>(g->d_q + (size_t)fa * g->slot, g->d_qh + (size_t)fa * g->slot, (long)nr * G->Wo);
+                    if (fb >= 0) f2h_k<<<nb((long)nr * G->Wo), 256>>>(g->d_q + (size_t)fb * g->slot, g->d_qh + (size_t)fb * g->slot, (long)nr * G->Wo);
+                }
                 for (int i = 0; i < (fb >= 0 ? 2 : 1); i++) {
                     int q0, qn;
                     float *d = g->dest(g->sinku, i ? kb : ka, &q0, &qn);
@@ -761,10 +807,11 @@ static int frames(gpipe *g, const float *a, const float *b, const double *wa, co
                         bad = 1;
                         continue;
                     }
-                    cudaMemcpyAsync(d, g->d_q + (size_t)(i ? fb : fa) * g->slot + (size_t)(q0 - r0) * G->Wo, sizeof(float) * (size_t)qn * G->Wo,
-                                    cudaMemcpyDeviceToHost, 0);
+                    const size_t o = (size_t)(i ? fb : fa) * g->slot + (size_t)(q0 - r0) * G->Wo;
+                    if (g->qhalf) cudaMemcpyAsync(d, g->d_qh + o, sizeof(unsigned short) * (size_t)qn * G->Wo, cudaMemcpyDeviceToHost, 0);
+                    else cudaMemcpyAsync(d, g->d_q + o, sizeof(float) * (size_t)qn * G->Wo, cudaMemcpyDeviceToHost, 0);
                 }
-            else {
+            } else {
                 cudaMemcpyAsync(g->h_stage[s], g->d_q + (size_t)fa * g->slot, rb, cudaMemcpyDeviceToHost, 0);
                 if (fb >= 0) cudaMemcpyAsync(g->h_stage[s] + (size_t)nr * G->Wo, g->d_q + (size_t)fb * g->slot, rb, cudaMemcpyDeviceToHost, 0);
                 g->pend_n[s] = fb >= 0 ? 2 : 1, g->pend_k[s][0] = ka, g->pend_k[s][1] = kb, g->pend_r0[s] = r0, g->pend_nr[s] = nr;
@@ -848,6 +895,11 @@ int gpipe_prep_init(gpipe *g, const prep *P, const float *const *stripe, int nor
 
 void gpipe_sink(gpipe *g, void (*fn)(void *u, int k, int r0, int nr, const float *rows), void *u) { g->sink = fn, g->sinku = u; }
 void gpipe_dest(gpipe *g, float *(*fn)(void *u, int k, int *r0, int *nr), void *u) { g->dest = fn, g->sinku = u; }
+int gpipe_qhalf(gpipe *g, int on)
+{
+    g->qhalf = on;
+    return on && !g->d_qh && ck(cudaMalloc((void **)&g->d_qh, sizeof(unsigned short) * g->slot * g->cap), "half rows");
+}
 
 int gpipe_drain(gpipe *g)
 {
@@ -873,10 +925,14 @@ int gpipe_feed(gpipe *g, const float *rows, int r0, int nr, int k, int pinned)
         const float *src = rows;
         if (!pinned) {   /* through a pinned set */
             float *hs = g->h_qs[g->hset] + (size_t)g->n * g->slot;
-            memcpy(hs, rows, sizeof(float) * n);
+            memcpy(hs, rows, (g->qhalf ? sizeof(unsigned short) : sizeof(float)) * n);
             src = hs;
         }
-        bad = ck(cudaMemcpyAsync(g->d_q + (size_t)g->n * g->slot, src, sizeof(float) * n, cudaMemcpyHostToDevice, 0), "feed");
+        if (g->qhalf) {   /* halves up, floats on the device */
+            bad = ck(cudaMemcpyAsync(g->d_qh + (size_t)g->n * g->slot, src, sizeof(unsigned short) * n, cudaMemcpyHostToDevice, 0), "feed");
+            h2f_k<<<nb((long)n), 256>>>(g->d_qh + (size_t)g->n * g->slot, g->d_q + (size_t)g->n * g->slot, (long)n);
+        } else
+            bad = ck(cudaMemcpyAsync(g->d_q + (size_t)g->n * g->slot, src, sizeof(float) * n, cudaMemcpyHostToDevice, 0), "feed");
         queue(g, g->n, k, r0, nr);
         g->n++;
     }
@@ -1040,7 +1096,7 @@ void gpipe_free(gpipe *g)
     for (int r = 0; r < GP_RING; r++) cudaFreeHost(g->h_stage[r]);
     for (int p = 0; p < ACQ_MAXPART; p++) cudaFree(g->d_dark[p]), cudaFree(g->d_f0[p]), cudaFree(g->d_f1[p]), cudaFree(g->d_stripe[p]);
     cudaFree(g->rawb[0]), cudaFree(g->rawb[1]), cudaFree(g->d_sw), cudaFree(g->d_si);
-    cudaFreeHost(g->h_qs[0]), cudaFreeHost(g->h_qs[1]);
+    cudaFreeHost(g->h_qs[0]), cudaFreeHost(g->h_qs[1]), cudaFree(g->d_qh);
     for (int r = 0; r < GP_RING; r++)
         for (int i = 0; i < 6; i++) cudaEventDestroy(g->ev[r][i]);
     for (int i = 0; i < 2; i++) cudaEventDestroy(g->evfree[i]), cudaEventDestroy(g->evh[i]);

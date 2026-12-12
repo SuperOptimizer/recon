@@ -167,7 +167,11 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   measured 0.25 s a slice (0.37, then 0.31 before): the decimation's staging of the group's rows into shared memory is a warp per
   row (it had been an element per thread with a division each, as costly in instructions as half the sums), 224.6 -> 168.1 ms a
   slice at 8847^2, bit-identical (`RECON_HBP_DBG`: 1 no staging, 2 no sums, 4 no writes, 8 the previous staging; diagnostics); the tile
-  stage's floor as u + 2^23 rounded down (u >= 0 there): tiles 79.6 -> 75.6 ms, bit-identical. `tools/ncu/csbuild.sh` builds a glibc,
+  stage's floor as u + 2^23 rounded down (u >= 0 there): tiles 79.6 -> 75.6 ms, bit-identical; the tile stage with the tile size a
+  template constant (tile_t: its accumulators had been indexed at run time and lived in local memory, 54 % of its L1 sectors):
+  tiles 76.5 -> 68.7 ms a slice, bit-identical (`RECON_HBP_TILEK=1`: tile_k). The decimation (170 ms a slice) is next: ncu shows
+  shared loads at 2.1-way bank conflicts (a warp spans ~3 tiles' runs of staged columns); padding each tile's threads to whole warps
+  removes them but idles lanes and is slower at every pair width (pairs 4: 181 -> 338 ms). `tools/ncu/csbuild.sh` builds a glibc,
   dynamically linked recon that Nsight Compute can instrument (`tools/ncu/ncu.sh` runs it on chosen kernels); recon itself stays static
 - projections over a slow network share: `RECON_UPC_CACHE=DIR` keeps a least-recently-used copy of the compressed containers there
   (`RECON_UPC_CACHE_GB`, default 120), so repeat runs over one region read a local disk

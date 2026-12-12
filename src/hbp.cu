@@ -324,6 +324,70 @@ __global__ void tile_k(hbp_geo g, int T, int PG, int L, float os, int ntx, int t
         }
 }
 
+/* tile_k with the tile size a template constant: its accumulators then stay in registers (tile_k indexes them at run time, so they
+   lived in local memory: ncu at 8847^2, P 13000, tile 32: 54 % of its L1 sectors). The same operations in the same order: the
+   output is bit-identical */
+template <int T>
+__global__ void tile_t(hbp_geo g, int PG, int L, float os, int ntx, int t0, const float *__restrict__ dec, const float2 *__restrict__ gcs, float *__restrict__ out, int fast)
+{
+    constexpr int NCX = (T + 31) / 32, ROWS = (T + 7) / 8;
+    __shared__ float sh[HB_A * HB_LMAX];
+    __shared__ float2 sc[HB_A];
+    const int lt = blockIdx.x, tile = t0 + lt, tx = tile % ntx, ty = tile / ntx;
+    const int lx = threadIdx.x, ly = threadIdx.y, nt = blockDim.x * blockDim.y, tid = ly * blockDim.x + lx;
+    float acc[NCX * ROWS];
+#pragma unroll
+    for (int k = 0; k < NCX * ROWS; k++) acc[k] = 0;
+    const float h = 0.5f * (L - 1);
+    for (int a0 = 0; a0 < PG; a0 += HB_A) {
+        const int na = min(HB_A, PG - a0);
+        __syncthreads();
+        for (int i = tid; i < na * L; i += nt) sh[i] = dec[((size_t)lt * PG + a0) * L + i];
+        if (tid < na) sc[tid] = gcs[a0 + tid];
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < NCX; c++) {
+            const int cxi = lx + 32 * c;
+            if (cxi >= T) break;
+            const float ox = (cxi - 0.5f * (T - 1)) * g.dx * os;
+#pragma unroll
+            for (int k = 0; k < ROWS; k++) {
+                const int cyi = ly + 8 * k;
+                if (cyi >= T) break;
+                const float oy = (cyi - 0.5f * (T - 1)) * g.dx * os;
+                float s = 0;
+                if (fast)
+                    for (int a = 0; a < na; a++) {
+                        const float u = h + ox * sc[a].x + oy * sc[a].y;
+                        float tt;
+                        const int i = ffloor0(u, &tt);
+                        const float *r = sh + a * L;
+                        s += r[i] + tt * (r[i + 1] - r[i]);
+                    }
+                else
+                    for (int a = 0; a < na; a++) {
+                        const float u = h + ox * sc[a].x + oy * sc[a].y;
+                        const int i = (int)u;
+                        const float tt = u - i, *r = sh + a * L;
+                        if (g.interp && i >= 1 && i + 2 < L) s += keys(r[i - 1], r[i], r[i + 1], r[i + 2], tt);
+                        else s += r[i] + tt * (r[i + 1] - r[i]);
+                    }
+                acc[c * ROWS + k] += s;
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NCX; c++) {
+        const int cxi = lx + 32 * c;
+        if (cxi >= T) break;
+#pragma unroll
+        for (int k = 0; k < ROWS; k++) {
+            const int cyi = ly + 8 * k, ix = tx * T + cxi, iy = ty * T + cyi;
+            if (cyi < T && ix < g.nx && iy < g.ny) out[(size_t)iy * g.nx + ix] += acc[c * ROWS + k];
+        }
+    }
+}
+
 hbp *hbp_new(const hbp_geo *g, const double *th, const double *u0, int T, double err, double os)
 {
     if (T < 8 || T > 64 || (T > 32 && T % 32) || g->P < 2) return fprintf(stderr, "hbp: tile %d unsupported (8..32, or 64)\n", T), nullptr;
@@ -421,7 +485,13 @@ void hbp_run(hbp *h, const float *sino, float *out)
             decim_k<<<g1, b1>>>(h->g, h->T, h->D, h->PG, h->L, h->os, h->ntx, t0, sino, (const float4 *)h->d_cs, h->d_dec);
         if (hbp_timing) cudaEventRecord(e[1]);
         const dim3 b2 = {32, 8, 1}, g2 = {(unsigned)n, 1, 1};
-        tile_k<<<g2, b2>>>(h->g, h->T, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, (const float2 *)h->d_gcs, out, h->fast && !h->g.interp);
+        const int fst = h->fast && !h->g.interp;
+        static int tk = -1;   /* RECON_HBP_TILEK=1: the run-time-indexed tile_k (A/B) */
+        if (tk < 0) tk = getenv("RECON_HBP_TILEK") != nullptr;
+        if (!tk && h->T == 32) tile_t<32><<<g2, b2>>>(h->g, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, (const float2 *)h->d_gcs, out, fst);
+        else if (!tk && h->T == 16) tile_t<16><<<g2, b2>>>(h->g, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, (const float2 *)h->d_gcs, out, fst);
+        else if (!tk && h->T == 64) tile_t<64><<<g2, b2>>>(h->g, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, (const float2 *)h->d_gcs, out, fst);
+        else tile_k<<<g2, b2>>>(h->g, h->T, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, (const float2 *)h->d_gcs, out, fst);
         if (hbp_timing) {
             float a, b;
             cudaEventRecord(e[2]), cudaEventSynchronize(e[2]);

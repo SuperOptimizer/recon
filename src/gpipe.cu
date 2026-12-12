@@ -575,12 +575,13 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         }
         const size_t ns = (size_t)R->nz * nbin * g->Wsn;
         const hbp_geo hg = {.P = nbin, .Wo = g->Wsn, .u0 = 0, .x0 = (float)R->x0, .y0 = (float)R->y0, .dx = (float)R->dx, .nx = R->nx, .ny = R->ny, .interp = G->interp};
-        /* tile 32, error 0.2 px, windows sampled twice per column: hbpcmp on the disc phantom (P 13000) gives the direct sum's error in
-           flat regions and +4 % on rims at 6.7x its speed (2026-12-02) */
+        /* tile 64 (RECON_HBP_T=32: the more accurate tile), error 0.2 px, windows sampled twice per column. Tile 32 on the disc phantom
+           (P 13000) gave the direct sum's error in flat regions and +4 % on rims at 6.7x its speed (2026-12-02); tile 64 is 14 % faster
+           again at u8 rms error 0.94 against the direct sum instead of 0.89 (speed first; the quality pass revisits it) */
         bad = ck(cudaMalloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
               ck(cudaMalloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
               ck(cudaMalloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(cudaMalloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
-              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, getenv("RECON_HBP_T") ? atoi(getenv("RECON_HBP_T")) : 32, G->hbp_err > 0 ? G->hbp_err : 0.2, G->hbp_os > 0 ? G->hbp_os : 2)));
+              (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, getenv("RECON_HBP_T") ? atoi(getenv("RECON_HBP_T")) : 64, G->hbp_err > 0 ? G->hbp_err : 0.2, G->hbp_os > 0 ? G->hbp_os : 2)));
         if (mode == 3 && !bad) {   /* unit weights in place of the half-acquisition ones: rows go to the sinograms unfiltered */
             float *one = (float *)xmalloc(sizeof(float) * G->W);
             for (int u = 0; u < G->W; u++) one[u] = 1;

@@ -2,6 +2,7 @@
 #include "fbp.h"
 #include "fft.h"
 #include "recon.h"
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 #include <math.h>
 #include <stdio.h>
@@ -407,6 +408,84 @@ __global__ void tile_t(hbp_geo g, int PG, int L, float os, int ntx, int t0, cons
     }
 }
 
+/* tile_t2 with the slice pair packed as half2 (the default for pairs; RECON_HBP_HALF=0: tile_t2): the two slices' group rows staged as one half2 a sample (one shared
+   read for both), interpolated and summed over a chunk of HB_A groups with packed half arithmetic (HFMA2), each chunk's sum added to
+   float accumulators. Linear interpolation only (no --interp). Rounding: a half per staged sample and per chunk sum */
+/* each chunk's staged samples are scaled by a power of two (exact) that puts its largest at 2^11, so a chunk's sum of HB_A stays below
+   half's range and its small samples stay normal (a group row's samples are ~1e-4 on PHerc0306B: unscaled, half's subnormals and its
+   6e-5 normal minimum cost a 6 % bias; a fixed 4096 overflowed on the test phantom's larger values) */
+template <int T>
+__global__ void tile_th2(hbp_geo g, int PG, int L, float os, int ntx, int t0, const float *__restrict__ dec0, const float *__restrict__ dec1,
+                         const float2 *__restrict__ gcs, float *__restrict__ out0, float *__restrict__ out1)
+{
+    constexpr int NCX = (T + 31) / 32, ROWS = (T + 7) / 8;
+    extern __shared__ __half2 shh[];
+    __shared__ float2 sc[HB_A];
+    const int lt = blockIdx.x, tile = t0 + lt, tx = tile % ntx, ty = tile / ntx;
+    const int lx = threadIdx.x, ly = threadIdx.y, nt = blockDim.x * blockDim.y, tid = ly * blockDim.x + lx;
+    float acc0[NCX * ROWS], acc1[NCX * ROWS];
+#pragma unroll
+    for (int k = 0; k < NCX * ROWS; k++) acc0[k] = acc1[k] = 0;
+    const float h = 0.5f * (L - 1);
+    __shared__ int smax;
+    for (int a0 = 0; a0 < PG; a0 += HB_A) {
+        const int na = min(HB_A, PG - a0);
+        __syncthreads();
+        if (tid == 0) smax = 0;
+        __syncthreads();
+        float m = 0;
+        for (int i = tid; i < na * L; i += nt) {
+            const size_t o = ((size_t)lt * PG + a0) * L + i;
+            m = fmaxf(m, fmaxf(fabsf(dec0[o]), fabsf(dec1[o])));
+        }
+        for (int s = 16; s > 0; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+        if ((tid & 31) == 0) atomicMax(&smax, __float_as_int(m));
+        __syncthreads();
+        const float mx = __int_as_float(smax), sc2 = mx > 0.0f ? exp2f(floorf(log2f(2048.0f / mx))) : 1.0f, inv = 1.0f / sc2;
+        for (int i = tid; i < na * L; i += nt) {
+            const size_t o = ((size_t)lt * PG + a0) * L + i;
+            shh[i] = __floats2half2_rn(sc2 * dec0[o], sc2 * dec1[o]);
+        }
+        if (tid < na) sc[tid] = gcs[a0 + tid];
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < NCX; c++) {
+            const int cxi = lx + 32 * c;
+            if (cxi >= T) break;
+            const float ox = (cxi - 0.5f * (T - 1)) * g.dx * os;
+#pragma unroll
+            for (int k = 0; k < ROWS; k++) {
+                const int cyi = ly + 8 * k;
+                if (cyi >= T) break;
+                const float oy = (cyi - 0.5f * (T - 1)) * g.dx * os;
+                __half2 s = __float2half2_rn(0.0f);
+                for (int a = 0; a < na; a++) {
+                    const float u = h + ox * sc[a].x + oy * sc[a].y;
+                    float tt;
+                    const int i = ffloor0(u, &tt);
+                    const __half2 *rr = shh + a * L, va = rr[i], vb = rr[i + 1];
+                    s = __hadd2(s, __hfma2(__float2half2_rn(tt), __hsub2(vb, va), va));
+                }
+                const float2 f = __half22float2(s);
+                acc0[c * ROWS + k] += f.x * inv, acc1[c * ROWS + k] += f.y * inv;
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NCX; c++) {
+        const int cxi = lx + 32 * c;
+        if (cxi >= T) break;
+#pragma unroll
+        for (int k = 0; k < ROWS; k++) {
+            const int cyi = ly + 8 * k, ix = tx * T + cxi, iy = ty * T + cyi;
+            if (cyi < T && ix < g.nx && iy < g.ny) {
+                const size_t o = (size_t)iy * g.nx + ix;
+                out0[o] += acc0[c * ROWS + k], out1[o] += acc1[c * ROWS + k];
+            }
+        }
+    }
+}
+
 /* tile_t on two slices at once: each (voxel, group)'s position, floor and weight serve both slices' group rows (dec0, dec1); the
    same sums in the same order per slice, so each slice is bit-identical to tile_t's. Shared: both slices' rows (2 HB_A L floats) */
 template <int T>
@@ -631,6 +710,17 @@ void hbp_run2(hbp *h, const float *sino0, const float *sino1, float *out0, float
         const int n = nt - t0 < h->chunk ? nt - t0 : h->chunk;
         decim(h, t0, n, sino0, h->d_dec), decim(h, t0, n, sino1, h->d_dec2);
         const dim3 b2 = {32, 8, 1}, g2 = {(unsigned)n, 1, 1};
+        static int hh = -1;
+        if (hh < 0) {
+            hh = !getenv("RECON_HBP_HALF") || atoi(getenv("RECON_HBP_HALF")) > 0;   /* the default; RECON_HBP_HALF=0: float pairs, bit-identical to two hbp_run */
+        }
+        if (hh && sizeof(__half2) * HB_A * h->L <= 48 * 1024) {   /* (HB_A L half2 samples: 12 KB at tile 64, within the default limit; asking
+                                                                     for 99 KB beside the static group angles was refused and left a sticky error) */
+            const size_t shh = sizeof(__half2) * HB_A * h->L;
+            if (h->T == 32) tile_th2<32><<<g2, b2, shh>>>(h->g, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, h->d_dec2, (const float2 *)h->d_gcs, out0, out1);
+            else tile_th2<64><<<g2, b2, shh>>>(h->g, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, h->d_dec2, (const float2 *)h->d_gcs, out0, out1);
+            continue;
+        }
         if (h->T == 32) tile_t2<32><<<g2, b2, shm>>>(h->g, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, h->d_dec2, (const float2 *)h->d_gcs, out0, out1, fst);
         else tile_t2<64><<<g2, b2, shm>>>(h->g, h->PG, h->L, h->os, h->ntx, t0, h->d_dec, h->d_dec2, (const float2 *)h->d_gcs, out0, out1, fst);
     }
@@ -738,9 +828,9 @@ static int hbp_compare(int P, int n, double dx, int T, double err, double os, in
                 bad |= ndiff != 0;
                 free(c), free(bb);
             }
-            {   /* two slices at once (hbp_run2) against one at a time: bit for bit; the second slice is the sinogram halved */
+            {   /* two slices at once (hbp_run2) against one at a time: bit for bit; the second slice is the sinogram scaled by 0.7 */
                 float *d_s2, *d_e, *d_f, *s2 = (float *)xmalloc(sizeof(float) * (size_t)P * Wo);
-                for (size_t i = 0; i < (size_t)P * Wo; i++) s2[i] = 0.5f * s[i] + 0.25f;
+                for (size_t i = 0; i < (size_t)P * Wo; i++) s2[i] = 0.7f * s[i];   /* (a scaled copy: a constant offset is no filtered sinogram) */
                 cudaMalloc((void **)&d_s2, sizeof(float) * (size_t)P * Wo), cudaMalloc((void **)&d_e, sizeof(float) * np), cudaMalloc((void **)&d_f, sizeof(float) * np);
                 cudaMemcpy(d_s2, s2, sizeof(float) * (size_t)P * Wo, cudaMemcpyHostToDevice);
                 cudaMemset(d_c, 0, sizeof(float) * np), cudaMemset(d_e, 0, sizeof(float) * np), cudaMemset(d_f, 0, sizeof(float) * np);
@@ -765,8 +855,18 @@ static int hbp_compare(int P, int n, double dx, int T, double err, double os, in
                 hbp_run(h, d_s, d_c);
                 cudaMemcpy(bb, d_c, sizeof(float) * np, cudaMemcpyDeviceToHost);
                 for (size_t i = 0; i < np; i++) nd += (c[i] != bb[i]) + (f[i] != ff[i]);
-                printf("hbp: two slices at once %.1f ms, one at a time %.1f ms (%.2fx); voxels differing: %zu of %zu\n", t1 * 1e3, t2 * 1e3, t2 / t1, nd, 2 * np);
-                bad |= nd != 0;
+                double dm = 0, d2 = 0, r2 = 0;
+                for (size_t i = 0; i < np; i++) {
+                    const double e0 = (double)c[i] - bb[i], e1 = (double)f[i] - ff[i];
+                    dm = fmax(dm, fmax(fabs(e0), fabs(e1))), d2 += e0 * e0 + e1 * e1, r2 += (double)bb[i] * bb[i];
+                }
+                const double rv = sqrt(r2 / np + 1e-30), rel = sqrt(d2 / (2.0 * np)) / rv;
+                const int half = !getenv("RECON_HBP_HALF") || atoi(getenv("RECON_HBP_HALF")) > 0;
+                printf("hbp: two slices at once %.1f ms, one at a time %.1f ms (%.2fx); voxels differing: %zu of %zu, |diff| rms %.2e, max %.2e of the rms voxel%s\n",
+                       t1 * 1e3, t2 * 1e3, t2 / t1, nd, 2 * np, rel, dm / rv, half ? " (half2 pairs)" : "");
+                /* half2: each staged sample and chunk sum rounded to half (phantom: rms 3-4e-4, max 5e-3..3e-2 of the rms voxel; PHerc0306B
+                   boxes: at most 0.28 u8 levels, rms 0.7-0.9 % of the voxel noise) */
+                bad |= half ? !(rel < 2e-3) : nd != 0;
                 cudaMemcpy(d_b, bb, sizeof(float) * np, cudaMemcpyHostToDevice);   /* d_b back to one hbp_run */
                 free(c), free(f), free(bb), free(ff), free(s2), cudaFree(d_s2), cudaFree(d_e), cudaFree(d_f);
             }

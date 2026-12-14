@@ -10,7 +10,7 @@ case $mode in zst) fin=$dst.zst;; *) fin=$dst.pbd;; esac
 [ -s "$fin" ] && { [ $mode != noise ] || [ -s "$(dirname "$(dirname "$dst")")/noise.txt" ]; } && exit 0
 while [ "$(df -Pk "$OUT" | awk 'NR == 2 {print int($4 / 1048576)}')" -lt "${MINFREE_GB:-150}" ]; do sleep 30; done
 mkdir -p "$(dirname "$dst")"
-tmp=$I/tmp/$(echo "$rel" | tr / _)
+tmp=${INGEST_TMP:-$I/tmp}/$(echo "$rel" | tr / _)
 t0=$(date +%s.%N)
 ok=0
 for t in 1 2 3; do

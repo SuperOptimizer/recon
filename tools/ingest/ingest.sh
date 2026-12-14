@@ -5,15 +5,15 @@
 # kept as zstd (X.h5.zst, which acq reads). At most W raw files (0.6 GB each) exist at a time; a rerun skips what is done; workers wait
 # while OUT's file system has less than MINFREE_GB free. Run it beside vol / n2i of the previous scan (CPU and network only, no GPU).
 # usage: ingest.sh PREFIX OUT [W]     PREFIX: the scan's bucket prefix, e.g. PHerc0306B/projections/20250510062844; OUT: the tree root
-#        env: RECON (recon binary), STEP (0.5), MINFREE_GB (150), FILTER (an extended regex: only matching frame files, for tests)
+#        env: RECON (recon binary), STEP (0.5), MINFREE_GB (150), INGEST_TMP (OUT/.ingest/tmp: the raw files; local disk when OUT is a network share), FILTER (an extended regex: only matching frame files, for tests)
 # Output: OUT/<part>/<acquisition>/... (vol --scroll OUT), OUT/<part>/<acquisition>/noise.txt, OUT/.ingest/{keys.tsv,log,summary}.
 set -u
 PREFIX=${1%/}; OUT=${2%/}; W=${3:-12}
 export PREFIX OUT RECON=${RECON:-recon} STEP=${STEP:-0.5} MINFREE_GB=${MINFREE_GB:-150}
 BUCKET=https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com
 HERE=$(cd "$(dirname "$0")" && pwd)
-I=$OUT/.ingest
-mkdir -p $I/tmp || exit 1
+I=$OUT/.ingest; export INGEST_TMP=${INGEST_TMP:-$I/tmp}
+mkdir -p $INGEST_TMP || exit 1
 [ -s $I/keys.tsv ] || python3 -I $HERE/s3list.py "$PREFIX/" $I/keys.tsv || exit 1
 if [ -n "${FILTER:-}" ]; then   # (a part of the scan: the keys matching this extended regex, plus every non-frame file and the first dark / flat files)
   grep -E "$FILTER|/det3_0000\.h5	|^[^	]*/[^/]*_0001\.h5	" $I/keys.tsv > $I/keys.sel || exit 1
@@ -33,7 +33,7 @@ for part in $(ls $OUT); do
   if [ ! -s $nz ]; then   # the part's noise model from its first dark and flat files (the flat fetched raw for it, then dropped)
     fk=$(grep "/$part/$acq/scan$(printf %04d $flat)/det3_0000.h5	" $I/keys.tsv | cut -f1)
     dk=$(grep "/$part/$acq/scan$(printf %04d $dark)/det3_0000.h5	" $I/keys.tsv)
-    ftmp=$I/tmp/noiseflat_$part.h5
+    ftmp=$INGEST_TMP/noiseflat_$part.h5
     curl -s -f -o $ftmp "$BUCKET/$fk" || exit 1
     sh $HERE/ingest1.sh "$(echo "$dk" | cut -f1)" "$(echo "$dk" | cut -f2)" "$(echo "$dk" | cut -f3)" noise $ftmp || exit 1
     rm -f $ftmp

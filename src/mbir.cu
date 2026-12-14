@@ -373,7 +373,7 @@ static void run(void *u, float *d_sino, int nbin, int W, const fbp_geo *G, const
 static int cmd_mbir(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "delta-beta", "usigma", "ucoef", "axis",
-                                        "theta", "norm", "iters", "blur", "betas", "noise", "batch", "rows-per-mm", nullptr};
+                                        "theta", "norm", "iters", "blur", "betas", "noise", "batch", "rows-per-mm", "split", "part", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out PREFIX --z0 Z --nz N --x0 X --y0 Y --nx N --ny N [--iters 30] [--blur W bins] [--betas b1,b2,..]") || !out)

@@ -234,13 +234,16 @@ path's ceiling), so PHerc0306B's 2.5 TB of raw take ~5.2 h and become ~0.8 TB of
 A 3-D U-Net trained per scan to map one half of the projections' reconstruction to the other (`vol --split 2 --part 0|1`: the
 same structure, independent noise and view aliasing), then run once over the finished volume. It lives in nwc
 (`examples/n2i`: train, infer, and `volume`, which reads vol's u8 zarr and writes a u8 zarr of the same shape, window and
-attributes). `tools/n2i/train.sh DIR MODEL [vol options]` makes the halves of 12 boxes and trains (width 16 by default: the
-speed-first model; `N2I_WIDTH=24` the larger one); `tools/n2i/run.sh VOL.zarr [OUT.zarr]` denoises a volume (`N2I_MODEL`, the
+attributes). `tools/n2i/train.sh DIR MODEL [vol options]` makes the halves of 12 boxes and trains (width 24, 30000 steps by default:
+the best measured; `N2I_WIDTH=16 STEPS=15000` the fast one); `tools/n2i/run.sh VOL.zarr [OUT.zarr]` denoises a volume (`N2I_MODEL`, the
 `n2i` binary as `N2I`). Air tiles (input all <= 110 u8 levels) are kept as they were. `--blend B` adds back B of the high band of
 what the net removed (off by default: it lowered split-half S/N).
 Measured on PHerc0306B (`tools/qual`, equal dose, split-half S/N over 3-D shells 0.05-0.40 cyc/px against the plain halves):
 width 16 +30 / +41 / +62 / +136 / +89 % (dense box), +9 / +15 / +29 / +114 / +227 % (outer box), edge width unchanged (1.20 /
-1.30 px); width 24 +37 / +50 / +74 / +175 / +139 % and +12 / +19 / +34 / +137 / +253 %. BM4D at the same dose gets about 60 % of
+1.30 px); width 24 +37 / +50 / +74 / +175 / +139 % and +12 / +19 / +34 / +137 / +253 %; width 32 +42 / +56 / +87 / +172 / +161 % and
++12 / +20 / +39 / +163 / +270 %; trained twice as long (30000 steps), width 16 +42 / +54 / +78 / +170 / +143 % and
++14 / +22 / +40 / +177 / +330 %, width 24 (the default) +48 / +60 / +83 / +200 / +219 % and +16 / +24 / +45 / +195 / +312 %.
+Blend-back 0.25 costs 1-12 % in the low and middle shells (it helps only the top shell of the dense box), so it stays off. BM4D at the same dose gets about 60 % of
 the gain at 1e5 voxels/s; fp8 activations lose 37-42 % of the top shell's S/N and are not used. One pass over the full volume is as
 good as denoising each half (checked on a 4-way split). The FSC against the published volumes falls in the top shells after
 denoising: they were reconstructed from the same projections, so part of their noise is ours. Throughput: 128 full slices in 91 s

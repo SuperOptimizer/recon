@@ -252,6 +252,16 @@ Each judged by eye against the default on the same crops, with split-half checks
   angles over the FBP, no visible difference, about 200x the FBP's time
 - learned blurry-direction sharpening (a filter fitted from split halves): the learned gain stays within 0.96-1.06, so nothing beyond `--theta`
 - `--rot` (resampling rotation correction): its apparent gain was resampling blur
+- flats, normalisation, cupping and the u8 window (`tools/qual`, 2026-12-13; PHerc0306B):
+  start flats only (`--flat-w 0`), end flats only (`--flat-w 1`) and the default time interpolation give the same S/N (within 0.2 %),
+  FSC against the published volume, rings and air artifacts: the flats are static to photon noise. `--norm 0` (no per-frame beam
+  normalisation): S/N and FSC equal; it moves the levels (air -0.0024 -> -0.0005 1/cm, papyrus +0.002) and doubles the slice-to-slice
+  level wander in air (sd over z 0.00004 -> 0.00008 1/cm at r 4100), so `--norm 1` stays. Cupping: on a full slab the papyrus median
+  is 0.103 / 0.104 / 0.107 1/cm at r 0-800 / 800-1600 / 1600-2400 px (+3.5 % from the centre to the outer wraps, which may be real
+  density); no beam-hardening correction. The u8 window -0.08 .. 0.27 1/cm (vol's default picks the 0.05 / 99.95 % points, -0.083 ..
+  0.269 on that slab) clips 0.05 % of voxels at each end, all air noise below and inclusions above 2.5x papyrus (nothing in papyrus or
+  ink's range); its step is 0.22 of the voxel noise, so quantisation adds 0.4 % of the noise variance. A tighter -0.04 .. 0.22 would
+  only take that to 0.22 % while clipping 1 % of air and 0.27 % at the top: the window stays
 - centre and tilt (`tools/qual`, 2026-12-11): the stored axis is the best of -0.5 / 0 / +0.5 px on the dense box (tangential S/N
   -1..-6 % either side); the outer box prefers +0.5 by +0.2..+5.6 % tangentially; today's re-measured offset and axis (+0.79 px) lose
   2-21 % in the top shells. `--tilt` (recon geom: ~7e-4 px per row) is now a phase ramp in the ramp filter, not a linear

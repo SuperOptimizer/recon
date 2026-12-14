@@ -252,6 +252,19 @@ Each judged by eye against the default on the same crops, with split-half checks
   angles over the FBP, no visible difference, about 200x the FBP's time
 - learned blurry-direction sharpening (a filter fitted from split halves): the learned gain stays within 0.96-1.06, so nothing beyond `--theta`
 - `--rot` (resampling rotation correction): its apparent gain was resampling blur
+- ideas from nanorecon and Gureyev et al. 2026 (`tools/qual`, 2026-12-13; 3-D split-half S/N, shells 0.05-0.40; edge width; FSC
+  against both published volumes, the 2025 one and the 2026-12-02 vctomo one): Keys interpolation in the backprojection (`--interp 1`):
+  sharper (edge 1.18 -> 1.14 / 1.29 -> 1.23 px) and noisier (+10-12 %), S/N +0.4..+2 % on the dense box but -0.6..-13 % on the outer
+  one, FSC top shell +0.01-0.02. Finer angular bins (`--fine 1`, close to backprojecting each exposure at its own angle): S/N +3..+10 %
+  in the top two shells, +0..+2 % below, noise -4..-5 %, edges +0.01-0.03 px, FSC within 0.01; it runs outside the super-slab
+  window, so it costs a volume's speed: an option until the window supports it. The paper's reduced delta/beta with a Tikhonov
+  deconvolution of the detector MTF (`--delta-beta 160 --mtf 1.15,0.1`): edges 0.82 / 0.89 px, noise x1.8-1.9, S/N -3 % below
+  0.2 cyc/px and +3..+12 % above, FSC top shell -0.05: a sharper operating point, not a better one by our two measures
+- the half-acquisition stitch seam (HA and TA overlap at r ~1895-2317 px from the axis): rings there 0.0002-0.0003 1/cm (5 % of the
+  voxel noise), and no level step common to all directions: nothing to correct
+- angle count (`tools/qual`, parts of a K-way split): a split part holds 13000/K views and an 8847-px slice needs ~13,900, so above
+  ~0.47 / K cyc/px each part also carries view aliasing; split-half S/N halves per halving of the data only below that limit. The
+  halves themselves alias above ~0.23 cyc/px, so the top two shells' split-half S/N are lower bounds for the full volume's
 - flats, normalisation, cupping and the u8 window (`tools/qual`, 2026-12-13; PHerc0306B):
   start flats only (`--flat-w 0`), end flats only (`--flat-w 1`) and the default time interpolation give the same S/N (within 0.2 %),
   FSC against the published volume, rings and air artifacts: the flats are static to photon noise. `--norm 0` (no per-frame beam

@@ -7,12 +7,19 @@ from scipy.ndimage import map_coordinates
 Z0, nz, y0, ny, x0, nx = (int(float(v)) for v in sys.argv[1].split(','))
 fs = sys.argv[2].split('+'); ours = sum(np.fromfile(f, np.float32).reshape(nz, ny, nx) for f in fs) / len(fs)
 out = sys.argv[3]
-U = 'https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0306B/volumes/20250521133212-8.640um-1.2m-116keV-masked.zarr/0'
+U = os.environ.get('PUB_URL', 'https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0306B/volumes/20250521133212-8.640um-1.2m-116keV-masked.zarr/0')
+# (PUB_URL: another published volume on the same grid, e.g. .../20261202112005-8.640um-1.2m-116keV-vctomo-pag1000-masked.zarr/0, blosc chunks)
 CD = os.environ.get('PUB_CACHE', 'pub'); os.makedirs(CD, exist_ok=True)   # the fetched chunks
 M = 12   # margin (voxels) for the shift search
-s = lambda Z: 14702.30 + 0.997238 * Z
+s = lambda Z: 14702.30 + float(os.environ.get('PUB_DZ', 0)) + 0.997238 * Z   # PUB_DZ: the 2026-12-02 vctomo volume sits 19 slices lower (-19)
 lo = np.array([int(np.floor(s(Z0))) - M, 4424 - (y0 + ny - 1) - M, 4424 + x0 - M]); hi = np.array([int(np.ceil(s(Z0 + nz - 1))) + M, 4424 - y0 + M, 4424 + x0 + nx - 1 + M]) + 1
 c0, c1 = lo // 128, (hi - 1) // 128
+def chunk(p):   # raw or blosc chunk (the newer volumes are blosc-zstd)
+    b = open(p, 'rb').read()
+    if len(b) != 128 ** 3:
+        from numcodecs import Blosc
+        b = Blosc().decode(b)
+    return np.frombuffer(b, np.uint8).reshape(128, 128, 128)
 P = np.zeros(tuple((c1 - c0 + 1) * 128), np.uint8)
 for a in range(c0[0], c1[0] + 1):
     for b in range(c0[1], c1[1] + 1):
@@ -21,7 +28,7 @@ for a in range(c0[0], c1[0] + 1):
             if not os.path.exists(p):
                 try: urllib.request.urlretrieve('%s/%d/%d/%d' % (U, a, b, c), p + '.part'); os.rename(p + '.part', p)
                 except Exception as e: print('miss', a, b, c, e); continue
-            P[(a - c0[0]) * 128:(a - c0[0] + 1) * 128, (b - c0[1]) * 128:(b - c0[1] + 1) * 128, (c - c0[2]) * 128:(c - c0[2] + 1) * 128] = np.fromfile(p, np.uint8).reshape(128, 128, 128)
+            P[(a - c0[0]) * 128:(a - c0[0] + 1) * 128, (b - c0[1]) * 128:(b - c0[1] + 1) * 128, (c - c0[2]) * 128:(c - c0[2] + 1) * 128] = chunk(p)
 P = P.astype(np.float32); base = c0 * 128
 k, j, i = np.meshgrid(np.arange(nz), np.arange(ny), np.arange(nx), indexing='ij')
 def sample(dz, dy, dx, sub=None):

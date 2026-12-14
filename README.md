@@ -265,6 +265,11 @@ Each judged by eye against the default on the same crops, with split-half checks
 - Paganin delta/beta 125 / 500 against 250 (PHerc0306B ink and outer papyrus boxes, 2026-12-11): 125 loses everywhere (3-D split-half
   S/N -1..-2 %, winding Dice -0.002, v8-in AUC -0.025, 95 % CI -0.046..-0.004). 500 is a near tie: S/N +1-2 %, Dice +0.001, `amb`
   +0.012 +- 0.007 (outer) / -0.004 +- 0.002 (ink), v8-in -0.002 (n.s.), and the sheet front face 9 % wider (12-02); 250 stays
+  Re-measured with `tools/qual` (2026-12-11/13): split-half S/N per band moves little with delta/beta (3-D shells, 125 / 500 / 1000
+  against 250: -0.1..-2.5 % / +0.1..+2.9 % / +0.3..+5.7 %, the same on PHerc0125's outer box: -0.5..-1.9 % / +0.3..+2.4 %), and the FSC
+  against the published volume not at all (within 0.01): a stronger Paganin filter trades resolution for noise almost one for one.
+  The edge width across sheet surfaces says what is traded: 0.96 / 1.18 / 1.48 / 1.85 px on the dense box (0.80 / 1.04 / 1.37 px on
+  PHerc0125), noise 0.0102 / 0.0064 / 0.0038 / 0.0022 1/cm. 250 stays for both scans
 - `--mtf SIGMA,NSR` (villa's mtf_paganin: Paganin times (1 + n) M / (M^2 + n), M a Gaussian MTF; device path): the detector MTF
   measured from raw flats is sigma 1.15 px with a white floor of 0.34 (`tools/wind/mtffit.py`; HA and TA alike, rows 1.2 / columns
   1.1 px). With nsr 0.1 / 0.03: 3-D S/N at 0.2-0.4 cyc/px +13 % / -6..+9 % but -1..-4 % below 0.2, winding Dice -0.007 / -0.015,

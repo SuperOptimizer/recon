@@ -4,6 +4,7 @@
 #   d  dense wrap: the First Letters ink box, r ~1430 (Z0 -5469, 256 x 512 x 256)
 #   o  outer papyrus: the scroll's outer wraps and sheet edges, r ~2640 (Z0 -7064, 128 x 512 x 512)
 #   c  centre: 1024^2 about the rotation axis (Z0 -7064, 32 slices): rings (full annuli; papyrus averages out over 360 deg)
+#   e  PHerc0125 outer papyrus, r ~2910 (Z0 9936, 128 x 512 x 512; set TREE and CACHE to that scroll's)
 #   a  air: outside the holder, r ~4100 (Z0 -7064, 128 x 512 x 256): rings, streaks, air noise (its artifact numbers are the meaningful ones)
 # Then: qual.py (the measures; headline split-half S/N and FSC against the published volume), qpng.py (crops). Run it under the GPU
 # lock. Env: RB (recon binary), TREE (projection tree, default $PROJ_ROOT/PHerc0306B), CACHE (calibration cache, $RECON_WORK/cache/0306B), CALIB ($CACHE/calib.txt), BOXES ("d o a").
@@ -20,6 +21,7 @@ for b in ${BOXES:-d o a}; do
     o) g="--z0 -7064 --nz 128 --ny 512 --nx 512 --x0 -2350 --y0 1350";;
     a) g="--z0 -7064 --nz 128 --ny 512 --nx 256 --x0 -4150 --y0 600";;
     c) g="--z0 -7064 --nz 32 --ny 1024 --nx 1024 --x0 -512 --y0 -512";;
+    e) g="--z0 9936 --nz 128 --ny 512 --nx 512 --x0 -2900 --y0 -256";;   # PHerc0125 (TREE, CACHE of that scroll)
     *) echo "qual: no box $b"; exit 2;;
   esac
   for h in 0 1; do

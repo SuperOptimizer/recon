@@ -3,6 +3,7 @@
 #include "h5.h"
 #include "recon.h"
 #include "upc.h"
+#include <zstd.h>
 #include <dirent.h>
 #include <math.h>
 #include <stdio.h>
@@ -76,6 +77,16 @@ static int read_part(const char *pdir, const char *pname, acq_part *P)
     size_t cn, mn;
     uint8_t *c = read_all(mp, &cn), *m = c ? upc_skeleton(c, cn, &mn) : nullptr;
     free(c);
+    if (!c) {   /* a tree made by tools/ingest.sh from the raw files: the master as X.h5.zst (zstd of the HDF5 file) */
+        snprintf(mp, sizeof mp, "%s/%s.h5.zst", P->dir, strrchr(P->dir, '/') + 1);
+        if ((c = read_all(mp, &cn))) {
+            const unsigned long long sl = ZSTD_getFrameContentSize(c, cn);
+            if (sl != ZSTD_CONTENTSIZE_ERROR && sl != ZSTD_CONTENTSIZE_UNKNOWN && sl < (1ull << 34) && (m = malloc(sl + 1)) && ZSTD_decompress(m, sl, c, cn) == sl)
+                m[sl] = 0, mn = sl;
+            else free(m), m = nullptr;
+            free(c);
+        }
+    }
     if (!m) return fprintf(stderr, "acq: cannot read the master %s\n", mp), -1;
     int64_t iv;
     double v;

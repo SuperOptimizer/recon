@@ -216,6 +216,19 @@ Evaluation boxes (PHerc0306B): the ink box (First Letters, r 1430 px) and an out
 curve, the row time and the villa A/B tests lies on the sample holder's wall; the codec curve and the row time were measured again on
 the papyrus boxes (above) and hold there.
 
+### Ingest (`tools/ingest`)
+
+`tools/ingest/ingest.sh PREFIX OUT [W]` builds a scan's local tree from the public open-data bucket (anonymous GETs, no credentials),
+e.g. `ingest.sh PHerc0306B/projections/20250510062844 scans/PHerc0306B`. W workers each fetch the next raw HDF5 file, convert it
+(`recon pbraw`: projections quantised at 0.5 sigma of the part's noise model, darks and flats lossless, all pband) and delete the raw
+copy, so at most W raw files (0.6 GB each) exist at a time; masters are kept as zstd (`X.h5.zst`, which acq reads). The noise model
+comes from each part's first dark and flat files (`recon pbnoise`: pcodec's pc_measure; PHerc0306B HA gives ultra's model exactly),
+and a converted file decodes to the same values as `pbconv --raw` of the same frames. Workers wait while the file system has less
+than `MINFREE_GB` (150) free; a rerun skips what is done; `OUT/.ingest/summary` has the throughput. It needs no GPU: run it for the
+next scan while the current one reconstructs. Measured on the development machine: the bucket gives ~135 MB/s (8-16 parallel GETs, the internet
+path's ceiling), so PHerc0306B's 2.5 TB of raw take ~5.2 h and become ~0.8 TB of pband (32 %); conversion is 6.6 s of one core per
+100-frame file, far from limiting. The NAS's SFTP mount gives ~12 MB/s on uncached files whatever the parallelism.
+
 ### Denoising (`tools/n2i`, Noise2Inverse)
 
 A 3-D U-Net trained per scan to map one half of the projections' reconstruction to the other (`vol --split 2 --part 0|1`: the

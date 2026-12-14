@@ -216,6 +216,23 @@ Evaluation boxes (PHerc0306B): the ink box (First Letters, r 1430 px) and an out
 curve, the row time and the villa A/B tests lies on the sample holder's wall; the codec curve and the row time were measured again on
 the papyrus boxes (above) and hold there.
 
+### Denoising (`tools/n2i`, Noise2Inverse)
+
+A 3-D U-Net trained per scan to map one half of the projections' reconstruction to the other (`vol --split 2 --part 0|1`: the
+same structure, independent noise and view aliasing), then run once over the finished volume. It lives in nwc
+(`examples/n2i`: train, infer, and `volume`, which reads vol's u8 zarr and writes a u8 zarr of the same shape, window and
+attributes). `tools/n2i/train.sh DIR MODEL [vol options]` makes the halves of 12 boxes and trains (width 16 by default: the
+speed-first model; `N2I_WIDTH=24` the larger one); `tools/n2i/run.sh VOL.zarr [OUT.zarr]` denoises a volume (`N2I_MODEL`, the
+`n2i` binary as `N2I`). Air tiles (input all <= 110 u8 levels) are kept as they were, and 25 % of the high band of what the net
+removed is added back (it keeps the finest scales from being smoothed).
+Measured on PHerc0306B (`tools/qual`, equal dose, split-half S/N over 3-D shells 0.05-0.40 cyc/px against the plain halves):
+width 16 +30 / +41 / +62 / +136 / +89 % (dense box), +9 / +15 / +29 / +114 / +227 % (outer box), edge width unchanged (1.20 /
+1.30 px); width 24 +37 / +50 / +74 / +175 / +139 % and +12 / +19 / +34 / +137 / +253 %. BM4D at the same dose gets about 60 % of
+the gain at 1e5 voxels/s; fp8 activations lose 37-42 % of the top shell's S/N and are not used. One pass over the full volume is as
+good as denoising each half (checked on a 4-way split). The FSC against the published volumes falls in the top shells after
+denoising: they were reconstructed from the same projections, so part of their noise is ours. Throughput: 128 full slices in 170 s
+(width 16, an RTX 5060 Ti, 46 % of tiles skipped), ~5.9 h for a whole PHerc0306B volume as it stands.
+
 ### Quality measures (`tools/qual`)
 
 recon is judged by two headline numbers: the split-half S/N per frequency band (two reconstructions from the even and the odd

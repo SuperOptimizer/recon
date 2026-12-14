@@ -89,7 +89,7 @@ static int cmd_flatcal(int argc, char **argv)
     const opts o = {argc, argv, known};
     const char *cdir = opt_s(&o, "cache", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --cache DIR [--out FILE (<cache>/flatw.txt)] [--z Z1,Z2,.. (3 heights)] [--nz 4] [--dx 2] "
-                      "[--delta-beta 250 --ucoef 0 --theta W]") ||
+                      "[--delta-beta 125 --ucoef 0 --theta W]") ||
         !cdir)
         return 2;
     char outd[1200];

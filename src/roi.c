@@ -439,7 +439,7 @@ int rctx_open(rctx *X, const opts *o)
     double omax = 0;
     for (int p = 0; p < A->np; p++) omax = fmax(omax, P->off[p]);
     P->Wst = (int)ceil(omax) + P->W;
-    prep_phase_params(P, &A->p[0], opt_f(o, "delta-beta", 250), opt_f(o, "usigma", 1.2), opt_f(o, "ucoef", 0));   /* the default recipe (V3: item 3) */
+    prep_phase_params(P, &A->p[0], opt_f(o, "delta-beta", 125), opt_f(o, "usigma", 1.2), opt_f(o, "ucoef", 0));   /* the default recipe (sharpness 2026-12-14: 125, was 250) */
     P->flatw = -1;
     {
         char fw[1200];
@@ -499,7 +499,7 @@ int rctx_open(rctx *X, const opts *o)
     X->axis = opt_f(o, "axis", C->axis);
     X->tilt = opt_f(o, "tilt", 0);
     X->rowtime = opt_f(o, "row-time", C->rowtime);   /* frames per detector row (calib: row_time) */
-    X->vtap = (int)opt_i(o, "vinterp", 1);   /* row interpolation in v: 1 linear, 2 / 3 Lanczos-2 / -3 */
+    X->vtap = (int)opt_i(o, "vinterp", 3);   /* row interpolation in v: 1 linear, 2 / 3 Lanczos-2 / -3 (default 3 since 2026-12-14) */
     X->vtap = X->vtap < 1 ? 1 : X->vtap > 3 ? 3 : X->vtap;
     X->rot = opt_f(o, "rot", 0);
     X->theta = opt_f(o, "theta", 0);
@@ -841,7 +841,7 @@ static int cmd_roi(int argc, char **argv)
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.zarr --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "
-                      "[--delta-beta 250 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--mtf SIGMA,NSR] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--vinterp 1|2|3] [--sld F,L[,BIN]] [--gpu 1 --batch 16 --bp 0|1|2]") ||
+                      "[--delta-beta 125 --usigma 1.2 --ucoef 0] [--axis C] [--tilt px/row] [--rot px/row] [--row-time frames/row] [--theta W bins] [--norm 1 --air0 20 --air1 200] [--split K --part k] [--gpm 1] [--mtf SIGMA,NSR] [--destripe FILE] [--theta-wiener 1 [--theta-noise N]] [--rows-per-mm R] [--interp 0|1 --hbp-err 0.2 --hbp-os 2] [--taper rows] [--flat-w 0..1] [--fine 0|1] [--vinterp 3|2|1] [--sld F,L[,BIN]] [--gpu 1 --batch 16 --bp 0|1|2]") ||
         !out)
         return 2;
     rctx X;

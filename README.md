@@ -91,7 +91,13 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
 
 ## Default recipe
 
-- phase retrieval: Paganin with delta/beta 250, no unsharp mask (`--delta-beta 250 --ucoef 0`)
+- phase retrieval: Paganin with delta/beta 125, no unsharp mask (`--delta-beta 125 --ucoef 0`; 250 until 2026-12-14), with row
+  interpolation Lanczos-3 (`--vinterp 3`; was linear) and an N2I model trained on halves of this recipe (`tools/n2i`). The sharpness
+  rule (the user, 2026-12-14): edge width at or below the published volume's, then S/N by N2I. Edge width (px) and CNR, published /
+  old (250 + its N2I) / new: PHerc0306B outer box 1.30 / 1.30, 32.1 / 1.03, 24.7; ink box 1.16 / 1.20, 50.7 / 0.96, 34.1;
+  PHerc0125 outer box 1.13 / 1.06, 28.1 / 0.79, 21.0. `--vinterp 3` alone: split-half S/N +11..+25 % at 0.2-0.5 cyc/px, noise +4 %.
+  delta/beta 60 (0.81 / 0.79 / 0.61 px, CNR 20.2 / 26.4 / 17.3) and `--mtf` (a notch and spike in the transfer at 0.3-0.5 cyc/px)
+  were the other candidates
 - z scale measured from the data (`recon calib`), not the nominal pixel size
 - `--theta 0.909`: the exposure sweeps 0.909 angular bins (the masters' encoder deltas over the angular step)
 - rolling shutter: detector rows are read out over ~0.65 of a frame, the later rows (larger index) first, so a row's angle is the frame's
@@ -111,7 +117,7 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
 - flat state: measured per scan by `recon flatcal` into `<cache>/flatw.txt` (or set with `--flat-w W`; -1: flats interpolated in time
   between the start and end series). PHerc0125: end-flat weight 0.05 (rms ring step at the HA / TA overlap 0.0060 1/cm, against 0.050
   with end flats and 0.025 interpolated); PHerc0306B: interpolated (every state within 0.0003: its flats are static)
-- phase-retrieval defaults of `roi` / `vol` are the recipe's (delta/beta 250, no unsharp mask)
+- phase-retrieval defaults of `roi` / `vol` are the recipe's (delta/beta 125, no unsharp mask, `--vinterp 3`)
 - a shared GPU: `RECON_GPU_LOCK=FILE` holds an flock on FILE for each reconstructed box (slab), so other users of the card queue between
   them; `RECON_GPU_YIELD=FILE` waits before each box while FILE is younger than 10 minutes
 - run report: `roi` and `vol` end with every stage's time against its floor (disk read bandwidth measured on the projection cache,
@@ -329,7 +335,7 @@ Each judged by eye against the default on the same crops, with split-half checks
   against 250: -0.1..-2.5 % / +0.1..+2.9 % / +0.3..+5.7 %, the same on PHerc0125's outer box: -0.5..-1.9 % / +0.3..+2.4 %), and the FSC
   against the published volume not at all (within 0.01): a stronger Paganin filter trades resolution for noise almost one for one.
   The edge width across sheet surfaces says what is traded: 0.96 / 1.18 / 1.48 / 1.85 px on the dense box (0.80 / 1.04 / 1.37 px on
-  PHerc0125), noise 0.0102 / 0.0064 / 0.0038 / 0.0022 1/cm. 250 stays for both scans
+  PHerc0125), noise 0.0102 / 0.0064 / 0.0038 / 0.0022 1/cm. 250 stayed for both scans until the sharpness rule of 2026-12-14 (now 125, see Default recipe)
 - `--mtf SIGMA,NSR` (villa's mtf_paganin: Paganin times (1 + n) M / (M^2 + n), M a Gaussian MTF; device path): the detector MTF
   measured from raw flats is sigma 1.15 px with a white floor of 0.34 (`tools/wind/mtffit.py`; HA and TA alike, rows 1.2 / columns
   1.1 px). With nsr 0.1 / 0.03: 3-D S/N at 0.2-0.4 cyc/px +13 % / -6..+9 % but -1..-4 % below 0.2, winding Dice -0.007 / -0.015,

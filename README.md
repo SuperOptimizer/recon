@@ -35,8 +35,11 @@ build/recon test                      # CPU tests, plus GPU tests when a device 
 
 `--scroll DIR` is a scroll's projection directory as `ultra proj` writes it (one sub-directory per acquisition part, e.g. `HA`, `TA`).
 
-Every file recon writes is compressed; nothing new is written raw. Projections are pband containers. The volume (`vol`) is a u8 zarr,
-blosc-zstd, compressed on a writer thread while the device reconstructs the next slabs. Every other array (`roi` boxes, `frame`,
+Every file recon writes is compressed; nothing new is written raw. Projections are pband containers. The volume (`vol`) is a u8 zarr v2
+of 128^3 chunks in volcomp at q 1 (`"compressor": {"id": "volcomp", "q": 1}`; `--codec blosc` for blosc-zstd, `--q Q` for another
+quantiser, 0 lossless), compressed on a writer thread while the device reconstructs the next slabs. PHerc0306B, 128 full slices: 0.86 GB
+vs 6.67 GB blosc-zstd (10.0 GB raw); against the uncompressed u8 the split-half S/N changes by -0.0..-0.3 % (top shell -1..-3 %).
+`recon zf32 --zarr X.zarr --out X.f32` reads a volume back through recon's reader to attenuation, for the harness. Every other array (`roi` boxes, `frame`,
 `h5frames`, `zdump`, the cached mean darks and flats) is a zarr v2 array, blosc-zstd with a byte shuffle at the element size, its
 chunks compressed in parallel (`src/zf.c`). A reconstructed float32 box is 82 % of raw (plain zstd: 92 %), and writing 1.2 GB of frames
 takes about 3 s, decode included. Raw files written before are still read: the old `.f32` flat caches, and raw boxes through `tools/rvol.py`.

@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 /* 3-D u8 zarr arrays, v2 (.zarray) or v3 (zarr.json), local path or https URL. A 2-D array (y, x) reads as shape (1, y, x).
-   Read codecs: raw, blosc, zstd, volcomp (v3), sharding_indexed (v3). Write: local, unsharded, raw or blosc-zstd. */
+   Read codecs: raw, blosc, zstd, volcomp (v3), sharding_indexed (v3). Write: local, unsharded, raw, blosc-zstd or volcomp (v2). */
 typedef struct zarr zarr;
 
 /* cache_dir: disk object cache for an https source (nullptr: none); all arrays of the process opened with the same cache_dir share one
@@ -24,6 +24,10 @@ void zarr_partial(zarr *, int on);
 
 /* new local array; blosc: 0 raw, 1 blosc-zstd; attrs: a JSON object text or nullptr */
 zarr *zarr_create(const char *path, int v3, const int64_t shape[3], const int chunk[3], int blosc, double voxel_um, const char *attrs);
+/* the same with a codec: ZARR_RAW, ZARR_BLOSC (zstd), ZARR_VOLCOMP (v2 only, 128^3 chunks, quantiser q; 0 lossless; every chunk
+   written whole: a partial write re-encodes a decoded chunk, which a lossy q degrades again) */
+enum { ZARR_RAW = 0, ZARR_BLOSC = 1, ZARR_VOLCOMP = 3 };
+zarr *zarr_create_c(const char *path, int v3, const int64_t shape[3], const int chunk[3], int codec, float q, double voxel_um, const char *attrs);
 /* any box inside the array; all-zero chunks are not stored. Threads may write disjoint chunk sets at once. 0 / -1 */
 int zarr_write(zarr *, const int64_t lo[3], const int64_t n[3], const uint8_t *src);
 

@@ -30,7 +30,8 @@ int write_all(const char *path, const void *b, size_t n);   /* via a temporary f
 /* memory this process may still take, bytes: the host's MemAvailable, or less under a cgroup v2 limit (systemd-run -p MemoryMax=...:
    the least memory.max - memory.current of its cgroup and their parents). cap: the smallest limit (else MemTotal), may be nullptr */
 double recon_mem_avail(double *cap);
-/* compressed arrays (zf.c): every array recon writes is a zarr v2 array, blosc-zstd with a byte shuffle; dtype "<f4", "<u2", "|u1"...
+/* compressed arrays (zf.c): every intermediate array recon writes is a zarr v2 array, blosc-zstd with a byte shuffle (final u8 volumes:
+   volcomp q 1, vol / zarr_create_c); dtype "<f4", "<u2", "|u1"...
    chunk: nullptr for 64 along leading axes, 256 along the last two; attrs: a JSON object text or nullptr. Replaces an array at path
    (never a file). 0 ok */
 int zf_write(const char *path, const char *dtype, int nd, const int64_t *shape, const int64_t *chunk, const void *data, const char *attrs);

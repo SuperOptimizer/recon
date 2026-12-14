@@ -391,12 +391,12 @@ static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
                                         "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap",
-                                        "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", nullptr};
+                                        "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
                       "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--prefetch 1|0] [--stage DIR (OUT.stage)] "
-                      "[--split 2 --part 0|1 (a split half)] [--f32 FILE (the attenuation too, raw f32 z-major: evaluation)]") ||
+                      "[--split 2 --part 0|1 (a split half)] [--f32 FILE (the attenuation too, raw f32 z-major: evaluation)] [--codec volcomp|blosc --q 1]") ||
         !out)
         return 2;
     const double tp = now_s();
@@ -591,9 +591,14 @@ static int cmd_vol(int argc, char **argv)
                      Z0, dx, R0.x0, R0.y0, lo, hi, X.axis, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, bo.bp);
             const int64_t shape[3] = {nz, bny, bnx};
             const int chunk[3] = {128, 128, 128};
-            /* always blosc-zstd: nothing new is written raw (--blosc 0 is refused) */
+            /* the final volume: volcomp at q 1 (user, 2026-12-14; --codec blosc: blosc-zstd as before). Nothing new is written raw */
             if (!opt_i(&o, "blosc", 1)) { fprintf(stderr, "vol: --blosc 0 (raw chunks) is no longer written\n"), rc = 1; break; }
-            if (!(Z = zarr_create(out, 0, shape, chunk, 1, X.A.p[0].pix_um * dx, a))) { rc = 1; break; }
+            const char *cdc = opt_s(&o, "codec", "volcomp");
+            const int vc = !strcmp(cdc, "volcomp");
+            if (!vc && strcmp(cdc, "blosc")) { fprintf(stderr, "vol: --codec volcomp or blosc\n"), rc = 1; break; }
+            const float vq = (float)opt_f(&o, "q", 1);
+            if (!(Z = zarr_create_c(out, 0, shape, chunk, vc ? ZARR_VOLCOMP : ZARR_BLOSC, vq, X.A.p[0].pix_um * dx, a))) { rc = 1; break; }
+            printf("vol: writing %s\n", zarr_codec(Z));
             S.Z = Z;
             printf("vol: window %.5g .. %.5g 1/cm\n", lo, hi);
         }
@@ -651,3 +656,30 @@ static int cmd_zdump(int argc, char **argv)
     return rc;
 }
 RECON_CMD(zdump, cmd_zdump, "a box of a u8 zarr into a zarr of its own: zdump --zarr DIR --z --y --x --nz --ny --nx --out BOX.zarr");
+
+/* recon zf32: a whole u8 zarr (vol's output, any codec the reader knows) back to attenuation, raw f32 z-major, through the window in
+   its attributes (mu = lo + u8 (hi - lo) / 255): for the harness (tools/qual) on a stored volume. Prints the codec */
+static int cmd_zf32(int argc, char **argv)
+{
+    static const char *const known[] = {"zarr", "out", nullptr};
+    const opts o = {argc, argv, known};
+    const char *p = opt_s(&o, "zarr", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--zarr DIR --out FILE.f32") || !p || !out) return 2;
+    zarr *Z = zarr_open(p, nullptr, 0);
+    if (!Z) return 1;
+    json *a = zarr_attrs(p);
+    const double lo = json_num(json_path(a, "recon.lo_per_cm"), NAN), hi = json_num(json_path(a, "recon.hi_per_cm"), NAN);
+    json_free(a);
+    if (!(hi > lo)) return zarr_close(Z), fprintf(stderr, "zf32: no recon.lo_per_cm / hi_per_cm in %s\n", p), 1;
+    const int64_t *sh = zarr_shape(Z), lo0[3] = {0, 0, 0};
+    const size_t n = (size_t)(sh[0] * sh[1] * sh[2]);
+    uint8_t *b = xmalloc(n);
+    float *f = xmalloc(n * sizeof(float));
+    int rc = zarr_read(Z, lo0, sh, b);
+    for (size_t i = 0; !rc && i < n; i++) f[i] = (float)(lo + b[i] * (hi - lo) / 255);
+    if (!rc) rc = write_all(out, f, n * sizeof(float));
+    printf("zf32: %lld x %lld x %lld, %s, window %g .. %g 1/cm -> %s\n", (long long)sh[0], (long long)sh[1], (long long)sh[2], zarr_codec(Z), lo, hi, out);
+    zarr_close(Z), free(b), free(f);
+    return rc != 0;
+}
+RECON_CMD(zf32, cmd_zf32, "a u8 zarr back to attenuation, raw f32 (the window from its attributes): zf32 --zarr DIR --out FILE.f32");

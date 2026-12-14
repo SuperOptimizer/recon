@@ -600,8 +600,9 @@ zarr *zarr_open(const char *url, const char *cache_dir, int64_t cache_bytes)
         z->r2 = json_get(j, "shape")->n == 2;
         for (int d = 0; d < 3; d++) z->shape[d] = sh[d], z->shard[d] = z->chunk[d] = (int)ch[d];
         const json *cp = json_get(j, "compressor");
-        z->codec = !cp || cp->type == J_NULL ? RAW : !strcmp(id, "blosc") ? BLOSC : !strcmp(id, "zstd") ? ZSTD : -1;
+        z->codec = !cp || cp->type == J_NULL ? RAW : !strcmp(id, "blosc") ? BLOSC : !strcmp(id, "zstd") ? ZSTD : !strcmp(id, "volcomp") ? VOLCOMP : -1;
         if (z->codec < 0) goto fail;
+        if (z->codec == VOLCOMP) z->q = (float)json_num(json_path(j, "compressor.q"), 0);
         if (fill_u8(json_get(j, "fill_value"), &z->fill)) goto fail;
         json_free(j);
         snprintf(p, sizeof p, "%s/.zattrs", z->url);
@@ -666,6 +667,15 @@ static int store(zarr *z, const int64_t c[3], const uint8_t *t, size_t cv)
     while (i < cv && t[i] == z->fill) i++;
     if (i == cv) return unlink(k) && errno != ENOENT ? -1 : 0;
     if (z->codec == RAW) return write_file(k, t, cv, 0);
+    if (z->codec == VOLCOMP) {
+        if (cv != VOLCOMP_CHUNK_VOXELS) return bad("volcomp needs 128^3 chunks", z->url);
+        uint8_t *e = malloc(VOLCOMP_ENCODE_BOUND);
+        size_t n = 0;
+        if (!e) return -1;
+        const int r = volcomp_encode(t, z->q, e, VOLCOMP_ENCODE_BOUND, &n) == VOLCOMP_OK ? write_file(k, e, n, 0) : bad("volcomp encode failed", z->url);
+        free(e);
+        return r;
+    }
     uint8_t *e = malloc(cv + BLOSC_MAX_OVERHEAD);
     if (!e) return -1;
     int n = blosc_compress_ctx(ZCLEVEL, BLOSC_SHUFFLE, 1, cv, t, e, cv + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
@@ -819,7 +829,7 @@ static int nthreads(void)
 int zarr_read(zarr *z, const int64_t lo[3], const int64_t n[3], uint8_t *dst) { return box_io(z, lo, n, dst, 0, nthreads()); }
 int zarr_write(zarr *z, const int64_t lo[3], const int64_t n[3], const uint8_t *src)
 {
-    if (!z->local || z->sharded || z->codec > BLOSC) return bad("not writable", z->url);
+    if (!z->local || z->sharded || z->codec == ZSTD) return bad("not writable", z->url);
     return box_io(z, lo, n, (uint8_t *)src, 1, nthreads());
 }
 
@@ -848,6 +858,17 @@ static char *attr_text(double um, const char *attrs)
 
 zarr *zarr_create(const char *path, int v3, const int64_t s[3], const int c[3], int blosc, double um, const char *attrs)
 {
+    return zarr_create_c(path, v3, s, c, blosc ? ZARR_BLOSC : ZARR_RAW, 0, um, attrs);
+}
+
+zarr *zarr_create_c(const char *path, int v3, const int64_t s[3], const int c[3], int codec, float q, double um, const char *attrs)
+{
+    if (codec == ZARR_VOLCOMP && (v3 || (int64_t)c[0] * c[1] * c[2] != VOLCOMP_CHUNK_VOXELS || c[0] != 128 || c[1] != 128 ||
+                                  !(q == VOLCOMP_Q_LOSSLESS || (q >= VOLCOMP_Q_MIN && q <= VOLCOMP_Q_MAX))))
+        return bad("volcomp: v2 arrays of 128^3 chunks and a valid q only", path), nullptr;
+    const int blosc = codec == ZARR_BLOSC;
+    char vc[64];
+    snprintf(vc, sizeof vc, "{\"id\": \"volcomp\", \"q\": %g}", q);
     char *a = attr_text(um, attrs), *m = a ? malloc(strlen(a) + 2048) : nullptr;   /* the attributes and 2 KB of fixed text */
     const size_t mn = a ? strlen(a) + 2048 : 0;
     if (!a || !m || mkdirs(path)) {
@@ -870,7 +891,7 @@ zarr *zarr_create(const char *path, int v3, const int64_t s[3], const int c[3], 
         snprintf(m, mn,
                  "{\"chunks\": [%d, %d, %d], \"compressor\": %s, \"dimension_separator\": \"/\", \"dtype\": \"|u1\", \"fill_value\": 0,"
                  " \"filters\": null, \"order\": \"C\", \"shape\": [%lld, %lld, %lld], \"zarr_format\": 2}\n",
-                 c[0], c[1], c[2], blosc ? "{\"blocksize\": 0, \"clevel\": " ZCLEVEL_S ", \"cname\": \"zstd\", \"id\": \"blosc\", \"shuffle\": 1}" : "null",
+                 c[0], c[1], c[2], codec == ZARR_VOLCOMP ? vc : blosc ? "{\"blocksize\": 0, \"clevel\": " ZCLEVEL_S ", \"cname\": \"zstd\", \"id\": \"blosc\", \"shuffle\": 1}" : "null",
                  (long long)s[0], (long long)s[1], (long long)s[2]);
     r = put_text(path, v3 ? "zarr.json" : ".zarray", m);
     if (!r && !v3 && strcmp(a, "{}")) r = put_text(path, ".zattrs", a);
@@ -1103,6 +1124,52 @@ int test_zarr_rt(void)
     return 0;
 }
 ULTRA_TEST(zarr_rt);
+
+/* volcomp v2 write: whole 128^3 chunks (an edge chunk too), the metadata a zarr v2 volcomp array ("id": "volcomp", "q"), read back
+   through the same reader: q 0 exact, q 1 within a few levels; refused: v3, chunks other than 128^3 */
+int test_zarr_vcwrite(void)
+{
+    const int64_t S[3] = {128, 200, 128};
+    const int CH[3] = {128, 128, 128};
+    const size_t V = (size_t)(S[0] * S[1] * S[2]);
+    uint8_t *src = malloc(V), *got = malloc(V);
+    CHECK(src && got);
+    for (size_t i = 0; i < V; i++) {   /* smooth structure plus noise: what a CT chunk looks like to a DCT coder */
+        const int z = (int)(i / (S[1] * S[2])), y = (int)(i / S[2] % S[1]), x = (int)(i % S[2]);
+        src[i] = (uint8_t)(128 + 60 * sin(z * 0.11) * cos(y * 0.07) + 30 * sin(x * 0.19) + (int)((i * 2654435761u >> 27) & 7));
+    }
+    char root[128], d[200];
+    snprintf(root, sizeof root, "/tmp/ultra_zarr_vc_%d", (int)getpid());
+    for (int qi = 0; qi < 2; qi++) {
+        const float q = qi ? 1.0f : 0.0f;
+        snprintf(d, sizeof d, "%s/q%d", root, qi);
+        zarr *z = zarr_create_c(d, 0, S, CH, ZARR_VOLCOMP, q, 4.32, "{\"note\": \"vc\"}");
+        CHECK(z);
+        CHECK(!zarr_write(z, (int64_t[]){0, 0, 0}, S, src));
+        zarr_close(z);
+        char p[300];
+        snprintf(p, sizeof p, "%s/.zarray", d);
+        json *j = get_json(p);
+        CHECK(j && json_num(json_get(j, "zarr_format"), 0) == 2 && !strcmp(json_str(json_path(j, "compressor.id"), ""), "volcomp") &&
+              json_num(json_path(j, "compressor.q"), -1) == q && !strcmp(json_str(json_get(j, "dtype"), ""), "|u1"));
+        json_free(j);
+        z = zarr_open(d, nullptr, 0);
+        CHECK(z && strstr(zarr_codec(z), "volcomp"));
+        memset(got, 0, V);
+        CHECK(!zarr_read(z, (int64_t[]){0, 0, 0}, S, got));
+        int mx = 0;
+        for (size_t i = 0; i < V; i++) mx = abs(src[i] - got[i]) > mx ? abs(src[i] - got[i]) : mx;
+        CHECK(qi ? mx <= 8 : mx == 0);
+        zarr_close(z);
+    }
+    snprintf(d, sizeof d, "%s/bad", root);
+    CHECK(!zarr_create_c(d, 1, S, CH, ZARR_VOLCOMP, 1, 0, nullptr) && !zarr_create_c(d, 0, S, (int[]){64, 64, 64}, ZARR_VOLCOMP, 1, 0, nullptr));
+    rmtree(root);
+    free(src);
+    free(got);
+    return 0;
+}
+ULTRA_TEST(zarr_vcwrite);
 
 /* a write while a reader holds the chunk's decoded copy (rev-io 17): the copy leaves the cache with the write, a later read gets the new
    bytes, and the held copy stays valid until it is put back */

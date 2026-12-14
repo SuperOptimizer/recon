@@ -620,6 +620,40 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
 }
 
 /* phase retrieval, unsharp mask and -log of the held input: rows [r0, r1) into d_ph (complex: frame a real, b imaginary) */
+/* RECON_PHASE_TIMING=1: each step of phase() timed with events on its stream, summed, printed at exit (diagnosis: it serialises) */
+static double pt_ms[8];
+static int pt_on = -1;
+static cudaEvent_t pt_ev[9];
+static void pt_print(void)
+{
+    static const char *nm[8] = {"pad", "fft rows", "fft columns", "paganin", "ifft columns", "ifft rows", "crop", "vlog"};
+    double s = 0;
+    for (int i = 0; i < 8; i++) s += pt_ms[i];
+    fprintf(stderr, "phase timing:");
+    for (int i = 0; i < 8; i++) fprintf(stderr, " %s %.0f ms (%.0f %%)%s", nm[i], pt_ms[i], 100 * pt_ms[i] / (s > 0 ? s : 1), i < 7 ? "," : "\n");
+}
+static void pt_mark(int i, void *cs)
+{
+    if (pt_on < 0) {
+        pt_on = getenv("RECON_PHASE_TIMING") != nullptr;
+        if (pt_on) {
+            for (int k = 0; k < 9; k++) cudaEventCreate(&pt_ev[k]);
+            atexit(pt_print);
+        }
+    }
+    if (pt_on) cudaEventRecord(pt_ev[i], (cudaStream_t)cs);
+}
+static void pt_sum(int n, void *cs)
+{
+    if (!pt_on) return;
+    cudaEventSynchronize(pt_ev[n]);
+    for (int i = 0; i < n; i++) {
+        float ms;
+        cudaEventElapsedTime(&ms, pt_ev[i], pt_ev[i + 1]);
+        pt_ms[i] += ms;
+    }
+    (void)cs;
+}
 static void phase(gpipe *g, int twob, int a0, int a1, int r0, int r1)
 {
     const int Ws = g->Ws, nin = a1 - a0, nr = r1 - r0;
@@ -627,17 +661,30 @@ static void phase(gpipe *g, int twob, int a0, int a1, int r0, int r1)
     if (g->alpha > 0) {
         const int ny = fft_good(nin + 2 * g->pm), nx = g->nx, ty = (ny - nin) / 2, tx = (nx - Ws) / 2;
         gfft *py = plan_y(g, ny);
+        pt_mark(0, g->cs);
         pad_k<<<nb((long)ny * nx), 256, 0, g->cs>>>(da, db, nin, Ws, ny, nx, ty, tx, g->d_x);
+        pt_mark(1, g->cs);
         gfft_exec_s(g->px, g->d_x, g->d_w, ny, 1, nx, 0, g->cs);
+        pt_mark(2, g->cs);
         gfft_exec_s(py, g->d_x, g->d_w, nx, nx, 1, 0, g->cs);
+        pt_mark(3, g->cs);
         paganin_k<<<nb((long)ny * nx), 256, 0, g->cs>>>(g->d_x, ny, nx, g->alpha, g->G->gpm, (float)(2 * M_PI * M_PI * g->G->mtfs * g->G->mtfs), (float)g->G->mtfn);
+        pt_mark(4, g->cs);
         gfft_exec_s(py, g->d_x, g->d_w, nx, nx, 1, 1, g->cs);
+        pt_mark(5, g->cs);
         gfft_exec_s(g->px, g->d_x, g->d_w, ny, 1, nx, 1, g->cs);
+        pt_mark(6, g->cs);
         crop_k<<<nb((long)nin * Ws), 256, 0, g->cs>>>(g->d_x, nin, Ws, nx, ty, tx, g->d_p);
+        pt_mark(7, g->cs);
     } else
         pack_k<<<nb((long)nin * Ws), 256, 0, g->cs>>>(da, db, (long)nin * Ws, g->d_p);
     if (g->ur > 0) hpass_k<<<nb((long)nin * Ws), 256, 0, g->cs>>>(g->d_p, nin, Ws, g->d_ukern, g->ur, g->d_t);
     vlog_k<<<nb((long)nr * Ws), 256, 0, g->cs>>>(g->d_p, g->d_t, nin, Ws, a0, r0, nr, g->d_ukern, g->ur, g->ucoef, g->d_ph);
+    if (g->alpha > 0) pt_mark(8, g->cs), pt_sum(8, g->cs);
+    if (pt_on > 0 && g->alpha > 0) {   /* (the sizes, once) */
+        static int said;
+        if (!said++) fprintf(stderr, "phase timing: %d rows (%d input) x %d columns padded, frames %s\n", fft_good(nin + 2 * g->pm), nin, g->nx, twob ? "in pairs" : "single");
+    }
 }
 
 /* the detector's in-plane rotation undone: output (row a0 + r, column u) samples the input band at (u + rot (v - vc), v - rot (u - uc)),

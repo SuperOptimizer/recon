@@ -74,6 +74,11 @@ if __name__ == "__main__":
     zs = [cz for cz in range((NZ + C - 1) // C) if os.path.isdir(os.path.join(src, str(cz))) or sep == "."]
     if os.environ.get("MASKA_Z"): zs = [int(x) for x in os.environ["MASKA_Z"].split(",")]
     tot = {}
+    # workers by the RAM free now: a z block takes ~3.5 x 128 x NY x NX bytes at its peak (the slices, the keep mask, the
+    # binned work); two scans' FBPs can hold 120 GB of a 182 GB host, so J shrinks to what fits (at least 1)
+    av = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
+    J = max(1, min(J, int(0.8 * av / (3.5 * C * NY * NX))))
+    print(f"maska: {J} workers ({av / 1e9:.0f} GB available)", flush=True)
     with mp.get_context("fork").Pool(J) as pool:
         for cz, st in pool.imap_unordered(block, zs):
             for k_, v_ in st.items(): tot[k_] = tot.get(k_, 0) + v_

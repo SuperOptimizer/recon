@@ -13,7 +13,7 @@ sys.path.insert(0, os.environ.get("VCCODEC_DIR", "/data/recon/vcpilot/mega/tools
 import numpy as np, scipy.ndimage as nd, zarr, multiprocessing as mp
 from PIL import Image
 un, ma, out = sys.argv[1:4]; N = int(sys.argv[4]) if len(sys.argv) > 4 else 48; T = float(sys.argv[5]) if len(sys.argv) > 5 else 112
-E = float(os.environ.get("SAN2_ENDS", "6")); MINPX = int(os.environ.get("SAN2_MINPX", "20000")); J = int(os.environ.get("SAN2_J", "6"))
+E = float(os.environ.get("SAN2_ENDS", "6")); FZD = int(os.environ.get("SAN2_FZDIL", "1")); OPN = int(os.environ.get("SAN2_OPEN", "2")); MINPX = int(os.environ.get("SAN2_MINPX", "20000")); J = int(os.environ.get("SAN2_J", "6"))
 U, M = zarr.open_array(un, mode="r"), zarr.open_array(ma, mode="r")
 sys.argv = ["maska.py", un, "/nonexistent", str(T), "1"]; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import maska as A
 assert U.shape == M.shape, (U.shape, M.shape)
@@ -32,9 +32,14 @@ def one(z):
     # counted, the foam zone of this slice or of the sampled slices maska's run masks it with (every ZS-th: where both see foam it cuts):
     # at the case's opening the film wraps a piece of foam that one slice's maska calls interior and its neighbours foam
     for zz in {z // A.ZS * A.ZS, min(NZ - 1, -(-z // A.ZS) * A.ZS)} - {z}: fz = fz | A.masks4(np.asarray(U[zz]))[1]
-    env4 &= ~nd.binary_dilation(fz[:h // 4, :w // 4], iterations=1)
+    # (SAN2_FZDIL cells)
+    env4 &= ~nd.binary_dilation(fz[:h // 4, :w // 4], iterations=FZD)
     env = np.zeros((NY, NX), bool); env[:h, :w] = up(env4)
     mat = (u > T) & env; zer = mat & (m == 0)
+    # zeroed slivers are not counted, only zeroed material at least 2 x SAN2_OPEN + 1 px thick (opening): the edges of film or case
+    # that the cavity's envelope clips (1585p z 10266: film strands leaving the case at an arm's tip, 4.3 %); a lost sheet or flake
+    # (the old masks' losses) is thicker
+    if OPN and zer.any(): zer = nd.binary_opening(zer, iterations=OPN)
     return z, int(mat.sum()), int(zer.sum())
 if __name__ == "__main__":
     rows = []

@@ -6,7 +6,7 @@ chunks finished (maska exit 0); DIR/<TAG>.log: their maska lines; DIR/<TAG>.DONE
 DIR re-read every pass: maxp (processes, default 8), reserve_gb (MemAvailable left after a new chunk's peak, default 60),
 minfree (lines "PATH GB": no new chunk while PATH has less free), fbp_peak_gb (55: a running FBP's
 peak, less its RSS, counts as used for its first fbp_ramp_s, 300 s), max_psi (15: no new chunk while
-/proc/pressure/memory some avg10 is above it; 12-19, two FBPs + 8 chunks: pressure 37 %, a chunk 829 s, at 3 chunks 213 s), pause (exists: start nothing). A chunk's peak is ~1.2 x 128 x NY
+/proc/pressure/memory some avg10 is above it; 12-19, two FBPs + 8 chunks: pressure 37 %, a chunk 829 s, at 3 chunks 213 s), pause (exists: start nothing). A chunk's peak is ~0.2 x 128 x NY
 x NX bytes (maska.py; a running chunk's peak less its RSS counts as used); under DIR/stop_gb (default 10) GB available the youngest chunk is stopped (SIGSTOP to its process group: maska
 forks a pool worker; 12-19 the parent alone was stopped, the worker ran on), resumed above 2x that."""
 import os, sys, json, time, subprocess, signal
@@ -50,7 +50,7 @@ def jobs():
         if tag not in info:
             za = json.load(open(os.path.join(src, ".zarray"))); NZ, NY, NX = za["shape"]
             zs = sorted(int(d) for d in os.listdir(src) if d.isdigit() and os.path.isdir(os.path.join(src, d)))
-            info[tag] = (src, dst, zs, 1.2 * 128 * NY * NX / 1e9)
+            info[tag] = (src, dst, zs, 0.2 * 128 * NY * NX / 1e9)
             log(f"{tag}: {len(zs)} z chunks, ~{info[tag][3]:.1f} GB each")
         out.append(tag)
     return out

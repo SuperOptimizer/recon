@@ -5,6 +5,7 @@
 # core with volcomp q 1 in the same pass (--zr, gpurun), its chunk dirs moved into OUT.zarr. KEEPF=DIR keeps each FBP slab
 # (DIR/f<K>.zarr, moved in the background) for mask making; delete them by exact path when the mask is done.
 # Then mask (A) (tools/e2e/maska.py) into OUT_A_q1.zarr unless MASK=none.
+# FBPDRV=libcuda runs FBP on libcuda (set by itself when nvrm refuses a frame buffer over 32 GB).
 # usage: S=STAGE C=CACHE ZLO= ZHI= YB= NY= HALF=(n-1)/2 [D=WORK] [KEEPF=DIR] [GPU=0/1 with GPURUN_OWNER=recon: one scan per GPU] e2e.sh OUT.zarr [K0 K1]
 # machine paths (binaries, model, scratch, gpurun) from tools/e2e/local.env (gitignored; local.env.example lists them)
 [ -f "${RECON_LOCAL:-$(dirname $0)/local.env}" ] && . "${RECON_LOCAL:-$(dirname $0)/local.env}"
@@ -51,8 +52,8 @@ k4() {   # slab $1: its case masks from its FBP slab, $D/k4_$1.npz and $D/k4_$1_
 fbp() {   # slab $1 [x: exclusive]
   geom $1
   if [ "${PIPE:-1}" = 1 ] && [ "$2" != x ]; then
-    NWC_VRAM=6000M sh $GR -g ${GPU:-recon} -c -e 3600 env S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr FBPX="--slab 8" sh $D/fbp.sh > $D/fbp$1.log 2>&1
-  else sh $GR -g ${GPU:-recon} -e 3600 env S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr sh $D/fbp.sh > $D/fbp$1.log 2>&1; fi
+    NWC_VRAM=6000M sh $GR -g ${GPU:-recon} -c -e 3600 env ${FBPDRV:+MCUDA_DRIVER=$FBPDRV} S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr FBPX="--slab 8" sh $D/fbp.sh > $D/fbp$1.log 2>&1
+  else sh $GR -g ${GPU:-recon} -e 3600 env ${FBPDRV:+MCUDA_DRIVER=$FBPDRV} S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr sh $D/fbp.sh > $D/fbp$1.log 2>&1; fi
 }
 n2i() {   # slab $1 [x]; writes $D/n2i$1.rc
   geom $1
@@ -65,7 +66,12 @@ n2i() {   # slab $1 [x]; writes $D/n2i$1.rc
 if [ "${PIPE:-1}" = 1 ]; then
   # FBP k+1 starts as soon as N2I k-1 ends (its decode warm-up overlaps slab k's case masks and N2I k's start-up), then runs alongside N2I k
   fbpw() {   # wait for FBP $1 (pid $fp); a shared failure runs again exclusively once N2I $pk is done
-    wait $fp || { echo "e2e: FBP $1 shared failed, again exclusively"; [ -n "$pp" ] && wait $pp; fbp $1 x || { echo "e2e: FBP $1 failed"; exit 1; }; }
+    wait $fp && return 0
+    if [ -z "$FBPDRV" ] && grep -q "host memory refused" $D/fbp$1.log; then   # nvrm maps at most 32 GB of host memory (full-width scans)
+      FBPDRV=libcuda; echo "e2e: FBP $1: nvrm refused the frame buffer's host map (> 32 GB), this and later FBP slabs on libcuda"
+      fbp $1 && return 0
+    fi
+    echo "e2e: FBP $1 shared failed, again exclusively"; [ -n "$pp" ] && wait $pp; fbp $1 x || { echo "e2e: FBP $1 failed"; exit 1; }
   }
   pp=; pk=; kp=
   t0=$(date +%s); fbp $K0 & fp=$!; fbpw $K0; echo "e2e: slab $K0 FBP $(( $(date +%s) - t0 )) s (alone)"

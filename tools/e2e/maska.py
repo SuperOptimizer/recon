@@ -95,7 +95,8 @@ def block(cz):
         for i in range(n):   # between two sampled slices: keep what either keeps, cut the case where both see it
             a = max(j for j in ss if j <= i); b = min(j for j in ss if j >= i)
             K[i] = apply4(V[i], M4[a][0] | M4[b][0], M4[a][1] & M4[b][1])
-    st = dict(copied=0, dropped=0, recoded=0, kept_vox=int(K.sum()), mat_cut=int(((V > T) & ~K).sum()))
+    # (mat_cut slice by slice: on the whole block it took three more block-sized temporaries, 15 of a worker peak 15 GB on 0608p)
+    st = dict(copied=0, dropped=0, recoded=0, kept_vox=int(K.sum()), mat_cut=sum(int(np.count_nonzero((V[i] > T) & ~K[i])) for i in range(n)))
     for cy in range((NY + C - 1) // C):
         for cx in range((NX + C - 1) // C):
             p = os.path.join(src, key(cz, cy, cx))
@@ -124,7 +125,7 @@ if __name__ == "__main__":
     if KOUT:   # case masks only: no output volume
         zs = [cz for cz in range((NZ + C - 1) // C) if os.path.isdir(os.path.join(src, str(cz))) or sep == "."]
         av = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
-        J = max(1, min(J, int(0.8 * av / (3.5 * C * NY * NX)))); k4main(zs, J); sys.exit(0)
+        J = max(1, min(J, int(0.8 * av / (2.0 * C * NY * NX)))); k4main(zs, J); sys.exit(0)
     os.makedirs(dst, exist_ok=True)
     json.dump(dict(za, compressor=enc.get_config()), open(os.path.join(dst, ".zarray"), "w"), indent=1)
     if os.path.exists(os.path.join(src, ".zattrs")):
@@ -133,10 +134,10 @@ if __name__ == "__main__":
     zs = [cz for cz in range((NZ + C - 1) // C) if os.path.isdir(os.path.join(src, str(cz))) or sep == "."]
     if os.environ.get("MASKA_Z"): zs = [int(x) for x in os.environ["MASKA_Z"].split(",")]
     tot = {}
-    # workers by the RAM free now: a z block takes ~3.5 x 128 x NY x NX bytes at its peak (the slices, the keep mask, the
+    # workers by the RAM free now: a z block takes ~1.8 x 128 x NY x NX bytes at its peak (the slices, the keep mask, the
     # binned work); two scans' FBPs can hold 120 GB of a 182 GB host, so J shrinks to what fits (at least 1)
     av = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
-    J = max(1, min(J, int(0.8 * av / (3.5 * C * NY * NX))))
+    J = max(1, min(J, int(0.8 * av / (2.0 * C * NY * NX))))
     print(f"maska: {J} workers ({av / 1e9:.0f} GB available)", flush=True)
     with mp.get_context("fork").Pool(J) as pool:
         for cz, st in pool.imap_unordered(block, zs):

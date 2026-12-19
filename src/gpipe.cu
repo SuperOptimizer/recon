@@ -6,6 +6,7 @@
 #include "recon.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
+#include <time.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -620,8 +621,17 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
 }
 
 /* phase retrieval, unsharp mask and -log of the held input: rows [r0, r1) into d_ph (complex: frame a real, b imaginary) */
-/* RECON_PHASE_TIMING=1: each step of phase() timed with events on its stream, summed, printed at exit (diagnosis: it serialises) */
-static double pt_ms[8];
+/* RECON_PHASE_TIMING=1: each step of phase() timed with events on its stream, summed, printed at exit (diagnosis: it serialises);
+   also the host's wall time of each phase() (the stream synchronised before it, its last event waited for after): device time near
+   the wall time puts a slow phase in the kernels, a wall time well above it in submission or synchronisation (the driver) */
+static double pt_ms[8], pt_wall, pt_n;
+static double pt_t0;
+static double pt_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
+}
 static int pt_on = -1;
 static cudaEvent_t pt_ev[9];
 static void pt_print(void)
@@ -631,6 +641,7 @@ static void pt_print(void)
     for (int i = 0; i < 8; i++) s += pt_ms[i];
     fprintf(stderr, "phase timing:");
     for (int i = 0; i < 8; i++) fprintf(stderr, " %s %.0f ms (%.0f %%)%s", nm[i], pt_ms[i], 100 * pt_ms[i] / (s > 0 ? s : 1), i < 7 ? "," : "\n");
+    fprintf(stderr, "phase timing: %.0f calls, device %.0f ms, host wall %.0f ms (%.2fx)\n", pt_n, s, pt_wall, pt_wall / (s > 0 ? s : 1));
 }
 static void pt_mark(int i, void *cs)
 {
@@ -641,12 +652,14 @@ static void pt_mark(int i, void *cs)
             atexit(pt_print);
         }
     }
+    if (pt_on && i == 0) cudaStreamSynchronize((cudaStream_t)cs), pt_t0 = pt_now();
     if (pt_on) cudaEventRecord(pt_ev[i], (cudaStream_t)cs);
 }
 static void pt_sum(int n, void *cs)
 {
     if (!pt_on) return;
     cudaEventSynchronize(pt_ev[n]);
+    pt_wall += pt_now() - pt_t0, pt_n += 1;
     for (int i = 0; i < n; i++) {
         float ms;
         cudaEventElapsedTime(&ms, pt_ev[i], pt_ev[i + 1]);

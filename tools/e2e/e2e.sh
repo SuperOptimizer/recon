@@ -46,7 +46,7 @@ fin() {   # slab $1 done: its FBP kept or deleted, the N2I core's chunk dirs int
 # mask (A) uses those case masks (MASKA_K4). On 1585p slab 5 the masked volume was byte-identical to full N2I's (6082 of 6082 chunks,
 # 10.93 G kept voxels) with N2I 881 vs 1451 s. The unmasked final then holds denoised data only inside the case plus that margin.
 k4() {   # slab $1: its case masks from its FBP slab, $D/k4_$1.npz and $D/k4_$1_n2i.npy
-  MASKA_K4OUT=$D/k4_$1.npz nice -n 5 $RECON_PY -I $(dirname $0)/maska.py $P/f$1.zarr $D/k4x ${MASKT:-112} ${MASKJ:-3} > $D/k4_$1.log 2>&1
+  MASKA_K4OUT=$D/k4_$1.npz $RECON_PY -I $(dirname $0)/maska.py $P/f$1.zarr $D/k4x ${MASKT:-112} ${MASKJ:-3} > $D/k4_$1.log 2>&1
 }
 fbp() {   # slab $1 [x: exclusive]
   geom $1
@@ -63,20 +63,28 @@ n2i() {   # slab $1 [x]; writes $D/n2i$1.rc
   echo $? > $D/n2i$1.rc
 }
 if [ "${PIPE:-1}" = 1 ]; then
-  pk=; pp=; tp=0
+  # FBP k+1 starts as soon as N2I k-1 ends (its decode warm-up overlaps slab k's case masks and N2I k's start-up), then runs alongside N2I k
+  fbpw() {   # wait for FBP $1 (pid $fp); a shared failure runs again exclusively once N2I $pk is done
+    wait $fp || { echo "e2e: FBP $1 shared failed, again exclusively"; [ -n "$pp" ] && wait $pp; fbp $1 x || { echo "e2e: FBP $1 failed"; exit 1; }; }
+  }
+  pp=; pk=; kp=
+  t0=$(date +%s); fbp $K0 & fp=$!; fbpw $K0; echo "e2e: slab $K0 FBP $(( $(date +%s) - t0 )) s (alone)"
+  [ "${ROI:-1}" = 1 ] && { k4 $K0 & kp=$!; }
   for k in $(seq $K0 $K1); do
-    t0=$(date +%s)
-    fbp $k || { echo "e2e: FBP $k shared failed (rc $?), again exclusively"; [ -n "$pp" ] && wait $pp; fbp $k x || { echo "e2e: FBP $k failed"; exit 1; }; }
-    t1=$(date +%s); kp=; [ "${ROI:-1}" = 1 ] && { k4 $k & kp=$!; }
-    if [ -n "$pk" ]; then wait $pp; t2=$(date +%s)
-      [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk shared failed, again exclusively"; n2i $pk x; [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk failed"; exit 1; }; }
-      fin $pk; echo "e2e: slab $pk: N2I $((t2 - tp)) s (with FBP $k alongside, $((t1 - t0)) s); $(( $(date +%s) - T0 )) s so far"
-    else echo "e2e: slab $k FBP $((t1 - t0)) s (alone)"; fi
-    [ -n "$kp" ] && { wait $kp || { echo "e2e: case masks of slab $k failed ($D/k4_$k.log)"; exit 1; }; }
+    [ -n "$kp" ] && { wait $kp || { echo "e2e: case masks of slab $k failed ($D/k4_$k.log)"; exit 1; }; }; kp=
     tp=$(date +%s); n2i $k & pp=$!; pk=$k
+    tf=0; if [ $k -lt $K1 ]; then
+      [ $k = $K0 ] && { tf0=$(date +%s); fbp $((k + 1)) & fp=$!; }
+      fbpw $((k + 1)); tf=$(( $(date +%s) - tf0 ))
+      [ "${ROI:-1}" = 1 ] && { k4 $((k + 1)) & kp=$!; }
+    fi
+    wait $pp; t2=$(date +%s)
+    [ "$(cat $D/n2i$k.rc)" = 0 ] || { echo "e2e: N2I $k shared failed, again exclusively"; n2i $k x; [ "$(cat $D/n2i$k.rc)" = 0 ] || { echo "e2e: N2I $k failed"; exit 1; }; }
+    [ $((k + 2)) -le $K1 ] && { tf0=$(date +%s); fbp $((k + 2)) & fp=$!; }
+    fin $k
+    if [ $k -lt $K1 ]; then echo "e2e: slab $k: N2I $((t2 - tp)) s (with FBP $((k + 1)) alongside, $tf s); $(( $(date +%s) - T0 )) s so far"
+    else echo "e2e: slab $k: N2I $((t2 - tp)) s (alone); $(( $(date +%s) - T0 )) s so far"; fi
   done
-  wait $pp; [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk shared failed, again exclusively"; n2i $pk x; [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk failed"; exit 1; }; }
-  fin $pk; echo "e2e: slab $pk: N2I $(( $(date +%s) - tp )) s (alone); $(( $(date +%s) - T0 )) s so far"
 else
 for k in $(seq $K0 $K1); do
   geom $k; t0=$(date +%s)

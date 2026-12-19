@@ -61,6 +61,11 @@ def apply4(v, keep4, fz4):   # the full-resolution keep of slice v: keep4's bloc
     return keep
 def slice_mask(v):   # v: (NY, NX) u8 -> keep (NY, NX) bool (one slice on its own)
     return apply4(v, *masks4(v))
+# MASKA_K4OUT=P.npz (OUT unused): write the case masks (K4 keep, F4 foam zone, 1/4 grid, plane j = slice 4j) and the N2I keep mask (P_n2i.npy:
+# K4 | F4 dilated MASKA_NDIL cells in y, x and 1 plane in z) instead of a masked volume. MASKA_K4=P.npz: mask with those case masks.
+KOUT = os.environ.get("MASKA_K4OUT"); K4 = F4 = None
+if os.environ.get("MASKA_K4"):
+    _z = np.load(os.environ["MASKA_K4"]); K4, F4 = _z["K4"], _z["F4"]
 def block(cz):
     z0, z1 = cz * C, min(NZ, cz * C + C)
     V = np.zeros((z1 - z0, NY, NX), np.uint8)
@@ -70,11 +75,20 @@ def block(cz):
             if a is not None:
                 y1, x1 = min(NY, cy * C + C), min(NX, cx * C + C)
                 V[:, cy * C:y1, cx * C:x1] = a[:z1 - z0, :y1 - cy * C, :x1 - cx * C]
-    n = z1 - z0; ss = sorted(set(list(range(0, n, ZS)) + [n - 1])); M4 = {i: masks4(V[i]) for i in ss}
-    K = np.zeros((n, NY, NX), bool)
-    for i in range(n):   # between two sampled slices: keep what either keeps, cut the case where both see it
-        a = max(j for j in ss if j <= i); b = min(j for j in ss if j >= i)
-        K[i] = apply4(V[i], M4[a][0] | M4[b][0], M4[a][1] & M4[b][1])
+    n = z1 - z0
+    if K4 is not None:   # the case found beforehand (MASKA_K4, e.g. on the FBP slabs): plane j is slice 4j's
+        if KOUT: return cz, None
+        K = np.zeros((n, NY, NX), bool)
+        for i in range(n):
+            j = (z0 + i) // 4; j1 = min(j + 1, len(K4) - 1); K[i] = apply4(V[i], K4[j] | K4[j1], F4[j] & F4[j1])
+    else:
+        ss = sorted(set(list(range(0, n, ZS)) + [n - 1])); M4 = {i: masks4(V[i]) for i in ss}
+        if KOUT:   # MASKA_K4OUT: only the case masks of slices 4j (z0 is a multiple of 4)
+            return cz, {(z0 + i) // 4: M4[i] if i in M4 else masks4(V[i]) for i in range(0, n, 4)}
+        K = np.zeros((n, NY, NX), bool)
+        for i in range(n):   # between two sampled slices: keep what either keeps, cut the case where both see it
+            a = max(j for j in ss if j <= i); b = min(j for j in ss if j >= i)
+            K[i] = apply4(V[i], M4[a][0] | M4[b][0], M4[a][1] & M4[b][1])
     st = dict(copied=0, dropped=0, recoded=0, kept_vox=int(K.sum()), mat_cut=int(((V > T) & ~K).sum()))
     for cy in range((NY + C - 1) // C):
         for cx in range((NX + C - 1) // C):
@@ -90,7 +104,21 @@ def block(cz):
             a[~kk] = 0
             open(o + ".tmp", "wb").write(enc.encode(a)); os.replace(o + ".tmp", o); st["recoded"] += 1
     return cz, st
+def k4main(zs, J):
+    h4, w4 = NY // 4, NX // 4; K = np.zeros(((NZ + 3) // 4, h4, w4), bool); F = np.zeros_like(K)
+    with mp.get_context("fork").Pool(J) as pool:
+        for cz, d in pool.imap_unordered(block, zs):
+            for j, (k, f) in d.items(): K[j], F[j] = k, f
+            print(f"maska: z chunk {cz}: case masks", flush=True)
+    np.savez_compressed(KOUT, K4=K, F4=F); nd_ = int(os.environ.get("MASKA_NDIL", "9"))
+    N = nd.binary_dilation(K | F, structure=np.ones((3, 1, 1), bool), iterations=1)
+    N = nd.binary_dilation(N, structure=np.ones((1, 3, 3), bool), iterations=nd_)
+    np.save(KOUT[:-4] + "_n2i.npy", N.astype(np.uint8)); print(f"maska: K4OUT {KOUT}: keep {100 * K.mean():.1f} %, n2i mask {100 * N.mean():.1f} %")
 if __name__ == "__main__":
+    if KOUT:   # case masks only: no output volume
+        zs = [cz for cz in range((NZ + C - 1) // C) if os.path.isdir(os.path.join(src, str(cz))) or sep == "."]
+        av = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
+        J = max(1, min(J, int(0.8 * av / (3.5 * C * NY * NX)))); k4main(zs, J); sys.exit(0)
     os.makedirs(dst, exist_ok=True)
     json.dump(dict(za, compressor=enc.get_config()), open(os.path.join(dst, ".zarray"), "w"), indent=1)
     if os.path.exists(os.path.join(src, ".zattrs")):

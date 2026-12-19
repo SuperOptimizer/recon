@@ -82,33 +82,36 @@ def block(cz):
                 y1, x1 = min(NY, cy * C + C), min(NX, cx * C + C)
                 V[:, cy * C:y1, cx * C:x1] = a[:z1 - z0, :y1 - cy * C, :x1 - cx * C]
     n = z1 - z0
+    # each slice's keep is applied to V in place (no block-sized keep mask: a worker peaks at ~1.1 x 128 x NY x NX bytes, was 1.8);
+    # per 128^3 chunk only whether the keep touches it (any) and covers it (all) is kept
+    gy, gx = (NY + C - 1) // C, (NX + C - 1) // C
+    anyk = np.zeros((gy, gx), bool); allk = np.ones((gy, gx), bool); kpad = np.zeros((gy * C, gx * C), bool)
+    st = dict(copied=0, dropped=0, recoded=0, kept_vox=0, mat_cut=0)
     if K4 is not None:   # the case found beforehand (MASKA_K4, e.g. on the FBP slabs): plane j is slice 4j's
         if KOUT: return cz, None
-        K = np.zeros((n, NY, NX), bool)
-        for i in range(n):
-            j = (z0 + i) // 4; j1 = min(j + 1, len(K4) - 1); K[i] = apply4(V[i], K4[j] | K4[j1], F4[j] & F4[j1])
+        def keep(i): j = (z0 + i) // 4; j1 = min(j + 1, len(K4) - 1); return apply4(V[i], K4[j] | K4[j1], F4[j] & F4[j1])
     else:
         ss = sorted(set(list(range(0, n, ZS)) + [n - 1])); M4 = {i: masks4(V[i]) for i in ss}
         if KOUT:   # MASKA_K4OUT: only the case masks of slices 4j (z0 is a multiple of 4)
             return cz, {(z0 + i) // 4: M4[i] if i in M4 else masks4(V[i]) for i in range(0, n, 4)}
-        K = np.zeros((n, NY, NX), bool)
-        for i in range(n):   # between two sampled slices: keep what either keeps, cut the case where both see it
+        def keep(i):   # between two sampled slices: keep what either keeps, cut the case where both see it
             a = max(j for j in ss if j <= i); b = min(j for j in ss if j >= i)
-            K[i] = apply4(V[i], M4[a][0] | M4[b][0], M4[a][1] & M4[b][1])
-    # (mat_cut slice by slice: on the whole block it took three more block-sized temporaries, 15 of a worker peak 15 GB on 0608p)
-    st = dict(copied=0, dropped=0, recoded=0, kept_vox=int(K.sum()), mat_cut=sum(int(np.count_nonzero((V[i] > T) & ~K[i])) for i in range(n)))
-    for cy in range((NY + C - 1) // C):
-        for cx in range((NX + C - 1) // C):
+            return apply4(V[i], M4[a][0] | M4[b][0], M4[a][1] & M4[b][1])
+    for i in range(n):
+        k = keep(i); st["kept_vox"] += int(np.count_nonzero(k)); st["mat_cut"] += int(np.count_nonzero((V[i] > T) & ~k))
+        kpad[:NY, :NX] = k; kb = kpad.reshape(gy, C, gx, C); anyk |= kb.any((1, 3))
+        allk &= np.pad(k, ((0, gy * C - NY), (0, gx * C - NX)), constant_values=True).reshape(gy, C, gx, C).all((1, 3))
+        V[i][~k] = 0
+    for cy in range(gy):
+        for cx in range(gx):
             p = os.path.join(src, key(cz, cy, cx))
             if not os.path.exists(p): continue
             y1, x1 = min(NY, cy * C + C), min(NX, cx * C + C)
-            k = K[:, cy * C:y1, cx * C:x1]
             o = os.path.join(dst, key(cz, cy, cx))
-            if not k.any(): st["dropped"] += 1; continue
+            if not anyk[cy, cx]: st["dropped"] += 1; continue
             os.makedirs(os.path.dirname(o) or dst, exist_ok=True)
-            if k.all() and k.shape == (C, C, C) and dec.codec_id == "volcomp": shutil.copyfile(p, o); st["copied"] += 1; continue
-            a = rchunk(cz, cy, cx).copy(); kk = np.zeros((C, C, C), bool); kk[:k.shape[0], :k.shape[1], :k.shape[2]] = k
-            a[~kk] = 0
+            if allk[cy, cx] and (n, y1 - cy * C, x1 - cx * C) == (C, C, C) and dec.codec_id == "volcomp": shutil.copyfile(p, o); st["copied"] += 1; continue
+            a = np.zeros((C, C, C), np.uint8); a[:n, :y1 - cy * C, :x1 - cx * C] = V[:, cy * C:y1, cx * C:x1]   # (masked; 0 beyond the volume)
             open(o + ".tmp", "wb").write(enc.encode(a)); os.replace(o + ".tmp", o); st["recoded"] += 1
     return cz, st
 def k4main(zs, J):
@@ -125,7 +128,7 @@ if __name__ == "__main__":
     if KOUT:   # case masks only: no output volume
         zs = [cz for cz in range((NZ + C - 1) // C) if os.path.isdir(os.path.join(src, str(cz))) or sep == "."]
         av = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
-        J = max(1, min(J, int(0.8 * av / (2.0 * C * NY * NX)))); k4main(zs, J); sys.exit(0)
+        J = max(1, min(J, int(0.8 * av / (1.3 * C * NY * NX)))); k4main(zs, J); sys.exit(0)
     os.makedirs(dst, exist_ok=True)
     json.dump(dict(za, compressor=enc.get_config()), open(os.path.join(dst, ".zarray"), "w"), indent=1)
     if os.path.exists(os.path.join(src, ".zattrs")):
@@ -134,10 +137,10 @@ if __name__ == "__main__":
     zs = [cz for cz in range((NZ + C - 1) // C) if os.path.isdir(os.path.join(src, str(cz))) or sep == "."]
     if os.environ.get("MASKA_Z"): zs = [int(x) for x in os.environ["MASKA_Z"].split(",")]
     tot = {}
-    # workers by the RAM free now: a z block takes ~1.8 x 128 x NY x NX bytes at its peak (the slices, the keep mask, the
+    # workers by the RAM free now: a z block takes ~1.1 x 128 x NY x NX bytes at its peak (the slices, the keep mask, the
     # binned work); two scans' FBPs can hold 120 GB of a 182 GB host, so J shrinks to what fits (at least 1)
     av = next(int(l.split()[1]) * 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
-    J = max(1, min(J, int(0.8 * av / (2.0 * C * NY * NX))))
+    J = max(1, min(J, int(0.8 * av / (1.3 * C * NY * NX))))
     print(f"maska: {J} workers ({av / 1e9:.0f} GB available)", flush=True)
     with mp.get_context("fork").Pool(J) as pool:
         for cz, st in pool.imap_unordered(block, zs):

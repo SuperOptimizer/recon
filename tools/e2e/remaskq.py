@@ -5,8 +5,10 @@ DIR/jobs: lines "TAG SRC.zarr DST.zarr" in priority order (re-read every pass: a
 chunks finished (maska exit 0); DIR/<TAG>.log: their maska lines; DIR/<TAG>.DONE when every chunk of SRC is done. Knobs, files in
 DIR re-read every pass: maxp (processes, default 8), reserve_gb (MemAvailable left after a new chunk's peak, default 60),
 minfree (lines "PATH GB": no new chunk while PATH has less free), fbp_peak_gb (55: a running FBP's
-peak, less its RSS, counts as used for its first fbp_ramp_s, 300 s), pause (exists: start nothing). A chunk's peak is ~1.8 x 128 x NY
-x NX bytes (maska.py; a running chunk's peak less its RSS counts as used); under DIR/stop_gb (default 10) GB available the youngest chunk is stopped (SIGSTOP), resumed above 2x that."""
+peak, less its RSS, counts as used for its first fbp_ramp_s, 300 s), max_psi (15: no new chunk while
+/proc/pressure/memory some avg10 is above it; 12-19, two FBPs + 8 chunks: pressure 37 %, a chunk 829 s, at 3 chunks 213 s), pause (exists: start nothing). A chunk's peak is ~1.2 x 128 x NY
+x NX bytes (maska.py; a running chunk's peak less its RSS counts as used); under DIR/stop_gb (default 10) GB available the youngest chunk is stopped (SIGSTOP to its process group: maska
+forks a pool worker; 12-19 the parent alone was stopped, the worker ran on), resumed above 2x that."""
 import os, sys, json, time, subprocess, signal
 D = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
 PY = os.environ.get("RECON_PY", sys.executable); T = os.environ.get("MASKT", "112"); NICE = os.environ.get("MASKA_NICE", "15")
@@ -32,6 +34,9 @@ def age(pid):   # seconds since the process started
     try: st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
     except OSError: return 1e9
     return float(open("/proc/uptime").read().split()[0]) - int(st[19]) / os.sysconf("SC_CLK_TCK")
+def psi():   # memory pressure: the share of the last 10 s some task stalled on memory (reclaim, swap-in)
+    try: return float(open("/proc/pressure/memory").readline().split()[1].split("=")[1])
+    except (OSError, IndexError, ValueError): return 0.0
 def log(m): print(time.strftime("%H:%M:%S"), m, flush=True)
 info = {}   # TAG -> (src, dst, chunks, peak GB)
 def jobs():
@@ -45,7 +50,7 @@ def jobs():
         if tag not in info:
             za = json.load(open(os.path.join(src, ".zarray"))); NZ, NY, NX = za["shape"]
             zs = sorted(int(d) for d in os.listdir(src) if d.isdigit() and os.path.isdir(os.path.join(src, d)))
-            info[tag] = (src, dst, zs, 1.8 * 128 * NY * NX / 1e9)
+            info[tag] = (src, dst, zs, 1.2 * 128 * NY * NX / 1e9)
             log(f"{tag}: {len(zs)} z chunks, ~{info[tag][3]:.1f} GB each")
         out.append(tag)
     return out
@@ -73,10 +78,10 @@ while True:
     owed += sum(max(0.0, knob("fbp_peak_gb", 55) - rss(q)) for q in fbps() if age(q) < knob("fbp_ramp_s", 300))   # and young FBPs' (they grow over minutes)
     live = [pid for pid in run if pid not in stopped]
     if av < stop and len(live) > 1:
-        pid = max(live, key=lambda q: run[q][4]); os.kill(pid, signal.SIGSTOP); stopped.append(pid); log(f"avail {av:.0f} GB: stopped {run[pid][0]} chunk {run[pid][1]}")
+        pid = max(live, key=lambda q: run[q][4]); os.killpg(pid, signal.SIGSTOP); stopped.append(pid); log(f"avail {av:.0f} GB: stopped {run[pid][0]} chunk {run[pid][1]}")
     elif stopped and av > 2 * stop + info[run[stopped[0]][0]][3]:
-        pid = stopped.pop(0); os.kill(pid, signal.SIGCONT); log(f"avail {av:.0f} GB: resumed {run[pid][0]} chunk {run[pid][1]}")
-    ok = not os.path.exists(os.path.join(D, "pause")) and not stopped
+        pid = stopped.pop(0); os.killpg(pid, signal.SIGCONT); log(f"avail {av:.0f} GB: resumed {run[pid][0]} chunk {run[pid][1]}")
+    ok = not os.path.exists(os.path.join(D, "pause")) and not stopped and psi() <= knob("max_psi", 15)
     try:
         for l in open(os.path.join(D, "minfree")):
             w = l.split()
@@ -88,7 +93,7 @@ while True:
         tag, cz = todo[0]; src, dst, zs, pk = info[tag]
         if av - owed - pk >= knob("reserve_gb", 60):
             lf = open(os.path.join(D, tag + ".log"), "a")
-            p = subprocess.Popen(["nice", "-n", NICE, PY, "-I", os.path.join(HERE, "maska.py"), src, dst, T, "1"], stdout=lf, stderr=subprocess.STDOUT,
+            p = subprocess.Popen(["nice", "-n", NICE, PY, "-I", os.path.join(HERE, "maska.py"), src, dst, T, "1"], stdout=lf, stderr=subprocess.STDOUT, start_new_session=True,
                                  env=dict(os.environ, MASKA_Z=str(cz)))
             run[p.pid] = (tag, cz, p, lf, time.time()); log(f"{tag} chunk {cz} started (pid {p.pid}, {len(run)} running, {av:.0f} GB available)")
             time.sleep(5); continue

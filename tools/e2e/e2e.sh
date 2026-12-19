@@ -23,7 +23,7 @@ EOS
 cat > $D/n2i.sh <<'EOS'
 unset RECON_GPU_LOCK RECON_GPU_YIELD; export CUDA_DEVICE_ORDER=PCI_BUS_ID
 [ -z "$RECON_PREFLIGHT" ] || sh $RECON_PREFLIGHT || exit 3
-export NWC_GEMM=bf16 NWC_TUNE=cached NWC_SEARCH=cached N2I_CODEC=volcomp ${N2I_TILE:+N2I_TILE=$N2I_TILE}
+export NWC_GEMM=bf16 NWC_STORE_BF16=${NWC_STORE_BF16:-100} NWC_TUNE=cached NWC_SEARCH=cached N2I_CODEC=volcomp ${N2I_TILE:+N2I_TILE=$N2I_TILE}
 rm -rf $OUT; exec $N2I volume $RECON_N2I_MODEL $IN $OUT --width 24 --below 95 --zr $M,$NC
 EOS
 T0=$(date +%s); echo "e2e: start $(date)"

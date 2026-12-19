@@ -21,25 +21,46 @@ def rchunk(cz, cy, cx):
     p = os.path.join(src, key(cz, cy, cx))
     if not os.path.exists(p): return None
     return np.frombuffer(dec.decode(open(p, "rb").read()), np.uint8).reshape(C, C, C)
-def slice_mask(v):   # v: (NY, NX) u8 -> keep (NY, NX) bool
+R = M.R
+def foam_slice(b, t):   # mask1756.mask_slice's foam alone (the rest of it, the papyrus mass, is not used here): same steps
+    mat = nd.median_filter(b, 3) > t
+    lab, n = nd.label(~mat)
+    edge = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
+    outer = np.isin(lab, list(edge))
+    core = nd.binary_erosion(mat, iterations=R)
+    cl, n = nd.label(core)
+    touch = np.unique(cl[nd.binary_dilation(outer, iterations=R + 2) & core])
+    foamcore = np.isin(cl, touch[touch > 0])
+    return nd.binary_dilation(foamcore, iterations=R + 1) & mat
+def up4(m, h, w):   # a 1/4 mask to (h, w) by 4 x 4 blocks
+    return np.repeat(np.repeat(m, 4, 0), 4, 1)[:h, :w]
+ZS = int(os.environ.get("MASKA_ZS", "4"))   # the case's mask on every ZS-th slice (it changes slowly in z); between, both neighbours'
+def lut(lab, n, ids):   # lab's labels in ids, as a bool image (np.isin on a label image, without the sort)
+    t = np.zeros(n + 1, bool); t[np.asarray(list(ids), np.int64)] = True; t[0] = False; return t[lab]
+def masks4(v):   # v: (NY, NX) u8 -> (keep4, fz4) on the 4 x 4-binned grid
     h, w = NY // 4 * 4, NX // 4 * 4
-    b = v[:h, :w].reshape(h // 4, 4, w // 4, 4).mean((1, 3)).astype(np.float32)
-    _, _, foam = M.mask_slice(b, T)
+    # the 4 x 4 means rounded to u8 (the median then runs on u8; the threshold T is in u8 levels)
+    b = ((v[:h, :w].reshape(h // 4, 4, w // 4, 4).sum((1, 3), dtype=np.uint16) + 8) >> 4).astype(np.uint8)
+    foam = foam_slice(b, T)
     fl, fn = nd.label(foam)   # the case is the big ring; small "foam" specks (thick papyrus touching outer air) are not
     if fn:
-        fa = nd.sum(foam, fl, np.arange(1, fn + 1)); foam = np.isin(fl, 1 + np.nonzero(fa >= 0.02 * fa.max())[0])
+        fa = np.bincount(fl.ravel(), minlength=fn + 1); fa[0] = 0; foam = lut(fl, fn, np.nonzero(fa >= 0.02 * fa.max())[0])
     sealed = nd.binary_closing(foam, iterations=12, border_value=0) | foam
     lab, n = nd.label(~sealed)
     edge = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
-    inner = ~sealed & ~np.isin(lab, list(edge))
+    inner = ~sealed & ~lut(lab, n, edge)
     inner = nd.binary_fill_holes(inner | (sealed & ~nd.binary_dilation(foam, iterations=1) & nd.binary_dilation(inner, iterations=12)))
-    keep4 = nd.binary_dilation(inner, iterations=1) & ~foam
-    fz4 = nd.binary_dilation(foam, iterations=1)
-    up = lambda m: np.kron(m, np.ones((4, 4), bool))
-    keep = np.zeros((NY, NX), bool); keep[:h, :w] = up(keep4)
-    fz = np.zeros((NY, NX), bool); fz[:h, :w] = up(fz4)
-    keep &= ~(fz & (v > T))
+    return nd.binary_dilation(inner, iterations=1) & ~foam, nd.binary_dilation(foam, iterations=1)
+def apply4(v, keep4, fz4):   # the full-resolution keep of slice v: keep4's blocks less the case's own voxels (> T) near the foam
+    h, w = NY // 4 * 4, NX // 4 * 4
+    keep = np.zeros((NY, NX), bool); keep[:h, :w] = up4(keep4, h, w)
+    ys, xs = np.nonzero(fz4)   # (only in the foam's bounding box)
+    if ys.size:
+        y0, y1, x0, x1 = ys.min() * 4, ys.max() * 4 + 4, xs.min() * 4, xs.max() * 4 + 4
+        keep[y0:y1, x0:x1] &= ~(up4(fz4[ys.min():ys.max() + 1, xs.min():xs.max() + 1], y1 - y0, x1 - x0) & (v[y0:y1, x0:x1] > T))
     return keep
+def slice_mask(v):   # v: (NY, NX) u8 -> keep (NY, NX) bool (one slice on its own)
+    return apply4(v, *masks4(v))
 def block(cz):
     z0, z1 = cz * C, min(NZ, cz * C + C)
     V = np.zeros((z1 - z0, NY, NX), np.uint8)
@@ -49,7 +70,11 @@ def block(cz):
             if a is not None:
                 y1, x1 = min(NY, cy * C + C), min(NX, cx * C + C)
                 V[:, cy * C:y1, cx * C:x1] = a[:z1 - z0, :y1 - cy * C, :x1 - cx * C]
-    K = np.stack([slice_mask(V[i]) for i in range(z1 - z0)])
+    n = z1 - z0; ss = sorted(set(list(range(0, n, ZS)) + [n - 1])); M4 = {i: masks4(V[i]) for i in ss}
+    K = np.zeros((n, NY, NX), bool)
+    for i in range(n):   # between two sampled slices: keep what either keeps, cut the case where both see it
+        a = max(j for j in ss if j <= i); b = min(j for j in ss if j >= i)
+        K[i] = apply4(V[i], M4[a][0] | M4[b][0], M4[a][1] & M4[b][1])
     st = dict(copied=0, dropped=0, recoded=0, kept_vox=int(K.sum()), mat_cut=int(((V > T) & ~K).sum()))
     for cy in range((NY + C - 1) // C):
         for cx in range((NX + C - 1) // C):

@@ -29,7 +29,7 @@ rm -rf $OUT; exec $N2I volume $RECON_N2I_MODEL $IN $OUT --width 24 --below 95 --
 EOS
 T0=$(date +%s); echo "e2e: start $(date)"
 # PIPE=1 (default): on the scan's GPU, FBP of slab k+1 (CPU decode-bound) runs while N2I of slab k does, both gpurun -c (shared:
-# N2I NWC_VRAM N2IVRAM 9000M, FBP 6000M and --slab 8); FBP slabs then go to the fast drive (two live per scan; /dev/shm too small for
+# N2I NWC_VRAM N2IVRAM 9000M, FBP 6000M and --slab FBPSLAB, 4: 5.6 GB on the device for a full-width scan, 8.4 at 8, byte-identical); FBP slabs then go to the fast drive (two live per scan; /dev/shm too small for
 # two scans). A shared FBP or N2I that fails is run again exclusively. PIPE=0: the old sequential loop.
 geom() { s=$(( ZLO + $1 * CORE )); z0=$(( s - 128 > ZLO ? s - 128 : ZLO )); m=$(( s - z0 )); ce=$(( s + CORE - 1 < ZHI ? s + CORE - 1 : ZHI ))
   nc=$(( ce - s + 1 )); z1=$(( ce + 128 < ZHI ? ce + 128 : ZHI )); nz=$(( z1 - z0 + 1 )); }
@@ -52,7 +52,7 @@ k4() {   # slab $1: its case masks from its FBP slab, $D/k4_$1.npz and $D/k4_$1_
 fbp() {   # slab $1 [x: exclusive]
   geom $1
   if [ "${PIPE:-1}" = 1 ] && [ "$2" != x ]; then
-    NWC_VRAM=6000M sh $GR -g ${GPU:-recon} -c -e 3600 env ${FBPDRV:+MCUDA_DRIVER=$FBPDRV} S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr FBPX="--slab 8" sh $D/fbp.sh > $D/fbp$1.log 2>&1
+    NWC_VRAM=6000M sh $GR -g ${GPU:-recon} -c -e 3600 env ${FBPDRV:+MCUDA_DRIVER=$FBPDRV} S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr FBPX="--slab ${FBPSLAB:-4}" sh $D/fbp.sh > $D/fbp$1.log 2>&1
   else sh $GR -g ${GPU:-recon} -e 3600 env ${FBPDRV:+MCUDA_DRIVER=$FBPDRV} S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr sh $D/fbp.sh > $D/fbp$1.log 2>&1; fi
 }
 n2i() {   # slab $1 [x]; writes $D/n2i$1.rc

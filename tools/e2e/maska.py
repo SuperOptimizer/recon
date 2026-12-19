@@ -22,16 +22,20 @@ def rchunk(cz, cy, cx):
     if not os.path.exists(p): return None
     return np.frombuffer(dec.decode(open(p, "rb").read()), np.uint8).reshape(C, C, C)
 R = M.R
-def foam_slice(b, t):   # mask1756.mask_slice's foam alone (the rest of it, the papyrus mass, is not used here): same steps
+SEALS = [int(x) for x in os.environ.get("MASKA_SEAL", "12,24,48").split(",")]   # binned px: the case's gaps closed before the outside air is found
+def foam_slice(b, t, S):   # -> (foam, outer): the case ring and the air outside it, on the binned slice b, the material's gaps sealed by S
     mat = nd.median_filter(b, 3) > t
-    lab, n = nd.label(~mat)
+    # the air outside the case, from the material with its gaps closed: where the case ring is open (the film's exit, a break), the
+    # outside air otherwise reaches the gap around the scroll, and every papyrus surface it touches counted as case (12-19: 0608p's
+    # mask A zeroed most of the scroll body: 10.5 % of z 6000's material kept)
+    lab, n = nd.label(~(nd.binary_closing(mat, iterations=S, border_value=0) | mat))
     edge = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
     outer = np.isin(lab, list(edge))
     core = nd.binary_erosion(mat, iterations=R)
     cl, n = nd.label(core)
     touch = np.unique(cl[nd.binary_dilation(outer, iterations=R + 2) & core])
     foamcore = np.isin(cl, touch[touch > 0])
-    return nd.binary_dilation(foamcore, iterations=R + 1) & mat
+    return nd.binary_dilation(foamcore, iterations=R + 1) & mat, outer
 def up4(m, h, w):   # a 1/4 mask to (h, w) by 4 x 4 blocks
     return np.repeat(np.repeat(m, 4, 0), 4, 1)[:h, :w]
 ZS = int(os.environ.get("MASKA_ZS", "4"))   # the case's mask on every ZS-th slice (it changes slowly in z); between, both neighbours'
@@ -41,15 +45,17 @@ def masks4(v):   # v: (NY, NX) u8 -> (keep4, fz4) on the 4 x 4-binned grid
     h, w = NY // 4 * 4, NX // 4 * 4
     # the 4 x 4 means rounded to u8 (the median then runs on u8; the threshold T is in u8 levels)
     b = ((v[:h, :w].reshape(h // 4, 4, w // 4, 4).sum((1, 3), dtype=np.uint16) + 8) >> 4).astype(np.uint8)
-    foam = foam_slice(b, T)
-    fl, fn = nd.label(foam)   # the case is the big ring; small "foam" specks (thick papyrus touching outer air) are not
-    if fn:
-        fa = np.bincount(fl.ravel(), minlength=fn + 1); fa[0] = 0; foam = lut(fl, fn, np.nonzero(fa >= 0.02 * fa.max())[0])
-    sealed = nd.binary_closing(foam, iterations=12, border_value=0) | foam
-    lab, n = nd.label(~sealed)
-    edge = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
-    inner = ~sealed & ~lut(lab, n, edge)
-    inner = nd.binary_fill_holes(inner | (sealed & ~nd.binary_dilation(foam, iterations=1) & nd.binary_dilation(inner, iterations=12)))
+    for S in SEALS:   # the smallest seal that leaves an enclosed interior (a wider gap in the ring: the next)
+        foam, outer = foam_slice(b, T, S)
+        fl, fn = nd.label(foam)   # the case is the big ring; small "foam" specks (thick papyrus touching outer air) are not
+        if fn:
+            fa = np.bincount(fl.ravel(), minlength=fn + 1); fa[0] = 0; foam = lut(fl, fn, np.nonzero(fa >= 0.02 * fa.max())[0])
+        inner = ~outer & ~foam   # everything the sealed outline encloses that is not the case: papyrus, flakes, film, the air gap
+        il, n_ = nd.label(inner)   # its big parts (small ones: thin material stuck to the case's outside, never foam)
+        if n_:
+            ia = np.bincount(il.ravel(), minlength=n_ + 1); ia[0] = 0; inner = lut(il, n_, np.nonzero(ia >= 0.1 * ia.max())[0])
+        if inner.sum() >= 0.002 * inner.size: break
+    inner = nd.binary_fill_holes(inner)
     return nd.binary_dilation(inner, iterations=1) & ~foam, nd.binary_dilation(foam, iterations=1)
 def apply4(v, keep4, fz4):   # the full-resolution keep of slice v: keep4's blocks less the case's own voxels (> T) near the foam
     h, w = NY // 4 * 4, NX // 4 * 4

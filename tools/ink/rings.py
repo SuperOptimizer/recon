@@ -1,9 +1,5 @@
 # ring check near the axis (inner box: axis at box column 584, row 311 in our y-up frame): mean over the box's voxels in 1-px radius
 # bins, its high-pass (minus a 9-px running mean) sd = ring amplitude; published from its chunks for comparison
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import sys, os, numpy as np
 nz,ny,nx=128,512,512
 def rings(v):   # v: (z, row, col) with row = y index in our y-up frame

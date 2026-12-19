@@ -1,7 +1,7 @@
 /* recon ingest helpers: a scan's raw BM18 HDF5 files (the public open-data bucket's projections/<ts>/ tree) into recon's own containers,
    one file at a time, so a fetch -> convert -> delete pipeline (tools/ingest.sh) never holds more than a few raw files:
      recon pbraw --in X.h5 --out X.h5.pbd --noise noise.txt [--step 0.5] [--band 32] [--lossless 1] [--source KEY] [--etag E] [--size N]
-       a raw det3 container into a PBC1 container (src/ultra/upc.c): projections quantised at --step sigma of the noise model (pcodec's
+       a raw BM18 detector container (detN, from the file) into a PBC1 container (src/ultra/upc.c): projections quantised at --step sigma of the noise model (pcodec's
        variance-stabilised quantiser, pc_quantise), darks and flats (--lossless 1) kept value for value (one cell per distinct value);
        decoded back and compared before it is written (as .part, then renamed)
      recon pbnoise --dark D.h5 --flat F.h5 --out noise.txt
@@ -21,8 +21,8 @@ static int raw_frames(const char *path, uint16_t **z, int *n, int *H, int *W)
     size_t rn;
     uint8_t *rb = read_all(path, &rn);
     h5ds D;
-    if (!rb || h5_dataset(rb, rn, "/entry_0000/instrument/det3/data", &D) || D.ndim != 3 || D.esize != 2)
-        return free(rb), fprintf(stderr, "pbraw: %s: no u16 det3 frames\n", path), -1;
+    if (!rb || h5_det_frames(rb, rn, &D) || D.ndim != 3 || D.esize != 2)
+        return free(rb), fprintf(stderr, "pbraw: %s: no u16 detector frames\n", path), -1;
     *n = (int)D.dim[0], *H = (int)D.dim[1], *W = (int)D.dim[2];
     *z = xmalloc((size_t)D.fbytes * *n);
     for (int i = 0; i < *n; i++) memcpy((uint8_t *)*z + D.fbytes * i, rb + D.frame[i], D.fbytes);
@@ -97,7 +97,7 @@ static int cmd_pbraw(int argc, char **argv)
     free(z), free(q), free(cell), free(s), free(box), free(G.f);
     return 0;
 }
-RECON_CMD(pbraw, cmd_pbraw, "a raw BM18 det3 container into a pband container (0.5 sigma, or lossless for darks / flats): pbraw --in X.h5 --out X.h5.pbd --noise F");
+RECON_CMD(pbraw, cmd_pbraw, "a raw BM18 detector container into a pband container (0.5 sigma, or lossless for darks / flats): pbraw --in X.h5 --out X.h5.pbd --noise F");
 
 static int cmd_pbnoise(int argc, char **argv)
 {

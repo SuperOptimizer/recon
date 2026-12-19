@@ -13,15 +13,15 @@ export PREFIX OUT RECON=${RECON:-recon} STEP=${STEP:-0.5} MINFREE_GB=${MINFREE_G
 BUCKET=https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com
 HERE=$(cd "$(dirname "$0")" && pwd)
 I=$OUT/.ingest; export INGEST_TMP=${INGEST_TMP:-$I/tmp}
-mkdir -p $INGEST_TMP || exit 1
+mkdir -p $I $INGEST_TMP || exit 1
 [ -s $I/keys.tsv ] || python3 -I $HERE/s3list.py "$PREFIX/" $I/keys.tsv || exit 1
 if [ -n "${FILTER:-}" ]; then   # (a part of the scan: the keys matching this extended regex, plus every non-frame file and the first dark / flat files)
-  grep -E "$FILTER|/det3_0000\.h5	|^[^	]*/[^/]*_0001\.h5	" $I/keys.tsv > $I/keys.sel || exit 1
-  grep -v '/det3_' $I/keys.tsv >> $I/keys.sel; sort -u $I/keys.sel -o $I/keys.sel; K=$I/keys.sel
+  grep -E "$FILTER|/det[0-9]_0000\.h5	|^[^	]*/[^/]*_0001\.h5	" $I/keys.tsv > $I/keys.sel || exit 1
+  grep -Ev '/det[0-9]_' $I/keys.tsv >> $I/keys.sel; sort -u $I/keys.sel -o $I/keys.sel; K=$I/keys.sel
 else K=$I/keys.tsv; fi
 T0=$(date +%s)
 # metadata first (masters: the scans' kinds and geometry come from them)
-grep -v '/det3_' $K | while IFS='	' read k sz et; do sh $HERE/ingest1.sh "$k" "$sz" "$et" zst || exit 1; done || exit 1
+grep -Ev '/det[0-9]_' $K | while IFS='	' read k sz et; do sh $HERE/ingest1.sh "$k" "$sz" "$et" zst || exit 1; done || exit 1
 $RECON info --scroll $OUT > $I/info.txt 2>&1 || { echo "ingest: recon info failed, see $I/info.txt"; exit 1; }
 : > $I/jobs
 for part in $(ls $OUT); do
@@ -31,15 +31,15 @@ for part in $(ls $OUT); do
   dark=$(echo "$kinds" | awk '$2 == "dark" {print $1; exit}'); flat=$(echo "$kinds" | awk '$2 == "flat" {print $1; exit}')
   nz=$OUT/$part/$acq/noise.txt
   if [ ! -s $nz ]; then   # the part's noise model from its first dark and flat files (the flat fetched raw for it, then dropped)
-    fk=$(grep "/$part/$acq/scan$(printf %04d $flat)/det3_0000.h5	" $I/keys.tsv | cut -f1)
-    dk=$(grep "/$part/$acq/scan$(printf %04d $dark)/det3_0000.h5	" $I/keys.tsv)
+    fk=$(grep "/$part/$acq/scan$(printf %04d $flat)/det[0-9]_0000.h5	" $I/keys.tsv | cut -f1)
+    dk=$(grep "/$part/$acq/scan$(printf %04d $dark)/det[0-9]_0000.h5	" $I/keys.tsv)
     ftmp=$INGEST_TMP/noiseflat_$part.h5
     curl -s -f -o $ftmp "$BUCKET/$fk" || exit 1
     sh $HERE/ingest1.sh "$(echo "$dk" | cut -f1)" "$(echo "$dk" | cut -f2)" "$(echo "$dk" | cut -f3)" noise $ftmp || exit 1
     rm -f $ftmp
   fi
-  grep "/$part/$acq/scan[0-9]*/det3_" $K | while IFS='	' read k sz et; do
-    s=$(echo "$k" | sed 's|.*/scan0*\([0-9]*\)/det3_.*|\1|')
+  grep "/$part/$acq/scan[0-9]*/det[0-9]_" $K | while IFS='	' read k sz et; do
+    s=$(echo "$k" | sed 's|.*/scan0*\([0-9]*\)/det[0-9]_.*|\1|')
     kind=$(echo "$kinds" | awk -v s=$s '$1 == s {print $2}')
     case $kind in dark|flat) m=lossless;; proj) m=proj;; *) continue;; esac
     printf '%s %s %s %s %s\n' "$k" "$sz" "$et" "$m" "$nz" >> $I/jobs

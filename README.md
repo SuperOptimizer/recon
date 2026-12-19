@@ -300,7 +300,10 @@ Each judged by eye against the default on the same crops, with split-half checks
   sharper (edge 1.18 -> 1.14 / 1.29 -> 1.23 px) and noisier (+10-12 %), S/N +0.4..+2 % on the dense box but -0.6..-13 % on the outer
   one, FSC top shell +0.01-0.02. Finer angular bins (`--fine 1`, close to backprojecting each exposure at its own angle): S/N +3..+10 %
   in the top two shells, +0..+2 % below, noise -4..-5 %, edges +0.01-0.03 px, FSC within 0.01; it runs outside the super-slab
-  window, so it costs a volume's speed: an option until the window supports it. The paper's reduced delta/beta with a Tikhonov
+  window, so it costs a volume's speed: an option until the window supports it. After N2I (0306B boxes d / o, 2026-12-18) the gain shrinks to S/N +0.5..+1.5 % in the low and mid
+  shells, span flat / +0.014, frc and line .34-.44 up on d and down on o, for +40 % backprojection time: `--fine 1` stays opt-in
+  (final re-runs), V0 is the e2e default. The MTF deconvolution `--mtf 1.0,0.5` and the reduced-delta/beta NRT recipe also lose after
+  N2I (top-shell S/N -25 % / span -0.05) The paper's reduced delta/beta with a Tikhonov
   deconvolution of the detector MTF (`--delta-beta 160 --mtf 1.15,0.1`): edges 0.82 / 0.89 px, noise x1.8-1.9, S/N -3 % below
   0.2 cyc/px and +3..+12 % above, FSC top shell -0.05: a sharper operating point, not a better one by our two measures
 - the half-acquisition stitch seam (HA and TA overlap at r ~1895-2317 px from the axis): rings there 0.0002-0.0003 1/cm (5 % of the

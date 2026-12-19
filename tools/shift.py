@@ -1,9 +1,5 @@
 # local sub-voxel shift field between ours and published: per 64x64 tile on several slices, least squares
 # pub ~ a*ours + b + sx*d/dx + sy*d/dy + sz*d/dz (ours) ; shift in voxels of ours that best matches published
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import numpy as np, os, sys
 exec(open('cmp_load.py').read())
 gz,gy,gx=np.gradient(r)

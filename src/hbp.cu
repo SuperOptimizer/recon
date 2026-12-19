@@ -27,11 +27,31 @@ __device__ __forceinline__ float keys(float p0, float p1, float p2, float p3, fl
 {
     return p1 + 0.5f * t * (p2 - p0 + t * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3 + t * (3.0f * (p1 - p2) + p3 - p0)));
 }
+/* Lanczos-3 through r[i-2] .. r[i+3] at i + t, the weights normalised to sum 1 (--interp 2) */
+__device__ __forceinline__ float lz3(const float *r, int i, float t)
+{
+    float s = 0, w = 0;
+#pragma unroll
+    for (int k = -2; k <= 3; k++) {
+        const float x = (float)k - t, px = 3.14159265f * x;
+        const float c = fabsf(x) < 1e-6f ? 1.0f : 3.0f * __sinf(px) * __sinf(px / 3.0f) / (px * px);
+        s += c * r[i + k], w += c;
+    }
+    return s / w;
+}
+/* sample i + t of r (length L): linear, Keys (interp 1) or Lanczos-3 (2) where its taps fit */
+__device__ __forceinline__ float samp(const float *r, int L, int i, float t, int interp)
+{
+    if (interp == 2 && i >= 2 && i + 3 < L) return lz3(r, i, t);
+    if (interp && i >= 1 && i + 2 < L) return keys(r[i - 1], r[i], r[i + 1], r[i + 2], t);
+    return r[i] + t * (r[i + 1] - r[i]);
+}
 __device__ __forceinline__ float rowat(const float *__restrict__ r, int Wo, float U, int interp)
 {
     if (!(U >= 0.0f && U < (float)(Wo - 1))) return 0.0f;
     const int i = (int)U;
     const float t = U - i, a = __ldg(r + i), b = __ldg(r + i + 1);
+    if (interp == 2 && i >= 2 && i + 3 < Wo) return lz3(r, i, t);
     if (interp && i >= 1 && i + 2 < Wo) return keys(__ldg(r + i - 1), a, b, __ldg(r + i + 2), t);
     return a + t * (b - a);
 }
@@ -330,8 +350,7 @@ __global__ void tile_k(hbp_geo g, int T, int PG, int L, float os, int ntx, int t
                         const float u = h + ox * sc[a].x + oy * sc[a].y;
                         const int i = (int)u;
                         const float t = u - i, *r = sh + a * L;
-                        if (g.interp && i >= 1 && i + 2 < L) s += keys(r[i - 1], r[i], r[i + 1], r[i + 2], t);
-                        else s += r[i] + t * (r[i + 1] - r[i]);
+                        s += samp(r, L, i, t, g.interp);
                     }
                 acc[(cxi / 32) * rows + k] += s;
             }
@@ -389,8 +408,7 @@ __global__ void tile_t(hbp_geo g, int PG, int L, float os, int ntx, int t0, cons
                         const float u = h + ox * sc[a].x + oy * sc[a].y;
                         const int i = (int)u;
                         const float tt = u - i, *r = sh + a * L;
-                        if (g.interp && i >= 1 && i + 2 < L) s += keys(r[i - 1], r[i], r[i + 1], r[i + 2], tt);
-                        else s += r[i] + tt * (r[i + 1] - r[i]);
+                        s += samp(r, L, i, tt, g.interp);
                     }
                 acc[c * ROWS + k] += s;
             }
@@ -536,8 +554,7 @@ __global__ void tile_t2(hbp_geo g, int PG, int L, float os, int ntx, int t0, con
                         const float u = h + ox * sc[a].x + oy * sc[a].y;
                         const int i = (int)u;
                         const float tt = u - i, *r = sh0 + a * L, *q = sh1 + a * L;
-                        if (g.interp && i >= 1 && i + 2 < L) s0 += keys(r[i - 1], r[i], r[i + 1], r[i + 2], tt), s1 += keys(q[i - 1], q[i], q[i + 1], q[i + 2], tt);
-                        else s0 += r[i] + tt * (r[i + 1] - r[i]), s1 += q[i] + tt * (q[i + 1] - q[i]);
+                        s0 += samp(r, L, i, tt, g.interp), s1 += samp(q, L, i, tt, g.interp);
                     }
                 acc0[c * ROWS + k] += s0, acc1[c * ROWS + k] += s1;
             }

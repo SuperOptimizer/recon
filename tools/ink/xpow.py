@@ -1,10 +1,6 @@
 # signal-only tangential / radial power from split pairs: the cross-power Re(F_A conj F_B) of the two angular halves (independent
 # noise) per 64^2 papyrus patch of the outer box, in bands, tangential (|cos| < 0.39 to the radius) and radial (> 0.92).
 # usage: xpow.py LABEL A.f32 B.f32 [LABEL A B ...]   (BOXXY env: box x0,y0)
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import sys, os, numpy as np
 nz,ny,nx=128,512,512; x0,y0=[int(t) for t in os.environ.get("BOXXY","2808,-887").split(",")]
 P=64; fy=np.fft.fftfreq(P)[:,None]; fx=np.fft.fftfreq(P)[None,:]; fr=np.hypot(fx,fy); win=np.outer(np.hanning(P),np.hanning(P))

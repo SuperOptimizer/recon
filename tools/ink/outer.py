@@ -1,9 +1,5 @@
 # outer-winding box (r 3150..3770 px): tangential vs radial high-frequency power per 64^2 patch, paired across variants (same structure,
 # so a change in T/R between variants is the reconstruction's, not the papyrus'). Box: Z0 -7064, x0 -3600, y0 600, 512 x 512, dx 1.
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import sys, os, numpy as np
 fs=sys.argv[1:]
 import os as _o

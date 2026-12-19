@@ -122,7 +122,7 @@ static void one(void *u, int64_t k)
         size_t rn;
         uint8_t *rb = read_all(rp, &rn);
         static _Thread_local h5ds D;
-        if (!rb || h5_dataset(rb, rn, "/entry_0000/instrument/det3/data", &D) || D.ndim != 3 || D.esize != 2 || (int)D.dim[0] < F.n ||
+        if (!rb || h5_det_frames(rb, rn, &D) || D.ndim != 3 || D.esize != 2 || (int)D.dim[0] < F.n ||
             (int)D.dim[1] != F.H || (int)D.dim[2] != F.W) {
             fprintf(stderr, "pbconv: no raw frames matching %s in %s: skipped\n", src, rp);
             free(rb), free(F.f), free(c), J->done++;
@@ -233,7 +233,7 @@ static int cmd_pbconv(int argc, char **argv)
         size_t k = 0;
         for (size_t i = 0; i < nfiles; i++) {
             const char *b = strrchr(files[i], '/');
-            if (!strstr(b ? b : files[i], "det3_") || strstr(files[i], only)) files[k++] = files[i];
+            if (!h5_is_det_file(b ? b : files[i]) || strstr(files[i], only)) files[k++] = files[i];
             else free(files[i]);
         }
         nfiles = k;
@@ -247,7 +247,7 @@ static int cmd_pbconv(int argc, char **argv)
             const char *b = strrchr(files[i], '/');
             char key[4200];
             snprintf(key, sizeof key, "%s\n", files[i]);
-            if (!strstr(b ? b : files[i], "det3_") || strstr(L, key)) files[k++] = files[i];
+            if (!h5_is_det_file(b ? b : files[i]) || strstr(L, key)) files[k++] = files[i];
             else free(files[i]);
         }
         nfiles = k, free(L);
@@ -269,7 +269,7 @@ static int cmd_pbconv(int argc, char **argv)
 }
 RECON_CMD(pbconv, cmd_pbconv, "projection containers into pband containers, the same tree elsewhere: pbconv --scroll DIR --out DIR [--band 32] [--only SUBSTR] [--list FILE]");
 
-/* recon h5frames: the u16 frames of a raw detector file (HDF5, /entry_0000/instrument/det3/data) as one u16 zarr (zf), a chunk a frame,
+/* recon h5frames: the u16 frames of a raw detector file (HDF5, /entry_0000/instrument/detN/data) as one u16 zarr (zf), a chunk a frame,
    for evaluation tools (the frames are not contiguous in the HDF5 file) */
 static int cmd_h5frames(int argc, char **argv)
 {
@@ -280,7 +280,7 @@ static int cmd_h5frames(int argc, char **argv)
     size_t n;
     uint8_t *b = read_all(fn, &n);
     static h5ds D;
-    if (!b || h5_dataset(b, n, "/entry_0000/instrument/det3/data", &D) || D.ndim != 3 || D.esize != 2) return fprintf(stderr, "h5frames: no frames in %s\n", fn), free(b), 1;
+    if (!b || h5_det_frames(b, n, &D) || D.ndim != 3 || D.esize != 2) return fprintf(stderr, "h5frames: no frames in %s\n", fn), free(b), 1;
     uint8_t *c = xmalloc(D.dim[0] * D.fbytes);
     int bad = 0;
     for (uint64_t i = 0; !bad && i < D.dim[0]; i++)

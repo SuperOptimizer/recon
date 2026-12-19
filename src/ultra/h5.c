@@ -415,3 +415,20 @@ int h5_double(const uint8_t *b, uint64_t n, const char *path, double *v)
     free(a);
     return ok ? 0 : -1;
 }
+
+int h5_det_frames(const uint8_t *b, uint64_t n, h5ds *D)
+{
+    for (int k = 0; k < 10; k++) {
+        char p[64];
+        snprintf(p, sizeof p, "/entry_0000/instrument/det%d/data", k);
+        if (!h5_dataset(b, n, p, D)) return 0;
+    }
+    return -1;
+}
+
+int h5_is_det_file(const char *name)
+{
+    const char *b = strrchr(name, '/');
+    b = b ? b + 1 : name;
+    return !strncmp(b, "det", 3) && b[3] >= '0' && b[3] <= '9' && b[4] == '_';
+}

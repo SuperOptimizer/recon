@@ -125,6 +125,14 @@ void upc_cached(const char *src, char *out, int cap)
         if (!stat(src, &st)) pthread_mutex_lock(&mu), src_b += (double)st.st_size, pthread_mutex_unlock(&mu);
         return;
     }
+    /* a converted tree holds X.h5.pbd for X.h5.upc (upc_read's load_tree): cache that file (the decoder reads either by content);
+       before, every .pbd tree (the NAS ingests) bypassed the cache and was read over the share each time */
+    char alt[1200];
+    const size_t sl = strlen(src);
+    if (sl > 4 && sl < sizeof alt && !strcmp(src + sl - 4, ".upc") && stat(src, &st)) {
+        memcpy(alt, src, sl - 4), memcpy(alt + sl - 4, ".pbd", 5);
+        if (!stat(alt, &st)) src = alt;
+    }
     /* key: the source path with '/' -> '~' (unique, readable) */
     char key[512];
     const char *s = src;

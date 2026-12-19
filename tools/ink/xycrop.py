@@ -2,10 +2,6 @@
 # through the measured factor (published f32 = 0.48 x ours in 1/cm; the published u8 window -0.03..0.145 is ours -0.0625..0.302).
 # A second row: 2x zoom (nearest) of the 128 x 128 patch with the strongest sheet edges in the published panel.
 # usage: xycrop.py OUT.png PUBDIR z0,y0,x0 nz,ny,nx ZSLICE LABEL=FILE.f32 ...
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import sys, os, numpy as np
 from PIL import Image, ImageDraw
 out,pd=sys.argv[1],sys.argv[2]

@@ -4,7 +4,7 @@ extern "C" {
 #endif
 #include <stdint.h>
 /* One BM18 acquisition ("part": HA, TA, ...) of a scroll as ingested: <scroll>/<part>/<name>_0001/<name>_0001.h5.upc (the BLISS master)
-   and scanNNNN/det3_KKKK.h5.upc (frames_per_file frames each). Everything here is read from the master. */
+   and scanNNNN/<det>_KKKK.h5.upc (det from the master) (frames_per_file frames each). Everything here is read from the master. */
 enum { ACQ_PROJ = 0, ACQ_FLAT = 1, ACQ_DARK = 2 };
 enum { ACQ_MAXSCAN = 16, ACQ_MAXPART = 4 };
 typedef struct {
@@ -21,6 +21,7 @@ typedef struct {
     char name[64];   /* "HA" */
     char dir[1024];  /* .../<name>_0001 */
     int H, W, fpf;   /* detector rows, columns; frames per file */
+    char det[8];     /* the detector: "det3" (0306B, 0125), "det4" (the 8.139 um scans); its frame files are scanNNNN/<det>_KKKK */
     double yrot;     /* lateral stage position of the rotation axis, mm */
     double energy_kev, dist_mm, eff_dist_mm, src_mm, pix_um;
     int ns;

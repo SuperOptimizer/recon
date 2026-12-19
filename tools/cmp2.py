@@ -1,7 +1,3 @@
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import numpy as np, sys
 a=np.fromfile(sys.argv[1],np.float32).reshape(-1,512,512)
 b=np.fromfile(sys.argv[2],np.float32).reshape(-1,512,512)

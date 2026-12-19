@@ -109,7 +109,10 @@ struct fcache {
     int *js, *jf;
     _Atomic int bad;
     _Atomic int64_t ns, frames;
+    _Atomic int64_t st_dec, st_need, st_pre;   /* RECON_DEC_STATS: frame-rows decoded, frame-rows the box needs, prefix frames */
     int sldc;             /* the bands are glare-corrected (prep_sld), trimmed to the rows the box needs */
+    const fcache *prev;   /* the previous window's frames (rctx_fcache_reuse): rows it holds are copied, not decoded again */
+    _Atomic int64_t reused;   /* frame-rows copied from prev */
 };
 
 /* file (si, fj)'s frames 0 .. n-1, rows [a0, a1), copied from the window into F (the caller frees F[p].f, as upc_read's). 1 when the
@@ -135,6 +138,35 @@ static int fc_get(const fcache *c, int si, int fj, int n, int a0, int a1, int np
     return 1;
 }
 
+
+/* file (si, fj) part p's frames 0 .. n-1, rows [A0, A1) as u16 cells: the rows the previous window's entry holds (decoded to as many
+   frames or more: a frame's cells do not depend on how far the decode went) copied, only the rest decoded. Windows move along the
+   rows, so the held rows are a prefix or a suffix of [A0, A1); otherwise everything is decoded. Per-slab band reuse (decode once) */
+static int fc_read_q(fcache *c, int si, int fj, int p, const char *path, upc_frames *F, int n, int A0, int A1)
+{
+    const fcache *pv = c->prev;
+    const fc_file *pe = pv && si < pv->nscan && fj < pv->nfile ? pv->f[(size_t)si * pv->nfile + fj] : nullptr;
+    const upc_frames *Q = pe ? &pe->F[p] : nullptr;
+    const int o0 = pe && pe->a0 > A0 ? pe->a0 : A0, o1 = pe && pe->a1 < A1 ? pe->a1 : A1;
+    if (!Q || !Q->q || pe->n < n || o1 - o0 < 32 || (o0 > A0 && o1 < A1)) return upc_read_q(path, F, n, A0, A1);
+    upc_frames D = {0};
+    const int d0 = o0 > A0 ? A0 : o1, d1 = o0 > A0 ? o0 : A1;   /* the rows still to decode (none when the held ones cover it all) */
+    if (d1 > d0 && upc_read_q(path, &D, n, d0, d1)) return -1;
+    if (d1 > d0 && (D.W != Q->W || D.ncell != Q->ncell)) return free(D.q), free(D.cell), upc_read_q(path, F, n, A0, A1);
+    const int H = A1 - A0, W = Q->W, nd = d1 - d0, nq = Q->H;
+    *F = (upc_frames){.n = n, .H = H, .W = W, .Hfull = Q->Hfull, .step = Q->step, .ncell = Q->ncell};
+    F->q = xmalloc(sizeof(uint16_t) * (size_t)n * H * W);
+    F->cell = xmalloc(sizeof(float) * (size_t)Q->ncell);
+    memcpy(F->cell, Q->cell, sizeof(float) * (size_t)Q->ncell);
+    for (int i = 0; i < n; i++) {
+        uint16_t *d = F->q + (size_t)i * H * W;
+        memcpy(d + (size_t)(o0 - A0) * W, Q->q + ((size_t)i * nq + (o0 - pe->a0)) * W, sizeof(uint16_t) * (size_t)(o1 - o0) * W);
+        if (nd > 0) memcpy(d + (size_t)(d0 - A0) * W, D.q + (size_t)i * nd * W, sizeof(uint16_t) * (size_t)nd * W);
+    }
+    free(D.q), free(D.cell), free(D.f);
+    c->reused += (int64_t)n * (o1 - o0);
+    return 0;
+}
 static void fc_fill(void *u, int64_t ji)
 {
     fcache *c = u;
@@ -152,7 +184,10 @@ static void fc_fill(void *u, int64_t ji)
         acq_file(&A->p[p], acq_find(&A->p[p], ACQ_PROJ, si), fj, path, sizeof path);
         static int f32w = -1;   /* RECON_FC_F32=1: the window as f32 even for a pband tree (A/B only; the sizing still counts u16) */
         if (f32w < 0) f32w = getenv("RECON_FC_F32") && *getenv("RECON_FC_F32") == '1';
-        if ((c->sldc || f32w ? upc_read : upc_read_q)(path, &e->F[p], e->n, A0, A1)) {
+        int rr;
+        if (!c->sldc && !f32w) rr = fc_read_q(c, si, fj, p, path, &e->F[p], e->n, A0, A1);
+        else rr = upc_read(path, &e->F[p], e->n, A0, A1);
+        if (rr) {
             fprintf(stderr, "roi: cannot read %s\n", path);
             c->bad = 1;
             for (int q = 0; q < p; q++) free(e->F[q].f), free(e->F[q].q), free(e->F[q].cell);
@@ -180,6 +215,24 @@ static void fc_fill(void *u, int64_t ji)
     }
     c->f[(size_t)si * c->nfile + fj] = e;
     c->ns += (int64_t)((now_s() - t) * 1e9), c->frames += e->n;
+    if (getenv("RECON_DEC_STATS")) {   /* the decode's redundancy: rows decoded per frame vs rows the box needs, and the prefix */
+        const int64_t kb = X->kbase[si], f0 = (int64_t)fj * A->p[0].fpf;
+        int64_t need = 0, first = -1;
+        for (int64_t f = f0; f <= f0 + e->n - 1; f++) {
+            if (!c->need[kb + f]) continue;
+            int r0, r1;
+            fbp_rows(c->G, c->R, (int)(kb + f), &r0, &r1);
+            if (r1 > r0) need += r1 - r0, first = first < 0 ? f - f0 : first;
+        }
+        c->st_dec += (int64_t)e->n * (A1 - A0) * A->np, c->st_need += need * A->np, c->st_pre += first > 0 ? first : 0;
+    }
+    if (getenv("RECON_DEC_DUMP")) {   /* (file, rows decoded, frames decoded) per window job, for the band-reuse estimate */
+        static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&mu);
+        FILE *df = fopen(getenv("RECON_DEC_DUMP"), "a");
+        if (df) fprintf(df, "%d %d %d %d %d\n", si, fj, A0, A1, e->n), fclose(df);
+        pthread_mutex_unlock(&mu);
+    }
 }
 
 static fcache *fc_plan(const rctx *X, const fbp_geo *G, const fbp_roi *R, int *nj)
@@ -216,10 +269,12 @@ double rctx_fcache_bytes(const rctx *X, const fbp_geo *G, const fbp_roi *R)
     return b;
 }
 
-fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o)
+fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o) { return rctx_fcache_reuse(X, G, R, o, nullptr); }
+fcache *rctx_fcache_reuse(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o, const fcache *prev)
 {
     int nj;
     fcache *c = fc_plan(X, G, R, &nj);
+    c->prev = prev;
     c->sldc = X->P.sld_f > 0;
     double io0[4], io1[4];
     upc_io(io0);
@@ -231,8 +286,12 @@ fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o)
                        .io_miss_b = io1[1] - io0[1], .io_src_b = io1[2] - io0[2], .fetch_s = io1[3] - io0[3]};
         obs_add(o, &d);
     }
+    if (getenv("RECON_DEC_STATS"))
+        printf("decstats: %d files, %lld frames decoded (%lld of them before the first needed), %.3g frame-rows decoded, %.3g needed (%.2fx), %.3g copied from the previous window\n", nj,
+               (long long)c->frames, (long long)c->st_pre, (double)c->st_dec, (double)c->st_need, c->st_need ? (double)c->st_dec / (double)c->st_need : 0, (double)c->reused);
     free(c->js), free(c->jf), c->js = c->jf = nullptr;
     free((void *)c->need), c->need = nullptr;
+    c->prev = nullptr;
     if (c->bad) rctx_fcache_free(c), c = nullptr;
     return c;
 }

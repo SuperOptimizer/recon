@@ -60,6 +60,19 @@ static double *encoder(const uint8_t *m, size_t mn, int id, const char *ax, int 
     return out;
 }
 
+// a part directory holds a *_0001 acquisition; other subdirectories (a scan's vol/ beside HA/ TA/ on the NAS) are not parts
+static int has_acq(const char *pdir)
+{
+    DIR *d = opendir(pdir);
+    if (!d) return 0;
+    struct dirent *e;
+    int ok = 0;
+    while (!ok && (e = readdir(d)))
+        ok = e->d_name[0] != '.' && strlen(e->d_name) > 5 && !strcmp(e->d_name + strlen(e->d_name) - 5, "_0001");
+    closedir(d);
+    return ok;
+}
+
 static int read_part(const char *pdir, const char *pname, acq_part *P)
 {
     memset(P, 0, sizeof *P);
@@ -94,8 +107,14 @@ static int read_part(const char *pdir, const char *pname, acq_part *P)
     if (h5_int(m, mn, "1.1/technique/saving/frames_per_file", &iv)) goto out;
     P->fpf = (int)iv;
     uint64_t k;
-    double *sz = h5_read(m, mn, "1.1/technique/detector/det3/size", &k);
-    if (!sz || k != 2) goto out;
+    double *sz = nullptr;
+    for (int d = 0; d < 10 && !sz; d++) {   /* the detector the scan used: the one technique/detector describes */
+        char p[96];
+        snprintf(p, sizeof p, "1.1/technique/detector/det%d/size", d);
+        if ((sz = h5_read(m, mn, p, &k)) && k == 2) snprintf(P->det, sizeof P->det, "det%d", d);
+        else free(sz), sz = nullptr;
+    }
+    if (!sz) goto out;
     P->W = (int)sz[0], P->H = (int)sz[1];
     free(sz);
     if (h5_double(m, mn, "1.1/technique/scan/energy", &P->energy_kev) || h5_double(m, mn, "1.1/technique/scan/sample_detector_distance", &P->dist_mm) ||
@@ -106,7 +125,7 @@ static int read_part(const char *pdir, const char *pname, acq_part *P)
         P->eff_dist_mm = P->dist_mm * P->src_mm / (P->src_mm + P->dist_mm);
     for (int id = 2; id < 64 && P->ns < ACQ_MAXSCAN; id++) {
         char p[256];
-        snprintf(p, sizeof p, "%d.1/instrument/det3/acq_parameters/acq_nb_frames", id);
+        snprintf(p, sizeof p, "%d.1/instrument/%s/acq_parameters/acq_nb_frames", id, P->det);
         if (h5_int(m, mn, p, &iv)) continue;
         acq_scan *S = &P->sc[P->ns];
         S->id = id, S->n = (int)iv;
@@ -161,7 +180,7 @@ int acq_open(const char *dir, acq *A)
         char p[1200];
         struct stat st;
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        if (!stat(p, &st) && S_ISDIR(st.st_mode)) names[nn++] = strdup(e->d_name);
+        if (!stat(p, &st) && S_ISDIR(st.st_mode) && has_acq(p)) names[nn++] = strdup(e->d_name);
     }
     closedir(d);
     qsort(names, (size_t)nn, sizeof *names, cmpstr);
@@ -186,7 +205,7 @@ void acq_free(acq *A)
 void acq_file(const acq_part *P, const acq_scan *S, int k, char *out, int cap)
 {
     char src[1200];
-    snprintf(src, sizeof src, "%s/scan%04d/det3_%04d.h5.upc", P->dir, S->id, k);
+    snprintf(src, sizeof src, "%s/scan%04d/%s_%04d.h5.upc", P->dir, S->id, P->det, k);
     upc_cached(src, out, cap);   /* the local LRU copy (upccache.c), or src itself */
 }
 

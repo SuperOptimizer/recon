@@ -1,10 +1,6 @@
 # HA beam recovery: HA's intensity relative to its flats = TA air level x (HA / TA overlap ratio). Fit a decay-and-refill model
 # (a piecewise exponential decay, jumps where the series steps up) to the HA series and to the TA air series, and compare the
 # overlap estimate's scatter against the model (residual sd) with the per-row profile left after scalar normalisation.
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import numpy as np, re, sys
 rows=[l.split()[2:] for l in open(sys.argv[1]) if l.startswith('survey beam:') and re.match(r'survey beam: \d',l)]
 a=np.array(rows,float); j,tL,tR,air,ratio,rsd,zing=a.T

@@ -8,7 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 #include <zlib.h>
 #include <zstd.h>
 
@@ -180,6 +183,71 @@ static uint8_t *load(const char *path, size_t *n)
     return b;
 }
 
+static int pread_all(int fd, uint8_t *b, size_t n, size_t at)
+{
+    while (n) {
+        const ssize_t r = pread(fd, b, n, (off_t)at);
+        if (r <= 0) return -1;
+        b += r, n -= (size_t)r, at += (size_t)r;
+    }
+    return 0;
+}
+static uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+/* a pband container (PBC1) read for rows [r0, r1) only: its headers and the payloads of the bands those rows reach, at their offsets in a
+   buffer of the file's size (the other bands' bytes left unread: pbc_decode touches only these). A full read for any other container,
+   for all rows, or when the layout does not check out (the decode then validates as before). A window of 128 slices reads ~270 of a
+   frame's 1260 rows: ~a fifth of the bytes (1756p: 266 MB a container, ~30 GB a window read whole). RECON_PB_FULLREAD=1: whole files */
+static uint8_t *load_rows(const char *path, int r0, int r1, size_t *n)
+{
+    static int full = -1;
+    if (full < 0) full = getenv("RECON_PB_FULLREAD") != nullptr;
+    if (full || r1 <= r0) return load(path, n);
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) return nullptr;
+    struct stat st;
+    uint8_t *b = nullptr;
+    if (fstat(fd, &st) || st.st_size < 8) goto out;
+    const size_t sz = (size_t)st.st_size, h0 = sz < (1u << 20) ? sz : 1u << 20;
+    if (!(b = malloc(sz + 1)) || pread_all(fd, b, h0, 0)) goto bad;
+    b[sz] = 0, *n = sz;
+    uint32_t tl;
+    memcpy(&tl, b + 4, 4);
+    const size_t s = 8 + (size_t)tl;
+    if (memcmp(b, "PBC1", 4) || s + 40 > h0 || memcmp(b + s, "PBD2", 4)) goto rest;
+    uint32_t hw[5];
+    memcpy(hw, b + s + 4, sizeof hw);   /* H, W, n, B, ncell */
+    if (!hw[0] || !hw[3] || !hw[4] || hw[4] > 65536 || r1 > (int)hw[0] || r0 < 0) goto rest;
+    const size_t nband = (hw[0] + hw[3] - 1) / hw[3], o0 = s + 40 + (size_t)hw[4] * 4, e = o0 + (nband + 1) * 8 + nband * 4 + 4;
+    if (e > sz || (e > h0 && pread_all(fd, b + h0, e - h0, h0))) goto rest;
+    size_t b0 = (size_t)r0 / hw[3], b1 = ((size_t)r1 - 1) / hw[3] + 1;
+    if (b1 > nband) b1 = nband;
+    const uint64_t pa = rd64(b + o0 + b0 * 8), pe = rd64(b + o0 + b1 * 8);
+    if (pe < pa || e + pe > sz) goto rest;
+    const size_t lo = e + pa > (e > h0 ? e : h0) ? e + pa : (e > h0 ? e : h0), hi = e + pe;   /* (bytes below h0 / e are in already) */
+    if (hi > lo && pread_all(fd, b + lo, hi - lo, lo)) goto bad;
+    goto out;
+rest:
+    if (sz > h0 && pread_all(fd, b + h0, sz - h0, h0)) goto bad;
+    goto out;
+bad:
+    free(b), b = nullptr;
+out:
+    close(fd);
+    return b;
+}
+
+static uint8_t *load_tree_rows(const char *path, int r0, int r1, size_t *n)
+{
+    uint8_t *c = load_rows(path, r0, r1, n);
+    const size_t pl = strlen(path);
+    if (!c && pl > 4 && pl < 4096 && !strcmp(path + pl - 4, ".upc")) {
+        char alt[4096];
+        memcpy(alt, path, pl - 4), memcpy(alt + pl - 4, ".pbd", 5);
+        c = load_rows(alt, r0, r1, n);
+    }
+    return c;
+}
+
 static uint8_t *load_tree(const char *path, size_t *n)
 {
     uint8_t *c = load(path, n);
@@ -194,7 +262,7 @@ static uint8_t *load_tree(const char *path, size_t *n)
 int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
 {
     size_t n;
-    uint8_t *c = load_tree(path, &n);
+    uint8_t *c = load_tree_rows(path, r0, r1, &n);
     if (!c) return memset(F, 0, sizeof *F), -1;
     const int rc = upc_decode(c, n, F, upto, r0, r1);
     free(c);
@@ -203,7 +271,7 @@ int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
 int upc_read_q(const char *path, upc_frames *F, int upto, int r0, int r1)
 {
     size_t n;
-    uint8_t *c = load_tree(path, &n);
+    uint8_t *c = load_tree_rows(path, r0, r1, &n);
     if (!c) return memset(F, 0, sizeof *F), -1;
     memset(F, 0, sizeof *F);
     const int rc = n >= 8 && !memcmp(c, "PBC1", 4) ? pbc_decode(c, n, F, upto, r0, r1, 1) : upc_decode(c, n, F, upto, r0, r1);

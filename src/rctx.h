@@ -38,6 +38,8 @@ typedef struct fcache fcache;
 double rctx_fcache_bytes(const rctx *X, const fbp_geo *G, const fbp_roi *R);
 /* decode the window for R on all threads; nullptr on a read error. o (optional): the decode's time and bytes added */
 fcache *rctx_fcache(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o);
+/* the same, the rows the previous window's frames (prev, not freed) hold copied from them instead of decoded again */
+fcache *rctx_fcache_reuse(const rctx *X, const fbp_geo *G, const fbp_roi *R, obs *o, const fcache *prev);
 void rctx_fcache_free(fcache *c);
 /* the filtered rows of every frame a range of slices needs (vol's super-slab window): the first pass phase retrieves and filters
    each frame once for the whole range on the device (its rows fbp_rows gives for the range), the second feeds each box of the range

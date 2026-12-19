@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zstd.h>
+#include <sys/statvfs.h>
+#include <dirent.h>
 
 static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 
@@ -62,6 +64,7 @@ typedef struct {
     zarr *Z;
     const char *list;
     int ny, nx, slab, nband;
+    int64_t oy, ox;   /* --frame: the box's place in the whole slice's array (rows, columns) */
     uint8_t *buf[2];
     long bz[2];
     int bn[2], full[2], cur;   /* full: posted, not staged yet; cur: the slot the slab loop fills next */
@@ -139,30 +142,49 @@ static void st_dslab(void *a, int64_t i)
     if (bad) J->err = 1;
     free(c);
 }
+/* one band of block [z0, z1): its slabs' files read back (in turn) and the band's chunks written. Bands run in parallel (par_for):
+   one thread writing blosc-zstd chunks did 59 MB/s (1756p, 384 slices: write 208 s, 130 s after the last slab); zarr_write takes
+   disjoint chunk sets from threads at once, and a band (128 rows) is a row of whole chunks */
+typedef struct { const stager *S; long z0, z1; int nsl, err; double ws, wb; pthread_mutex_t mu; } st_fjob;
+static void st_fband(void *a, int64_t b)
+{
+    st_fjob *F = a;
+    const stager *S = F->S;
+    const int y0 = (int)b * ST_BAND, yn = S->ny - y0 < ST_BAND ? S->ny - y0 : ST_BAND;
+    uint8_t *t = xmalloc((size_t)(F->z1 - F->z0) * ST_BAND * S->nx);
+    st_djob J = {.S = S, .t = t, .z0 = F->z0, .nsl = F->nsl, .b = (int)b};
+    for (int i = 0; i < F->nsl && !J.err; i++) st_dslab(&J, i);
+    int err = J.err;
+    if (err) fprintf(stderr, "vol: cannot read back staged slices %ld .. %ld band %d from %s\n", F->z0, F->z1 - 1, (int)b, S->dir);
+    double ws = 0, wb = 0;
+    if (!err) {   /* the band's rows are slice-major in t ((z - z0) x yn x nx): the box [z0, z1) x [y0, y0 + yn) x [0, nx) */
+        const int64_t lo[3] = {F->z0, S->oy + y0, S->ox}, n[3] = {F->z1 - F->z0, yn, S->nx};
+        const double tw = now_s();
+        err = zarr_write(S->Z, lo, n, t) != 0;
+        ws = now_s() - tw, wb = (double)n[0] * n[1] * n[2];
+    }
+    free(t);
+    pthread_mutex_lock(&F->mu);
+    F->err |= err, F->ws += ws, F->wb += wb;
+    pthread_mutex_unlock(&F->mu);
+}
 /* block [z0, z1): every band read back from its slabs' files and written; then the files deleted and the slabs listed as done */
 static int st_flush(stager *S, long z0, long z1, obs *o)
 {
-    const int nsl = (int)((z1 - z0 + S->slab - 1) / S->slab);
-    uint8_t *t = xmalloc((size_t)(z1 - z0) * ST_BAND * S->nx);
-    int rc = 0;
-    for (int b = 0; b < S->nband && !rc; b++) {
-        const int y0 = b * ST_BAND, yn = S->ny - y0 < ST_BAND ? S->ny - y0 : ST_BAND;
-        st_djob J = {.S = S, .t = t, .z0 = z0, .nsl = nsl, .b = b};
-        par_for(nsl, st_dslab, &J);
-        if (J.err) { rc = fprintf(stderr, "vol: cannot read back staged slices %ld .. %ld band %d from %s\n", z0, z1 - 1, b, S->dir), 1; break; }
-        /* the band's rows are slice-major in t ((z - z0) x yn x nx): the box [z0, z1) x [y0, y0 + yn) x [0, nx) */
-        const int64_t lo[3] = {z0, y0, 0}, n[3] = {z1 - z0, yn, S->nx};
-        const double tw = now_s();
-        if (zarr_write(S->Z, lo, n, t)) { rc = 1; break; }
-        o->write_s += now_s() - tw, o->write_b += (double)n[0] * n[1] * n[2];
-        for (int i = 0; i < nsl; i++) {
+    st_fjob F = {.S = S, .z0 = z0, .z1 = z1, .nsl = (int)((z1 - z0 + S->slab - 1) / S->slab)};
+    pthread_mutex_init(&F.mu, nullptr);
+    const double t0 = now_s();
+    par_for(S->nband, st_fband, &F);
+    pthread_mutex_destroy(&F.mu);
+    /* write_s: the flush's wall time (the bands' summed thread time would overstate it by the threads) */
+    o->write_s += now_s() - t0, o->write_b += F.wb;
+    if (F.err) return 1;
+    for (int b = 0; b < S->nband; b++)
+        for (int i = 0; i < F.nsl; i++) {
             char p[1200];
             st_name(S, z0 + (long)i * S->slab, b, p, sizeof p);
             unlink(p);
         }
-    }
-    free(t);
-    if (rc) return rc;
     FILE *f = fopen(S->list, "a");
     if (!f) return 1;
     for (long z = z0; z < z1; z += S->slab) fprintf(f, "%ld\n", z);
@@ -243,7 +265,20 @@ static int st_close(stager *S, obs *sum)
     if (S->stage_raw > 0)
         printf("vol: staged %.2f GB of slices as %.2f GB (zstd-1, %.1fx) in %.1f s of the stage thread (%.0f MB/s)\n", S->stage_raw / 1e9, S->stage_z / 1e9,
                S->stage_raw / (S->stage_z > 0 ? S->stage_z : 1), S->stage_s, S->stage_raw / (S->stage_s > 0 ? S->stage_s : 1) / 1e6);
-    if (!S->rc) rmdir(S->dir);   /* only when empty: files of a failed run stay for a look */
+    if (!strncmp(S->dir, "/dev/shm/", 9)) {   /* in RAM: its slab files go whatever the outcome (a failed run's would hold the memory) */
+        DIR *d = opendir(S->dir);
+        for (struct dirent *e; d && (e = readdir(d));) {
+            long z;
+            int b, k = 0;
+            if (sscanf(e->d_name, "s%ld_y%d.zst%n", &z, &b, &k) == 2 && k && !e->d_name[k]) {
+                char p[1400];
+                snprintf(p, sizeof p, "%s/%s", S->dir, e->d_name);
+                unlink(p);
+            }
+        }
+        if (d) closedir(d);
+        rmdir(S->dir);
+    } else if (!S->rc) rmdir(S->dir);   /* only when empty: files of a failed run stay for a look */
     free(S->buf[0]), free(S->buf[1]);
     pthread_mutex_destroy(&S->mu), pthread_cond_destroy(&S->cv);
     return S->rc;
@@ -259,6 +294,7 @@ typedef struct {
     const fbp_geo *G;
     fbp_roi W;
     fcache *fc;
+    fcache *prev;   /* this window's frames: the rows the next one shares are copied (freed when the fill is done) */
     obs o;
     double sec;
 } pfjob;
@@ -267,7 +303,8 @@ static void *pfrun(void *p)
     pfjob *f = p;
     const double t = now_s();
     f->o = (obs){0};
-    f->fc = rctx_fcache(f->X, f->G, &f->W, &f->o);
+    f->fc = rctx_fcache_reuse(f->X, f->G, &f->W, &f->o, f->prev);
+    rctx_fcache_free(f->prev), f->prev = nullptr;
     f->sec = now_s() - t;
     return nullptr;
 }
@@ -387,10 +424,21 @@ static void vq_report(const vq *q, double lo, double hi)
     if (q->ringw > 0) printf("vol: quality: rings (air about the axis, middle slice of %d slabs): rms %.3f levels\n", q->nslab, sqrt(q->ring2 / q->ringw));
 }
 
+typedef struct { const float *v; uint8_t *u; size_t n; float s, l; } u8job;
+static void u8slice(void *a, int64_t k)
+{
+    const u8job *U = a;
+    const float *v = U->v + (size_t)k * U->n;
+    uint8_t *u = U->u + (size_t)k * U->n;
+    for (size_t i = 0; i < U->n; i++) {
+        const float q = (v[i] - U->l) * U->s + 0.5f;
+        u[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+    }
+}
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
-                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap",
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap", "frame",
                                         "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
@@ -416,6 +464,15 @@ static int cmd_vol(int argc, char **argv)
     printf("vol: complete slices Z %.0f .. %.0f (%.0f); writing Z %.0f .. %.0f as %ld x %d x %d, slabs of %d\n", zlo, zhi, zhi - zlo + 1, Z0, Z0 + nz - 1,
            nz, n, n, slab);
     const fbp_roi R0 = {.dx = dx, .nx = bnx, .ny = bny, .x0 = opt_f(&o, "x0", -(n - 1) * dx / 2), .y0 = opt_f(&o, "y0", -(n - 1) * dx / 2)};
+    /* --frame 1: the box written in place in an array of the whole slices (n x n; the rest absent, reads 0), for a box around a mask
+       (speed item 3: 1756p slab 1, the case mask's rows: 475 -> 255 s). The box's corner must sit on the 128-voxel chunk grid, which
+       also keeps the two-level backprojection's 64-pixel tiles where the whole slice has them: the box's voxels are the whole run's,
+       bit for bit (a box off that grid differed by rms 0.66 levels, max 13) */
+    const int frame = (int)opt_i(&o, "frame", 0);
+    const double fo = -(n - 1) * dx / 2, foy = (R0.y0 - fo) / dx, fox = (R0.x0 - fo) / dx;
+    const int64_t oy = frame ? (int64_t)llround(foy) : 0, ox = frame ? (int64_t)llround(fox) : 0;
+    if (frame && (fabs(foy - (double)oy) > 1e-6 || fabs(fox - (double)ox) > 1e-6 || oy % 128 || ox % 128 || oy < 0 || ox < 0 || oy + bny > n || ox + bnx > n))
+        return fprintf(stderr, "vol: --frame needs the box inside the slice, its corner (%.2f, %.2f) on the 128-voxel grid\n", foy, fox), 1;
     rbox_opt bo = {.gpu = 1, .batch = (int)opt_i(&o, "batch", 16), .bp = (int)opt_i(&o, "bp", 2), .verbose = 0};
     char list[1200];
     snprintf(list, sizeof list, "%s/recon_slabs.txt", out);
@@ -439,9 +496,17 @@ static int cmd_vol(int argc, char **argv)
     const size_t plane = (size_t)bny * bnx;
     char sdir[1100];
     snprintf(sdir, sizeof sdir, "%s", opt_s(&o, "stage", ""));
-    if (!*sdir) snprintf(sdir, sizeof sdir, "%s.stage", out);
+    /* default: RAM (/dev/shm, when it has 16 GB free), else beside the output. The staged slices are written once and read once; on a
+       write-saturated /data the stage thread fell to 40 MB/s and the slab loop waited 244 s of a 332 s run for a free slab buffer
+       (1756p, 384 slices; in RAM: 0 s, 124 s wall). At most two blocks' compressed slabs live there (~2.5 GB each on full slices) */
+    struct statvfs fs;
+    if (!*sdir) {
+        if (!statvfs("/dev/shm", &fs) && (double)fs.f_bavail * fs.f_frsize > 16e9) snprintf(sdir, sizeof sdir, "/dev/shm/recon-stage.%d", (int)getpid());
+        else snprintf(sdir, sizeof sdir, "%s.stage", out);
+    }
     stager S;
     if (st_open(&S, sdir, list, bny, bnx, slab)) return 1;
+    S.oy = oy, S.ox = ox;
     S.Z = Z;
     /* the slab buffers touched now, so the memory left (recon_mem_avail) counts them before the window and the prefetch are sized */
     memset(S.buf[0], 0, (size_t)slab * plane), memset(S.buf[1], 0, (size_t)slab * plane);
@@ -473,12 +538,17 @@ static int cmd_vol(int argc, char **argv)
        fit in the RAM then available less 16 GB; its first pass then reads them instead of decoding */
     const int prefetch = super && !overlap && opt_i(&o, "prefetch", 1);
     pfjob pf = {0};
+    fcache *held = nullptr;   /* the last window's decoded frames, until the next prefetch takes them */
+    /* RECON_FC_REUSE=1: the rows the next window shares copied from this one's frames, not decoded again: 1756p slab 2's box, decode
+       2350 -> 2020 thread s, FBP 219 -> 207 s, output identical, but +13 GB of RSS (both windows' frames live in the prefetch): off */
+    const int reuse = getenv("RECON_FC_REUSE") && !strcmp(getenv("RECON_FC_REUSE"), "1");
     qwin *qs = prefetch ? rctx_qwin_new() : nullptr;
     const double t_first = now_s();
     /* --f32 FILE: the box's attenuation (1/cm) as raw f32, slice-major, beside the u8 array (evaluation: split halves, metrics) */
     FILE *f32 = opt_s(&o, "f32", nullptr) ? fopen(opt_s(&o, "f32", nullptr), "wb") : nullptr;
     if (opt_s(&o, "f32", nullptr) && !f32) return fprintf(stderr, "vol: cannot write %s\n", opt_s(&o, "f32", nullptr)), 1;
     vq Q = {0};
+    double host_slot = 0, host_u8 = 0, host_vq = 0;   /* the slab loop's host work: waiting for a stager slot, the u8 window, tallies */
     for (long z = 0; z < nz && !rc; z += slab) {
         if (slab_done(list, z)) continue;
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
@@ -523,7 +593,9 @@ static int cmd_vol(int argc, char **argv)
             b1.qout = qw, b1.qin = nullptr, b1.fc = pfc;
             rbox_stat s1;
             rc = rctx_box(&X, &G, &W, &b1, nullptr, &s1);
-            rctx_fcache_free(pfc);
+            rctx_fcache_free(held), held = nullptr;
+            if (reuse) held = pfc;   /* kept for the next window's prefetch (RECON_FC_REUSE=1) */
+            else rctx_fcache_free(pfc);
             if (rc) break;
             obs_add(&sum, &s1.o);
             bo.qin = qw;
@@ -546,8 +618,9 @@ static int cmd_vol(int argc, char **argv)
                 pf.W.Z0 = Z0 + wend, pf.W.nz = (int)super_size(&X, &G, &R0, Z0, wend, nz, slab, wgb, qs);   /* (qs: sizing only, not qw's live plan) */
                 double cap;   /* a margin of 16 GB, or a tenth of a smaller cgroup limit (systemd-run -p MemoryMax) */
                 const double av = recon_mem_avail(&cap), need = rctx_fcache_bytes(&X, &G, &pf.W), have = av - (cap * 0.1 < 16e9 ? cap * 0.1 : 16e9);
+                pf.prev = held, held = nullptr;
                 if (need <= have && !pthread_create(&pf.th, nullptr, pfrun, &pf)) pf.on = 1;
-                else printf("vol: next window's frames not prefetched (%.1f GB, %.1f GB of RAM free)\n", need / 1e9, have / 1e9);
+                else rctx_fcache_free(pf.prev), pf.prev = nullptr, printf("vol: next window's frames not prefetched (%.1f GB, %.1f GB of RAM free)\n", need / 1e9, have / 1e9);
             }
             fflush(stdout);
         }
@@ -588,8 +661,8 @@ static int cmd_vol(int argc, char **argv)
                      "{\"recon\": {\"Z0\": %.17g, \"dx\": %.17g, \"x0\": %.17g, \"y0\": %.17g, \"y_up\": true, \"lo_per_cm\": %.9g, \"hi_per_cm\": %.9g, \"axis\": %.9g, \"rows_per_mm\": %.9g, "
                      "\"zref_mm\": %.9g, \"delta_beta\": %g, \"unsharp_sigma\": %g, \"unsharp_coef\": %g, \"bp\": %d, "
                      "\"note\": \"u8 = 255 (mu - lo) / (hi - lo), mu in 1/cm; slice i is Z = Z0 + i of recon's frame\"}}",
-                     Z0, dx, R0.x0, R0.y0, lo, hi, X.axis, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, bo.bp);
-            const int64_t shape[3] = {nz, bny, bnx};
+                     Z0, dx, frame ? fo : R0.x0, frame ? fo : R0.y0, lo, hi, X.axis, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, bo.bp);
+            const int64_t shape[3] = {nz, frame ? n : bny, frame ? n : bnx};
             const int chunk[3] = {128, 128, 128};
             /* the final volume: volcomp at q 1 (user, 2026-12-14; --codec blosc: blosc-zstd as before). Nothing new is written raw */
             if (!opt_i(&o, "blosc", 1)) { fprintf(stderr, "vol: --blosc 0 (raw chunks) is no longer written\n"), rc = 1; break; }
@@ -602,15 +675,17 @@ static int cmd_vol(int argc, char **argv)
             S.Z = Z;
             printf("vol: window %.5g .. %.5g 1/cm\n", lo, hi);
         }
-        const size_t nv = (size_t)R.nz * plane;
-        const float s = (float)(255 / (hi - lo)), l = (float)lo;
+        /* the host's share of a slab, between two of the device's: the u8 window (par_for over slices: one thread took ~0.4 s of a
+           16-slice slab) and the quality tallies; host_s sums them (the device waits) */
+        const double th = now_s();
         uint8_t *ub = st_slot(&S);
-        for (size_t i = 0; i < nv; i++) {
-            const float q = (v[i] - l) * s + 0.5f;
-            ub[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
-        }
+        const double tslot = now_s();
+        u8job U = {.v = v, .u = ub, .n = plane, .s = (float)(255 / (hi - lo)), .l = (float)lo};
+        par_for(R.nz, u8slice, &U);
+        const double tu8 = now_s();
         vq_slab(&Q, ub, R.nz, bny, bnx, -R0.x0 / dx, -R0.y0 / dx, X.axis / dx);
-        if (f32 && (fseeko(f32, (off_t)z * plane * 4, SEEK_SET) || fwrite(v, sizeof(float), nv, f32) != nv)) {
+        host_slot += tslot - th, host_u8 += tu8 - tslot, host_vq += now_s() - tu8;
+        if (f32 && (fseeko(f32, (off_t)z * plane * 4, SEEK_SET) || fwrite(v, sizeof(float), (size_t)R.nz * plane, f32) != (size_t)R.nz * plane)) {
             fprintf(stderr, "vol: cannot write the f32 box\n"), rc = 1;
             break;
         }
@@ -632,6 +707,7 @@ static int cmd_vol(int argc, char **argv)
     if (Z) zarr_close(Z);
     rctx_fcache_free(fc);
     rctx_qwin_free(qw), rctx_qwin_free(qs), rctx_qwin_free(qn);
+    printf("vol: host work between slabs: %.1f s waiting for a stager slot, %.1f s the u8 window, %.1f s quality tallies\n", host_slot, host_u8, host_vq);
     obs_report(&sum, "vol");
     vq_report(&Q, lo, hi);
     if (f32 && fclose(f32)) rc = 1;
@@ -683,3 +759,188 @@ static int cmd_zf32(int argc, char **argv)
     return rc != 0;
 }
 RECON_CMD(zf32, cmd_zf32, "a u8 zarr back to attenuation, raw f32 (the window from its attributes): zf32 --zarr DIR --out FILE.f32");
+
+/* recon zmask: a u8 zarr through a keep mask into a new zarr (volcomp q 1 by default): the mask is vc_tomography's convention, a (z,y,x)
+   uint8 .npy at 1/4 resolution, nonzero = keep, each mask voxel deciding its 4x4x4 voxels; voxels it drops become 0 (absent chunks when
+   all of a chunk is). --mz Z: the volume slice (recon's frame, the input's recon.Z0 + i) of the mask's first plane; --my / --mx: the
+   input's y / x at the mask's first row / column (default 0). Attributes are copied, with a "mask" note. */
+static uint8_t *npy_u8(const char *path, int64_t sh[3])
+{
+    size_t n;
+    uint8_t *b = read_all(path, &n);
+    if (!b || n < 12 || memcmp(b, "\x93NUMPY", 6)) return free(b), fprintf(stderr, "zmask: %s is not .npy\n", path), nullptr;
+    const size_t hl = b[6] == 1 ? (size_t)(b[8] | b[9] << 8) : (size_t)(b[8] | b[9] << 8 | b[10] << 16 | (size_t)b[11] << 24), ho = b[6] == 1 ? 10 : 12;
+    char h[4096];
+    snprintf(h, sizeof h, "%.*s", (int)(hl < 4095 ? hl : 4095), (const char *)b + ho);
+    long long a = 0, c = 0, d = 0;
+    const char *s = strstr(h, "'shape': (");
+    if (!strstr(h, "'|u1'") && !strstr(h, "'|b1'")) return free(b), fprintf(stderr, "zmask: %s: not uint8 / bool\n", path), nullptr;
+    if (strstr(h, "'fortran_order': True") || !s || sscanf(s + 10, "%lld, %lld, %lld", &a, &c, &d) != 3)
+        return free(b), fprintf(stderr, "zmask: %s: need a C-order 3-D array\n", path), nullptr;
+    sh[0] = a, sh[1] = c, sh[2] = d;
+    if (ho + hl + (size_t)(a * c * d) > n) return free(b), fprintf(stderr, "zmask: %s is short\n", path), nullptr;
+    uint8_t *m = xmalloc((size_t)(a * c * d));
+    memcpy(m, b + ho + hl, (size_t)(a * c * d));
+    free(b);
+    return m;
+}
+static int cmd_zmask(int argc, char **argv)
+{
+    static const char *const known[] = {"zarr", "mask", "mz", "my", "mx", "out", "codec", "q", "z0", "nz", "wrap", nullptr};
+    const opts o = {argc, argv, known};
+    const char *p = opt_s(&o, "zarr", nullptr), *mp = opt_s(&o, "mask", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--zarr IN --mask M.npy --mz Z [--my Y --mx X] --out OUT.zarr [--z0 I --nz N (input slices)] [--wrap W.bits] [--codec volcomp|blosc --q 1]") || !p || !mp || !out) return 2;
+    int64_t ms[3];
+    uint8_t *M = npy_u8(mp, ms);
+    if (!M) return 1;
+    zarr *Z = zarr_open(p, nullptr, 0);
+    if (!Z) return free(M), 1;
+    json *a = zarr_attrs(p);
+    const double Z0 = json_num(json_path(a, "recon.Z0"), NAN);
+    if (!(Z0 == Z0)) return fprintf(stderr, "zmask: no recon.Z0 in %s\n", p), 1;
+    const int64_t *sh = zarr_shape(Z);
+    const int64_t i0 = opt_i(&o, "z0", 0), ni = opt_i(&o, "nz", sh[0] - i0);
+    const double mz = opt_f(&o, "mz", NAN);
+    const long my = opt_i(&o, "my", 0), mx = opt_i(&o, "mx", 0);
+    if (!(mz == mz) || i0 < 0 || ni < 1 || i0 + ni > sh[0]) return fprintf(stderr, "zmask: --mz, or --z0 / --nz outside the input\n"), 1;
+    /* the attributes: the input's, its recon.Z0 moved to the first written slice, and a mask note */
+    json_free(a);
+    char ap[1200];
+    snprintf(ap, sizeof ap, "%s/.zattrs", p);
+    size_t an;
+    char *at = (char *)read_all(ap, &an);
+    if (!at) return fprintf(stderr, "zmask: cannot read %s\n", ap), 1;
+    at = realloc(at, an + 1), at[an] = 0;
+    char attrs[1 << 16];
+    {
+        char *r = strstr(at, "\"Z0\"");
+        int k = 0;
+        if (r) {
+            char *v = strchr(r, ':') + 1, *e = v + strspn(v, " -+.0123456789eE");
+            k = snprintf(attrs, sizeof attrs, "%.*s %.6f%s", (int)(v - at), at, Z0 + i0, e);
+        } else k = snprintf(attrs, sizeof attrs, "%s", at);
+        char *last = strrchr(attrs, '}');
+        if (last && k > 0) snprintf(last, sizeof attrs - (size_t)(last - attrs), ", \"mask\": {\"npy\": \"%s\", \"mz\": %.6f, \"my\": %ld, \"mx\": %ld, \"scale\": 4}}", mp, mz, my, mx);
+    }
+    free(at);
+    const char *cdc = opt_s(&o, "codec", "volcomp");
+    const int vc = !strcmp(cdc, "volcomp");
+    const int64_t osh[3] = {ni, sh[1], sh[2]};
+    const int chunk[3] = {128, 128, 128};
+    zarr *W = zarr_create_c(out, 0, osh, chunk, vc ? ZARR_VOLCOMP : ZARR_BLOSC, (float)opt_f(&o, "q", 1), zarr_voxel_um(Z), attrs);
+    if (!W) return 1;
+    const size_t plane = (size_t)(sh[1] * sh[2]);
+    uint8_t *b = xmalloc(plane * 128);
+    double kept = 0, tot = 0, wcut = 0;
+    /* --wrap: a full-resolution label of the written slices (numpy packbits of a bool (nz, ny, nx), big-endian bits): set = zero */
+    FILE *wf = opt_s(&o, "wrap", nullptr) ? fopen(opt_s(&o, "wrap", nullptr), "rb") : nullptr;
+    if (opt_s(&o, "wrap", nullptr) && !wf) return fprintf(stderr, "zmask: cannot read %s\n", opt_s(&o, "wrap", nullptr)), 1;
+    uint8_t *wb = wf ? xmalloc((plane * 128 + 7) / 8 + 1) : nullptr;
+    int rc = 0;
+    for (int64_t z = 0; !rc && z < ni; z += 128) {
+        const int64_t nz = ni - z < 128 ? ni - z : 128, lo[3] = {i0 + z, 0, 0}, n[3] = {nz, sh[1], sh[2]};
+        if ((rc = zarr_read(Z, lo, n, b))) break;
+        for (int64_t k = 0; k < nz; k++) {
+            const long mzi = (long)floor((Z0 + i0 + z + k - mz) / 4);
+            const uint8_t *mrow = mzi >= 0 && mzi < ms[0] ? M + (size_t)mzi * ms[1] * ms[2] : nullptr;
+            uint8_t *s = b + (size_t)k * plane;
+            for (int64_t y = 0; y < sh[1]; y++) {
+                const long yy = (long)((y - my) >> 2);
+                for (int64_t x = 0; x < sh[2]; x++) {
+                    const long xx = (long)((x - mx) >> 2);
+                    const int keep = mrow && y >= my && x >= mx && yy < ms[1] && xx < ms[2] && mrow[(size_t)yy * ms[2] + xx];
+                    if (!keep) s[y * sh[2] + x] = 0;
+                    else kept++;
+                }
+            }
+            tot += (double)plane;
+        }
+        if (wf) {   /* the wrap's bits of these nz slices */
+            const size_t bit0 = (size_t)z * plane, nb = (size_t)nz * plane, by0 = bit0 / 8, nby = (bit0 + nb + 7) / 8 - by0;
+            if (fseeko(wf, (off_t)by0, SEEK_SET) || fread(wb, 1, nby, wf) != nby) { fprintf(stderr, "zmask: the wrap label is short\n"), rc = 1; break; }
+            for (size_t i = 0; i < nb; i++) {
+                const size_t q = bit0 + i - by0 * 8;
+                if (wb[q >> 3] >> (7 - (q & 7)) & 1) { if (b[i]) wcut++; b[i] = 0; }
+            }
+        }
+        const int64_t wl[3] = {z, 0, 0};
+        rc = zarr_write(W, wl, n, b);
+    }
+    printf("zmask: %lld slices, kept %.2f %% of the voxels (mask %lld x %lld x %lld at 1/4) -> %s (%s)\n", (long long)ni, 100 * kept / (tot > 0 ? tot : 1),
+           (long long)ms[0], (long long)ms[1], (long long)ms[2], out, zarr_codec(W));
+    if (wf) printf("zmask: the wrap label zeroed %.0f nonzero voxels (%.3f %% of the written)\n", wcut, 100 * wcut / (tot > 0 ? tot : 1)), fclose(wf), free(wb);
+    zarr_close(W), zarr_close(Z), free(b), free(M);
+    return rc != 0;
+}
+RECON_CMD(zmask, cmd_zmask, "a u8 zarr through a 1/4-resolution keep mask (.npy, vc_tomography's) into a new zarr, volcomp q 1: zmask --zarr IN --mask M.npy --mz Z --out OUT.zarr");
+
+/* recon zbin: a u8 zarr's slices [z0, z0 + nz) binned 4x4x4 (mean) into raw f32 z-major (nz/4 x ny/4 x nx/4), u8 levels: the input of
+   the 1/4-resolution papyrus mask (p1756/mask1756.py) without the full attenuation */
+static int cmd_zbin(int argc, char **argv)
+{
+    static const char *const known[] = {"zarr", "z0", "nz", "out", nullptr};
+    const opts o = {argc, argv, known};
+    const char *p = opt_s(&o, "zarr", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--zarr IN --out FILE.f32 [--z0 I --nz N (a multiple of 4)]") || !p || !out) return 2;
+    zarr *Z = zarr_open(p, nullptr, 0);
+    if (!Z) return 1;
+    const int64_t *sh = zarr_shape(Z), z0 = opt_i(&o, "z0", 0), nz = opt_i(&o, "nz", sh[0] - z0);
+    if (z0 < 0 || nz < 4 || z0 + nz > sh[0]) return zarr_close(Z), fprintf(stderr, "zbin: --z0 / --nz outside the input\n"), 1;
+    const int64_t by = sh[1] / 4, bx = sh[2] / 4, bz = nz / 4;
+    const size_t plane = (size_t)(sh[1] * sh[2]);
+    uint8_t *b = xmalloc(plane * 4);
+    float *f = xmalloc(sizeof(float) * (size_t)(by * bx));
+    FILE *w = fopen(out, "wb");
+    int rc = !w;
+    for (int64_t k = 0; !rc && k < bz; k++) {
+        const int64_t lo[3] = {z0 + 4 * k, 0, 0}, n[3] = {4, sh[1], sh[2]};
+        if ((rc = zarr_read(Z, lo, n, b))) break;
+        for (int64_t y = 0; y < by; y++)
+            for (int64_t x = 0; x < bx; x++) {
+                unsigned s = 0;
+                for (int dz = 0; dz < 4; dz++)
+                    for (int dy = 0; dy < 4; dy++) {
+                        const uint8_t *r = b + dz * plane + (size_t)(4 * y + dy) * sh[2] + 4 * x;
+                        s += r[0] + r[1] + r[2] + r[3];
+                    }
+                f[y * bx + x] = s / 64.0f;
+            }
+        rc = fwrite(f, sizeof(float), (size_t)(by * bx), w) != (size_t)(by * bx);
+    }
+    if (w) fclose(w);
+    printf("zbin: %lld x %lld x %lld -> %s\n", (long long)bz, (long long)by, (long long)bx, out);
+    zarr_close(Z), free(b), free(f);
+    return rc != 0;
+}
+RECON_CMD(zbin, cmd_zbin, "a u8 zarr's slices binned 4x4x4 into raw f32 (the papyrus mask's input): zbin --zarr IN --out F.f32 [--z0 --nz]");
+
+/* recon zraw: a u8 zarr's slices [z0, z0 + nz) as raw u8 z-major (for the CPU wrap label, p1756/wrapvol.py) */
+static int cmd_zraw(int argc, char **argv)
+{
+    static const char *const known[] = {"zarr", "z0", "nz", "y0", "ny", "x0", "nx", "zstep", "out", nullptr};
+    const opts o = {argc, argv, known};
+    const char *p = opt_s(&o, "zarr", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--zarr IN --out FILE.u8 [--z0 I --nz N] [--y0 --ny --x0 --nx (a box)] [--zstep S (every S-th slice)]") || !p || !out) return 2;
+    zarr *Z = zarr_open(p, nullptr, 0);
+    if (!Z) return 1;
+    const int64_t *sh = zarr_shape(Z), z0 = opt_i(&o, "z0", 0), nz = opt_i(&o, "nz", sh[0] - z0), y0 = opt_i(&o, "y0", 0),
+                  ny = opt_i(&o, "ny", sh[1] - y0), x0 = opt_i(&o, "x0", 0), nx = opt_i(&o, "nx", sh[2] - x0), st = opt_i(&o, "zstep", 1);
+    if (z0 < 0 || nz < 1 || z0 + nz > sh[0] || y0 < 0 || ny < 1 || y0 + ny > sh[1] || x0 < 0 || nx < 1 || x0 + nx > sh[2] || st < 1)
+        return zarr_close(Z), fprintf(stderr, "zraw: the box is outside the input\n"), 1;
+    const size_t plane = (size_t)(ny * nx);
+    const int64_t B = st > 1 ? 1 : 16;
+    uint8_t *b = xmalloc(plane * (size_t)B);
+    FILE *w = fopen(out, "wb");
+    int rc = !w;
+    int64_t nw = 0;
+    for (int64_t z = 0; !rc && z < nz; z += B * st) {
+        const int64_t k = (nz - z) < B ? nz - z : B, lo[3] = {z0 + z, y0, x0}, n[3] = {k, ny, nx};
+        rc = zarr_read(Z, lo, n, b) || fwrite(b, 1, plane * (size_t)k, w) != plane * (size_t)k;
+        nw += k;
+    }
+    if (w) fclose(w);
+    printf("zraw: %lld x %lld x %lld -> %s\n", (long long)nw, (long long)ny, (long long)nx, out);
+    zarr_close(Z), free(b);
+    return rc != 0;
+}
+RECON_CMD(zraw, cmd_zraw, "a u8 zarr's slices (or a box, every S-th slice) as raw u8 z-major: zraw --zarr IN --out F.u8 [--z0 --nz --y0 --ny --x0 --nx --zstep]");

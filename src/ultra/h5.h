@@ -11,6 +11,11 @@ typedef struct {
 } h5ds;
 /* superblock v0, v1 object headers and groups, layout v3 contiguous or chunked with one chunk per frame span, no filters. 0 / -1 */
 int h5_dataset(const uint8_t *b, uint64_t n, const char *path, h5ds *D);
+/* a BM18 detector file's frames: /entry_0000/instrument/detN/data for the first N in 0..9 present (det3 on 0306B / 0125, det4 on
+   the 8.139 um scans); 0 found */
+int h5_det_frames(const uint8_t *b, uint64_t n, h5ds *D);
+/* a detector file name: detN_KKKK... (any N), as the frame files of a scan are named */
+int h5_is_det_file(const char *name);
 /* a scalar (or one-element) fixed-point dataset, compact or contiguous, e.g. /2.1/technique/image_key. 0 / -1 */
 int h5_int(const uint8_t *b, uint64_t n, const char *path, int64_t *v);
 /* a whole numeric dataset (fixed point or IEEE float; contiguous, compact, or chunked 1-D with deflate / shuffle) as doubles, *count

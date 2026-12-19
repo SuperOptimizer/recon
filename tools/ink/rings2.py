@@ -1,9 +1,5 @@
 # rings on a full near-axis box (1024^2 centred on the axis): mean over all angles in 1-px radius bins (slices averaged), its
 # high-pass (minus a 9-px running mean) per radius band, against the noise floor of a ring average (voxel noise / sqrt(voxels in it))
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import sys, os, numpy as np
 n=(8,1024,1024)
 iy,ix=np.mgrid[0:1024,0:1024]; r=np.hypot(ix-512.0,iy-512.0)   # x0 = y0 = -512: the axis (x = y = 0) is pixel 512

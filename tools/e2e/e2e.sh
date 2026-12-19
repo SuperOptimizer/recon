@@ -1,0 +1,89 @@
+#!/bin/sh
+# tools/e2e/e2e.sh: one scan end to end, UNMASKED (2026-12-18: the papyrus-mass mask mask1756 cut outer papyrus layers of PHerc1482p;
+# masking is now a separate, reviewed step on the kept unmasked volume, e.g. the wrap envelope). Per slab K of 1024 slices (128 more
+# each side: N2I's 32-slice halo and FBP's range-end levels): FBP of rows YB..YB+NY (--frame 1) into /dev/shm (gpurun), N2I of the
+# core with volcomp q 1 in the same pass (--zr, gpurun), its chunk dirs moved into OUT.zarr. KEEPF=DIR keeps each FBP slab
+# (DIR/f<K>.zarr, moved in the background) for mask making; delete them by exact path when the mask is done.
+# Then mask (A) (tools/e2e/maska.py) into OUT_A_q1.zarr unless MASK=none.
+# usage: S=STAGE C=CACHE ZLO= ZHI= YB= NY= HALF=(n-1)/2 [D=WORK] [KEEPF=DIR] [GPU=0/1 with GPURUN_OWNER=recon: one scan per GPU] e2e.sh OUT.zarr [K0 K1]
+# machine paths (binaries, model, scratch, gpurun) from tools/e2e/local.env (gitignored; local.env.example lists them)
+[ -f "${RECON_LOCAL:-$(dirname $0)/local.env}" ] && . "${RECON_LOCAL:-$(dirname $0)/local.env}"
+: ${RECON_SCRATCH:=${TMPDIR:-/tmp}/recon} ${RECON_PY:=python3} ${RECON_FRAME_BIN:=recon} ${RECON_N2I:=n2i} ${RECON_N2I_MODEL:?set RECON_N2I_MODEL (local.env)} ${RECON_GPURUN:?set RECON_GPURUN (local.env)}
+export RECON_FRAME_BIN RECON_N2I_MODEL RECON_PREFLIGHT NWC_CACHE NWC_MCC VCCODEC_DIR
+F=$1; : ${S:?} ${C:?} ${ZLO:?} ${ZHI:?} ${YB:?} ${NY:?} ${HALF:?}
+CORE=1024; K0=${2:-0}; K1=${3:-$(( (ZHI - ZLO) / CORE ))}
+P=/dev/shm/recon-e2e-$(basename $F .zarr); [ "${PIPE:-1}" = 1 ] && P=$RECON_SCRATCH/fbp-$(basename $F .zarr); D=${D:-$RECON_SCRATCH/e2e-$(basename $F .zarr)}; mkdir -p $P $D; [ -n "$KEEPF" ] && mkdir -p $KEEPF
+GR=${GR:-$RECON_GPURUN}; N2I=${N2IB:-$RECON_N2I}
+cat > $D/fbp.sh <<'EOS'
+unset RECON_GPU_LOCK RECON_GPU_YIELD; export CUDA_DEVICE_ORDER=PCI_BUS_ID RECON_THREADS=16
+[ -z "$RECON_PREFLIGHT" ] || sh $RECON_PREFLIGHT || exit 3
+rm -rf $OUT; exec /usr/bin/time -f "%e s wall, %M KB" $RECON_FRAME_BIN vol --scroll $S --cache $C --calib $C/calib.txt \
+  --theta 0.909 --z0 $Z0 --nz $NZ --y0 $(echo "$YB - $HALF" | bc) --ny $NY --frame 1 --lo -0.25 --hi 0.50 --codec blosc --out $OUT $FBPX
+EOS
+cat > $D/n2i.sh <<'EOS'
+unset RECON_GPU_LOCK RECON_GPU_YIELD; export CUDA_DEVICE_ORDER=PCI_BUS_ID
+[ -z "$RECON_PREFLIGHT" ] || sh $RECON_PREFLIGHT || exit 3
+export NWC_GEMM=bf16 NWC_TUNE=cached NWC_SEARCH=cached N2I_CODEC=volcomp
+rm -rf $OUT; exec $N2I volume $RECON_N2I_MODEL $IN $OUT --width 24 --below 95 --zr $M,$NC
+EOS
+T0=$(date +%s); echo "e2e: start $(date)"
+# PIPE=1 (default): on the scan's GPU, FBP of slab k+1 (CPU decode-bound) runs while N2I of slab k does, both gpurun -c (shared:
+# N2I NWC_VRAM N2IVRAM 9000M, FBP 6000M and --slab 8); FBP slabs then go to the fast drive (two live per scan; /dev/shm too small for
+# two scans). A shared FBP or N2I that fails is run again exclusively. PIPE=0: the old sequential loop.
+geom() { s=$(( ZLO + $1 * CORE )); z0=$(( s - 128 > ZLO ? s - 128 : ZLO )); m=$(( s - z0 )); ce=$(( s + CORE - 1 < ZHI ? s + CORE - 1 : ZHI ))
+  nc=$(( ce - s + 1 )); z1=$(( ce + 128 < ZHI ? ce + 128 : ZHI )); nz=$(( z1 - z0 + 1 )); }
+fin() {   # slab $1 done: its FBP kept or deleted, the N2I core's chunk dirs into F
+  fk=$1; geom $fk
+  if [ -n "$KEEPF" ]; then echo "$z0" > $P/f$fk.zarr/z0.txt; nice -n 19 mv $P/f$fk.zarr $KEEPF/ & else rm -rf $P/f$fk.zarr; fi
+  if [ ! -s $F/.zarray ]; then mkdir -p $F
+    sed "s/\"shape\": *\[[0-9]*,/\"shape\": [$((ZHI - ZLO + 1)),/" $D/n$fk.zarr/.zarray > $F/.zarray; cp $D/n$fk.zarr/.zattrs $F/.zattrs
+  fi
+  for j in $(seq $((m / 128)) $(( (m + nc + 127) / 128 - 1 ))); do [ -d $D/n$fk.zarr/$j ] && mv $D/n$fk.zarr/$j $F/$(( (s - ZLO) / 128 + j - m / 128 )); done
+  rm -rf $D/n$fk.zarr
+}
+fbp() {   # slab $1 [x: exclusive]
+  geom $1
+  if [ "${PIPE:-1}" = 1 ] && [ "$2" != x ]; then
+    NWC_VRAM=6000M sh $GR -g ${GPU:-recon} -c -e 3600 env S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr FBPX="--slab 8" sh $D/fbp.sh > $D/fbp$1.log 2>&1
+  else sh $GR -g ${GPU:-recon} -e 3600 env S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr sh $D/fbp.sh > $D/fbp$1.log 2>&1; fi
+}
+n2i() {   # slab $1 [x]; writes $D/n2i$1.rc
+  geom $1
+  if [ "${PIPE:-1}" = 1 ] && [ "$2" != x ]; then
+    NWC_VRAM=${N2IVRAM:-9000M} sh $GR -g ${GPU:-recon} -c -e 3600 env N2I=$N2I IN=$P/f$1.zarr OUT=$D/n$1.zarr M=$m NC=$nc sh $D/n2i.sh > $D/n2i$1.log 2>&1
+  else sh $GR -g ${GPU:-recon} -e 3600 env N2I=$N2I IN=$P/f$1.zarr OUT=$D/n$1.zarr M=$m NC=$nc sh $D/n2i.sh > $D/n2i$1.log 2>&1; fi
+  echo $? > $D/n2i$1.rc
+}
+if [ "${PIPE:-1}" = 1 ]; then
+  pk=; pp=; tp=0
+  for k in $(seq $K0 $K1); do
+    t0=$(date +%s)
+    fbp $k || { echo "e2e: FBP $k shared failed (rc $?), again exclusively"; [ -n "$pp" ] && wait $pp; fbp $k x || { echo "e2e: FBP $k failed"; exit 1; }; }
+    t1=$(date +%s)
+    if [ -n "$pk" ]; then wait $pp; t2=$(date +%s)
+      [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk shared failed, again exclusively"; n2i $pk x; [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk failed"; exit 1; }; }
+      fin $pk; echo "e2e: slab $pk: N2I $((t2 - tp)) s (with FBP $k alongside, $((t1 - t0)) s); $(( $(date +%s) - T0 )) s so far"
+    else echo "e2e: slab $k FBP $((t1 - t0)) s (alone)"; fi
+    tp=$(date +%s); n2i $k & pp=$!; pk=$k
+  done
+  wait $pp; [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk shared failed, again exclusively"; n2i $pk x; [ "$(cat $D/n2i$pk.rc)" = 0 ] || { echo "e2e: N2I $pk failed"; exit 1; }; }
+  fin $pk; echo "e2e: slab $pk: N2I $(( $(date +%s) - tp )) s (alone); $(( $(date +%s) - T0 )) s so far"
+else
+for k in $(seq $K0 $K1); do
+  geom $k; t0=$(date +%s)
+  fbp $k x || { echo "e2e: FBP $k failed"; exit 1; }
+  t1=$(date +%s)
+  n2i $k x; [ "$(cat $D/n2i$k.rc)" = 0 ] || { echo "e2e: N2I $k failed"; exit 1; }
+  t2=$(date +%s); fin $k
+  echo "e2e: slab $k (Z $s .. $ce): FBP $((t1 - t0)) s, N2I $((t2 - t1)) s; $(( $(date +%s) - T0 )) s so far"
+done
+fi
+wait
+echo "e2e: DONE slabs $K0..$K1 in $(( $(date +%s) - T0 )) s, $(du -sb $F | cut -f1) B"
+# mask (A), case-only (the user's standing rule 2026-12-18): the case and everything outside it zeroed, all it encloses kept; the
+# unmasked OUT stays. MASK=none skips it; MASKED= the masked volume's path.
+if [ "${MASK:-A}" = A ]; then
+  MO=${MASKED:-${F%.zarr}_A_q1.zarr}
+  flock $RECON_SCRATCH/maska.lock nice -n 19 $RECON_PY -I $(dirname $0)/maska.py $F $MO ${MASKT:-112} ${MASKJ:-5} > $D/maska.log 2>&1 || { echo "e2e: maska failed"; exit 1; }
+  echo "e2e: mask (A) -> $MO: $(tail -1 $D/maska.log)"
+fi

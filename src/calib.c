@@ -146,20 +146,30 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
     {
         const int pa = order[A->np - 1];
         const acq_scan *S = acq_find(&A->p[pa], ACQ_PROJ, 0);
-        const int half = S->n / 2 / fpf;   /* files half a turn apart, frame 0 of each */
-        const double lo = W / 2.0, hi = W - 1 - 16;   /* candidate axis columns within the part (step 0.5: integer mirror indices) */
+        int turn = 0;   /* frames per turn (a helix may have many turns: half a turn, not half the scan) */
+        while (turn + 1 < S->n && S->ang[turn + 1] - S->ang[0] < 360 - 1e-3) turn++;
+        turn++;
+        const int half = (S->helical ? turn : S->n) / 2 / fpf;   /* files half a turn apart, frame 0 of each */
+        /* candidate axis columns within the part (step 0.5: integer mirror indices): the right half where parts are stitched (the axis
+           near the right edge), anywhere but the edges for a single part (PHerc1756p's det4: axis ~300 px off centre) */
+        const double lo = A->np > 1 ? W / 2.0 : 16, hi = W - 1 - 16;
+        const int rstep = A->np > 1 ? 2 : 8, ustep = A->np > 1 ? 1 : 4;   /* a single 5040-wide part: subsampled (still ~10^5 pairs) */
         const int nc = (int)((hi - lo) * 2) + 1;
         double *y = xcalloc((size_t)nc, sizeof *y);
         for (int q = 0; q < pairs; q++) {
             const int j = (int)((long)q * half / pairs);
             float *a = frame0(P, A, pa, S, j), *b = frame0(P, A, pa, S, j + half);
             if (!a || !b) { free(a), free(b), free(y); return -1; }
+            /* a helix moves the stage between the two: a's row r is b's row r + sh (calib step 3's convention, the pixel size's scale) */
+            const double dz = S->helical ? S->z[(size_t)j * fpf] - S->z[(size_t)(j + half) * fpf] : 0;
+            const int sh = (int)lrint(dz * 1000.0 / A->p[pa].pix_um);
             for (int k = 0; k < nc; k++) {
                 const int c2 = (int)lrint(2 * lo) + k;   /* 2c */
                 corr c = {0};
-                for (int r = 50; r < H - 50; r += 2)
-                    for (int u = c2 - (W - 1); u < W; u++)
-                        if (u >= 0 && c2 - u < W && c2 - u >= 0) cadd(&c, a[(size_t)r * W + u], b[(size_t)r * W + c2 - u]);
+                for (int r = 50; r < H - 50; r += rstep)
+                    if (r + sh >= 0 && r + sh < H)
+                        for (int u = c2 - (W - 1); u < W; u += ustep)
+                            if (u >= 0 && c2 - u < W && c2 - u >= 0) cadd(&c, a[(size_t)r * W + u], b[(size_t)(r + sh) * W + c2 - u]);
                 y[k] += c.n > 1000 ? cval(&c) / pairs : 0;
             }
             free(a), free(b);

@@ -1,9 +1,5 @@
 # low-frequency uniformity: in the box's air (and papyrus) voxels, the sd of 16^3 block means (shading / bias that per-projection
 # intensity errors leave), for each volume; plus the mean level of air and papyrus
-import os as _os
-DATA=_os.environ.get("RECON_DATA","data"); WORK=_os.environ.get("RECON_WORK","work"); PROJ=_os.environ.get("PROJ_ROOT","proj")
-TOOLS=_os.path.dirname(_os.path.abspath(__file__))
-os=_os
 import sys, os, numpy as np
 nz,ny,nx=[int(t) for t in sys.argv[1].split(',')]
 for f in sys.argv[2:]:

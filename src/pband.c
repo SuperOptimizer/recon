@@ -363,6 +363,44 @@ int pb_info(const uint8_t *s, size_t len, int *H, int *W, int *n, int *B)
     return 0;
 }
 
+
+/* bands whose payload CRC matched, by (CRC, band, length): windows decode a band again (their rows overlap), and the CRC was 6 % of a
+   decode. An open-addressed set of 2^20 keys; when full, bands are simply checked again */
+#include <stdatomic.h>
+enum { CRCSET = 1 << 20 };
+static _Atomic uint64_t crcset[CRCSET];
+static uint64_t crc_key(uint32_t c, int b, uint64_t n) { return ((uint64_t)c << 32 ^ (uint64_t)b << 20 ^ n * 0x9E3779B97F4A7C15ull) | 1; }
+static int crc_seen(uint32_t c, int b, uint64_t n)
+{
+    static int always = -1;
+    if (always < 0) always = getenv("RECON_PB_RECRC") != nullptr;
+    if (always) return 0;
+    const uint64_t k = crc_key(c, b, n);
+    for (uint64_t i = k >> 1, j = 0; j < 64; j++, i++) {
+        const uint64_t v = atomic_load_explicit(&crcset[i & (CRCSET - 1)], memory_order_relaxed);
+        if (v == k) return 1;
+        if (!v) return 0;
+    }
+    return 0;
+}
+static void crc_mark(uint32_t c, int b, uint64_t n)
+{
+    const uint64_t k = crc_key(c, b, n);
+    for (uint64_t i = k >> 1, j = 0; j < 64; j++, i++) {
+        uint64_t z = 0;
+        _Atomic uint64_t *s = &crcset[i & (CRCSET - 1)];
+        if (atomic_load_explicit(s, memory_order_relaxed) == k || atomic_compare_exchange_strong(s, &z, k) || z == k) return;
+    }
+}
+/* a decode's scratch, kept per thread and grown as needed (a band's ring of three frames is 1 MB: fresh pages for every band were
+   ~8 % of a decode in page clearing) */
+static void *tl_buf(int i, size_t n)
+{
+    static _Thread_local void *b[5];
+    static _Thread_local size_t sz[5];
+    if (n > sz[i]) free(b[i]), b[i] = malloc(n), sz[i] = b[i] ? n : 0;
+    return b[i];
+}
 /* band b's frames 0 .. upto-1; rows [r0, r1) of it into the outputs */
 static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, uint16_t *qo)
 {
@@ -370,7 +408,11 @@ static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, u
     const uint64_t a = get64(h->off + (size_t)b * 8), e = get64(h->off + (size_t)(b + 1) * 8);
     if (e < a) return -1;
     const uint8_t *s = h->pay + a, *end = h->pay + e;
-    if (get32(h->crc + (size_t)b * 4) != (uint32_t)crc32(0, s, (uInt)(e - a))) return -1;
+    const uint32_t want = get32(h->crc + (size_t)b * 4);
+    if (!crc_seen(want, b, e - a)) {   /* a band verified once in this process is not checked again (RECON_PB_RECRC=1: always) */
+        if (want != (uint32_t)crc32(0, s, (uInt)(e - a))) return -1;
+        crc_mark(want, b, e - a);
+    }
     const size_t hdrb = NW * 4 + NCTX * NTOK * 2 + 4;
     if (e - a < hdrb + 4 * NLANE) return -1;
     int32_t w[NW];
@@ -380,7 +422,7 @@ static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, u
     const uint8_t *p = s + hdrb, *pe = p + rl;
     if (rl < 4 * NLANE || pe > end) return -1;
     /* decode tables: per context the token of each slot, its frequency and cumulative start */
-    uint8_t *sym = malloc((size_t)NCTX * TOT);
+    uint8_t *sym = tl_buf(0, (size_t)NCTX * TOT);
     uint32_t fc[NCTX][NTOK];
     for (int c = 0; c < NCTX; c++) {
         int sum = 0;
@@ -389,19 +431,19 @@ static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, u
             if (fr[c][t]) memset(sym + (size_t)c * TOT + sum, t, fr[c][t]);
             sum += fr[c][t];
         }
-        if (sum && sum != TOT) return free(sym), -1;
+        if (sum && sum != TOT) return -1;
         if (!sum) memset(sym + (size_t)c * TOT, 0, TOT);
     }
     rstate S = {.pe = pe, .rp = pe, .end = end};
     for (int l = 0; l < NLANE; l++) S.X[l] = get32(p), p += 4;
     S.p = p;
     const size_t N = (size_t)nb * W;
-    uint16_t *ring = malloc(sizeof(uint16_t) * N * 3);
+    uint16_t *ring = tl_buf(1, sizeof(uint16_t) * N * 3);
     const ptrdiff_t mo = (ptrdiff_t)3 * (W + 2);   /* rows of residuals, then of their magnitudes */
-    int32_t *ra = calloc((size_t)6 * (W + 2), sizeof(int32_t));
+    int32_t *ra = tl_buf(2, sizeof(int32_t) * (size_t)6 * (W + 2));   /* (cleared each frame) */
     const int32_t qmax = h->ncell - 1;
-    int64_t *part = malloc(sizeof(int64_t) * (size_t)W);
-    uint8_t *cx = malloc((size_t)W);
+    int64_t *part = tl_buf(3, sizeof(int64_t) * (size_t)W);
+    uint8_t *cx = tl_buf(4, (size_t)W);
     size_t k = 0;
     int bad = 0;
     for (int f = 0; f < upto && !bad; f++) {
@@ -461,7 +503,6 @@ static int dec_band(const hdr *h, int b, int upto, int r0, int r1, float *f32, u
             }
         }
     }
-    free(sym), free(ring), free(ra), free(part), free(cx);
     return bad ? -1 : 0;
 }
 

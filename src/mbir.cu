@@ -417,3 +417,125 @@ static int cmd_mbir(int argc, char **argv)
     return rc != 0;
 }
 RECON_CMD(mbir, cmd_mbir, "iterative reconstruction of a box (SIRT + TV, discrepancy-chosen weight; stage A): mbir --scroll --calib --out PREFIX --z0 --nz --x0 --y0 --nx --ny [--blur W]");
+
+/* recon reproj: the held-out-view reprojection metric (after nanorecon's withheld-ray term, github giorgioangel/nanorecon, MIT).
+   1. --dump PREFIX: the stage-A sinograms (gpipe mode 3: every turn's frames merged into one parallel-beam row per angular bin) of
+      the box's slices, every bin: PREFIX.f32 (nz x nbin x W, line integrals per pixel x 2 pi / nbin) and PREFIX.txt (nbin W c ph nz);
+      with --delta-beta 0 they are the measured line integrals, no phase retrieval: the common reference of every variant.
+      Dump it with --split 2 --part 1 (the held-out half): with split 1 the rolling shutter shares each frame's rows between
+      adjacent bins, so the held-out rows carried noise of the frames the part-0 reconstruction used (1756p: top band -0.096 -> -0.057).
+   2. --img F.f32 --ref PREFIX --x0 --y0 --nx --ny --nz: a full-slice reconstruction of the same slices made from the bins
+      b mod split = part only (vol --split 2 --part 0 --f32), forward projected at the other bins (every --every K-th of them), each
+      ray averaged over the exposure's sweep (--theta bins, three sub-angles) inside the circle of radius c - 4: --out OUT.f32 (nz x nsel x
+      W) and OUT.txt (the bins). tools/qual/reproj.py correlates them with the reference's rows in frequency bands. */
+typedef struct { float *h; long n; int nb, W; } dump_job;
+static void dump_run(void *u, float *d_sino, int nbin, int W, const fbp_geo *G, const fbp_roi *R)
+{
+    dump_job *J = (dump_job *)u;
+    J->n = (long)R->nz * nbin * W, J->nb = nbin, J->W = W;
+    J->h = (float *)xmalloc(sizeof(float) * J->n);
+    cudaMemcpy(J->h, d_sino, sizeof(float) * J->n, cudaMemcpyDeviceToHost);
+    (void)G;
+}
+__global__ void circ_k(float *im, int nx, int ny, float x0, float y0, float r2)
+{
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)nx * ny) return;
+    const float x = x0 + (float)(i % nx), y = y0 + (float)(i / nx);
+    if (x * x + y * y > r2) im[i] = 0;
+}
+static int cmd_reproj(int argc, char **argv)
+{
+    static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "delta-beta", "usigma", "ucoef", "axis",
+                                        "theta", "norm", "batch", "rows-per-mm", "dump", "img", "ref", "split", "part", "every", "flipy", "row-time", "vinterp", "mtf", nullptr};
+    const opts o = {argc, argv, known};
+    const char *dump = opt_s(&o, "dump", nullptr), *img = opt_s(&o, "img", nullptr), *ref = opt_s(&o, "ref", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--dump PREFIX --scroll DIR --calib FILE --z0 Z --nz N [--delta-beta 0] | --img F.f32 --ref PREFIX --out OUT --x0 --y0 --nx --ny --nz [--split 2 --part 0] [--every 4] [--theta 0.909]"))
+        return 2;
+    if (dump) {
+        rctx X;
+        if (rctx_open(&X, &o)) return 1;
+        fbp_geo G;
+        if (rctx_geo(&X, 1, &G)) return 1;
+        fbp_roi R = {.Z0 = opt_f(&o, "z0", 0), .nz = (int)opt_i(&o, "nz", 1), .dx = 1, .nx = 64, .ny = 64};
+        R.x0 = -32, R.y0 = -32;
+        dump_job J = {0};
+        float *vol = (float *)xmalloc(sizeof(float) * (size_t)R.nz * 64 * 64);
+        const rbox_opt bo = {.gpu = 1, .batch = (int)opt_i(&o, "batch", 16), .bp = 3, .verbose = 1, .sino = dump_run, .u = &J};
+        rbox_stat st = {0};
+        int rc = rctx_box(&X, &G, &R, &bo, vol, &st);
+        if (!rc && J.h) {
+            char p[1200];
+            snprintf(p, sizeof p, "%s.f32", dump), rc |= write_all(p, J.h, (size_t)J.n * 4);
+            snprintf(p, sizeof p, "%s.txt", dump);
+            FILE *f = fopen(p, "w");
+            if (f) fprintf(f, "%d %d %.9g %.9g %d %.9g\n", J.nb, J.W, G.c, G.ph, R.nz, X.A.p[0].pix_um), fclose(f);
+            printf("reproj: dumped %d slices x %d bins x %d columns (geometry: %d bins)\n", R.nz, J.nb, J.W, G.nbin);
+        }
+        free(vol), free(J.h), fbp_free(&G), rctx_free(&X);
+        return rc != 0;
+    }
+    if (!img || !ref || !out) return 2;
+    char p[1200];
+    snprintf(p, sizeof p, "%s.txt", ref);
+    FILE *f = fopen(p, "r");
+    int nbin = 0, nzr = 0;
+    long W = 0;
+    double c = 0, ph = 0, pix = 0;
+    if (!f || fscanf(f, "%d %ld %lf %lf %d %lf", &nbin, &W, &c, &ph, &nzr, &pix) != 6) return fprintf(stderr, "reproj: cannot read %s\n", p), 1;
+    fclose(f);
+    const int nx = (int)opt_i(&o, "nx", 0), ny = (int)opt_i(&o, "ny", 0), nz = (int)opt_i(&o, "nz", 1), split = (int)opt_i(&o, "split", 2),
+              part = (int)opt_i(&o, "part", 0), every = (int)opt_i(&o, "every", 4), flipy = (int)opt_i(&o, "flipy", 0);
+    const float x0 = (float)opt_f(&o, "x0", 0), y0 = (float)opt_f(&o, "y0", 0), w = (float)opt_f(&o, "theta", 0.909);
+    int nsel = 0;
+    int *sel = (int *)xmalloc(sizeof(int) * nbin);
+    for (int b = 0, k = 0; b < nbin; b++)
+        if (b % split != part && k++ % every == 0) sel[nsel++] = b;
+    const int ns = w > 0 ? 3 : 1;
+    float *h = (float *)xmalloc(sizeof(float) * 2 * nsel * ns);
+    for (int i = 0; i < nsel; i++)
+        for (int k = 0; k < ns; k++) {
+            const double t = ph + (sel[i] + (ns > 1 ? w * ((k + 0.5) / ns - 0.5) : 0)) * 2 * M_PI / nbin;
+            h[2 * (i * ns + k)] = (float)cos(t), h[2 * (i * ns + k) + 1] = (float)sin(t);
+        }
+    geo2 g = {nullptr, nsel, ns, (int)W, (float)c};
+    cudaMalloc((void **)&g.cs, sizeof(float) * 2 * nsel * ns), cudaMemcpy(g.cs, h, sizeof(float) * 2 * nsel * ns, cudaMemcpyHostToDevice);
+    free(h);
+    const long npx = (long)nx * ny, nr = (long)nsel * W;
+    float *him = (float *)xmalloc(sizeof(float) * npx), *hp = (float *)xmalloc(sizeof(float) * nr), *d_im, *d_o;
+    cudaMalloc((void **)&d_im, sizeof(float) * npx), cudaMalloc((void **)&d_o, sizeof(float) * nr);
+    FILE *fi = fopen(img, "rb");
+    snprintf(p, sizeof p, "%s.f32", out);
+    FILE *fo = fopen(p, "wb");
+    if (!fi || !fo) return fprintf(stderr, "reproj: cannot open %s or %s\n", img, p), 1;
+    const float back = (float)(pix * 1e-4 / split);   /* 1/cm (vol's split output: x split) -> per pixel */
+    int rc = 0;
+    const img2 m = {nx, ny, x0, y0};
+    for (int iz = 0; iz < nz && !rc; iz++) {
+        if (fread(him, sizeof(float), npx, fi) != (size_t)npx) { rc = 1; break; }
+        if (flipy)
+            for (int iy = 0; iy < ny / 2; iy++)
+                for (int ix = 0; ix < nx; ix++) {
+                    const float t = him[(long)iy * nx + ix];
+                    him[(long)iy * nx + ix] = him[(long)(ny - 1 - iy) * nx + ix], him[(long)(ny - 1 - iy) * nx + ix] = t;
+                }
+        for (long i = 0; i < npx; i++) him[i] *= back;
+        cudaMemcpy(d_im, him, sizeof(float) * npx, cudaMemcpyHostToDevice);
+        circ_k<<<nb(npx), 256>>>(d_im, nx, ny, x0, y0, (float)((c - 4) * (c - 4)));
+        fp_k<<<dim3((unsigned)((W + 127) / 128), nsel), 128>>>(g, m, d_im, d_o, (float)(2 * M_PI / nbin), 0);
+        cudaMemcpy(hp, d_o, sizeof(float) * nr, cudaMemcpyDeviceToHost);
+        rc |= fwrite(hp, sizeof(float), nr, fo) != (size_t)nr;
+    }
+    fclose(fi), rc |= fclose(fo) != 0;
+    snprintf(p, sizeof p, "%s.txt", out);
+    f = fopen(p, "w");
+    if (f) {
+        fprintf(f, "%d %ld %d\n", nsel, W, nz);
+        for (int i = 0; i < nsel; i++) fprintf(f, "%d\n", sel[i]);
+        fclose(f);
+    }
+    printf("reproj: %d slices, %d held-out bins (b mod %d != %d, every %d), %ld columns: %s\n", nz, nsel, split, part, every, W, rc ? "failed" : "written");
+    cudaFree(d_im), cudaFree(d_o), cudaFree(g.cs), free(him), free(hp), free(sel);
+    return rc != 0;
+}
+RECON_CMD(reproj, cmd_reproj, "held-out-view reprojection metric: reproj --dump PREFIX (stage-A sinograms) | --img F.f32 --ref PREFIX --out OUT (projections at the held-out bins)");

@@ -672,7 +672,17 @@ static int store(zarr *z, const int64_t c[3], const uint8_t *t, size_t cv)
         uint8_t *e = malloc(VOLCOMP_ENCODE_BOUND);
         size_t n = 0;
         if (!e) return -1;
-        const int r = volcomp_encode(t, z->q, e, VOLCOMP_ENCODE_BOUND, &n) == VOLCOMP_OK ? write_file(k, e, n, 0) : bad("volcomp encode failed", z->url);
+        /* RECON_VC_EDGE_LL=1: a chunk holding both exact zeros (masked out) and nonzero voxels, i.e. one a mask edge crosses, is coded
+           lossless (q 0), so the DCT does not ring across the edge; other chunks at z->q */
+        static int edge_ll = -1;
+        if (edge_ll < 0) edge_ll = getenv("RECON_VC_EDGE_LL") && atoi(getenv("RECON_VC_EDGE_LL")) > 0;
+        float q = z->q;
+        if (edge_ll && q > 0) {
+            int has0 = 0, has1 = 0;
+            for (size_t j = 0; j < cv && !(has0 && has1); j++) t[j] ? (has1 = 1) : (has0 = 1);
+            if (has0 && has1) q = VOLCOMP_Q_LOSSLESS;
+        }
+        const int r = volcomp_encode(t, q, e, VOLCOMP_ENCODE_BOUND, &n) == VOLCOMP_OK ? write_file(k, e, n, 0) : bad("volcomp encode failed", z->url);
         free(e);
         return r;
     }
@@ -1000,7 +1010,10 @@ int zarr_pyramid(const char *g, int nl)
         if (!l) continue;
         int64_t sh[3] = {(s->shape[0] + 1) / 2, (s->shape[1] + 1) / 2, (s->shape[2] + 1) / 2};
         snprintf(p, sizeof p, "%s/%d", g, l);
-        pyr y = {.s = s, .d = zarr_create(p, 0, sh, s->chunk, s->codec == BLOSC, s->um ? s->um * 2 : 0, nullptr)};
+        /* the level's codec is level 0's; a volcomp level at RECON_PYR_Q (default level 0's q) */
+        const int cd = s->codec == VOLCOMP ? ZARR_VOLCOMP : s->codec == BLOSC ? ZARR_BLOSC : ZARR_RAW;
+        const float pq = getenv("RECON_PYR_Q") ? (float)atof(getenv("RECON_PYR_Q")) : s->q;
+        pyr y = {.s = s, .d = zarr_create_c(p, 0, sh, s->chunk, cd, pq, s->um ? s->um * 2 : 0, nullptr)};
         if (!y.d) { zarr_close(s); return -1; }
         int nt = nthreads(), started = 0;
         pthread_t th[16];

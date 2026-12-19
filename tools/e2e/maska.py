@@ -4,7 +4,13 @@
 # case's own voxels (> T) within 1 binned px of the foam are removed too. Chunks (128^3, volcomp) wholly inside are copied byte for
 # byte, wholly outside are dropped (fill 0), the rest decoded, masked, re-encoded at q 1. Writes OUT/.zarray .zattrs + chunks.
 import sys, os, json, shutil, numpy as np, scipy.ndimage as nd, multiprocessing as mp
-sys.path.insert(0, os.environ.get("VCCODEC_DIR", "vccodec")); import vccodec   # mega tools/vccodec.py + libvcshim.so
+def _local(k):   # tools/e2e/local.env (gitignored), when the environment does not set k
+    try:
+        for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "local.env")):
+            if l.startswith(k + "="): return l.split("=", 1)[1].split("#")[0].strip()
+    except OSError: pass
+    return None
+sys.path.insert(0, os.environ.get("VCCODEC_DIR") or _local("VCCODEC_DIR") or "vccodec"); import vccodec   # mega tools/vccodec.py + libvcshim.so
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import mask1756 as M   # only its foam (the case) is used
 src, dst = sys.argv[1], sys.argv[2]; T = float(sys.argv[3]) if len(sys.argv) > 3 else 112.0; J = int(sys.argv[4]) if len(sys.argv) > 4 else 16
 za = json.load(open(os.path.join(src, ".zarray"))); NZ, NY, NX = za["shape"]; C = 128; sep = za.get("dimension_separator", ".")

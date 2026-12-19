@@ -4,7 +4,8 @@ the RAM, the disks and DIR/maxp allow, so the work grows as other jobs (FBPs) fr
 DIR/jobs: lines "TAG SRC.zarr DST.zarr" in priority order (re-read every pass: append a scan while it runs). DIR/<TAG>.done: the
 chunks finished (maska exit 0); DIR/<TAG>.log: their maska lines; DIR/<TAG>.DONE when every chunk of SRC is done. Knobs, files in
 DIR re-read every pass: maxp (processes, default 8), reserve_gb (MemAvailable left after a new chunk's peak, default 60),
-minfree (lines "PATH GB": no new chunk while PATH has less free), pause (exists: start nothing). A chunk's peak is ~1.8 x 128 x NY
+minfree (lines "PATH GB": no new chunk while PATH has less free), fbp_peak_gb (55: a running FBP's
+peak, less its RSS, counts as used), pause (exists: start nothing). A chunk's peak is ~1.8 x 128 x NY
 x NX bytes (maska.py; a running chunk's peak less its RSS counts as used); under DIR/stop_gb (default 10) GB available the youngest chunk is stopped (SIGSTOP), resumed above 2x that."""
 import os, sys, json, time, subprocess, signal
 D = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,6 +20,14 @@ def freegb(p):
 def rss(pid):
     try: return next(int(l.split()[1]) for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS")) / 1e6
     except (OSError, StopIteration): return 0.0
+def fbps():   # the PIDs of running FBPs (recon ... vol --scroll): an FBP slab grows to ~50 GB over its first minutes
+    out = []
+    for q in os.listdir("/proc"):
+        if not q.isdigit(): continue
+        try: c = open(f"/proc/{q}/cmdline", "rb").read().split(b"\0")
+        except OSError: continue
+        if len(c) > 2 and c[1] == b"vol" and c[2] == b"--scroll": out.append(int(q))
+    return out
 def log(m): print(time.strftime("%H:%M:%S"), m, flush=True)
 info = {}   # TAG -> (src, dst, chunks, peak GB)
 def jobs():
@@ -57,6 +66,7 @@ while True:
             open(os.path.join(D, tag + ".DONE"), "w").write(time.strftime("%Y-%m-%d %H:%M:%S\n")); log(f"{tag}: DONE")
     av = avail(); stop = knob("stop_gb", 10)
     owed = sum(max(0.0, info[r[0]][3] - rss(pid)) for pid, r in run.items())   # the running chunks' RAM still to come, up to their peaks
+    owed += sum(max(0.0, knob("fbp_peak_gb", 55) - rss(q)) for q in fbps())   # and the running FBPs' (they grow over minutes)
     live = [pid for pid in run if pid not in stopped]
     if av < stop and len(live) > 1:
         pid = max(live, key=lambda q: run[q][4]); os.kill(pid, signal.SIGSTOP); stopped.append(pid); log(f"avail {av:.0f} GB: stopped {run[pid][0]} chunk {run[pid][1]}")

@@ -435,15 +435,28 @@ static void u8slice(void *a, int64_t k)
         u[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
     }
 }
+/* --flipy 1: each slice's rows reversed, in place */
+typedef struct { float *v; int ny, nx; } flipjob;
+static void flip_slice(void *a, int64_t z)
+{
+    const flipjob *J = a;
+    float *p = J->v + (size_t)z * J->ny * J->nx, *t = xmalloc(sizeof(float) * J->nx);
+    for (int i = 0, k = J->ny - 1; i < k; i++, k--) {
+        float *q = p + (size_t)i * J->nx, *w = p + (size_t)k * J->nx;
+        memcpy(t, q, sizeof(float) * J->nx), memcpy(q, w, sizeof(float) * J->nx), memcpy(w, t, sizeof(float) * J->nx);
+    }
+    free(t);
+}
+
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
                                         "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap", "frame",
-                                        "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
+                                        "prefer", "flipy", "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
-                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--prefetch 1|0] [--stage DIR (OUT.stage)] "
+                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--flipy 1 (the published orientation)] [--prefetch 1|0] [--stage DIR (OUT.stage)] "
                       "[--split 2 --part 0|1 (a split half)] [--f32 FILE (the attenuation too, raw f32 z-major: evaluation)] [--codec volcomp|blosc --q 1]") ||
         !out)
         return 2;
@@ -463,13 +476,19 @@ static int cmd_vol(int argc, char **argv)
     const int bnx = (int)opt_i(&o, "nx", n), bny = (int)opt_i(&o, "ny", n);
     printf("vol: complete slices Z %.0f .. %.0f (%.0f); writing Z %.0f .. %.0f as %ld x %d x %d, slabs of %d\n", zlo, zhi, zhi - zlo + 1, Z0, Z0 + nz - 1,
            nz, n, n, slab);
-    const fbp_roi R0 = {.dx = dx, .nx = bnx, .ny = bny, .x0 = opt_f(&o, "x0", -(n - 1) * dx / 2), .y0 = opt_f(&o, "y0", -(n - 1) * dx / 2)};
+    fbp_roi R0 = {.dx = dx, .nx = bnx, .ny = bny, .x0 = opt_f(&o, "x0", -(n - 1) * dx / 2), .y0 = opt_f(&o, "y0", -(n - 1) * dx / 2)};
+    /* --flipy 1: rows run down (row i at y = -(y0 + i dx)), the published volumes' orientation: slices, rows and columns are then a
+       right-handed frame seen from the scroll's true side; without it (y up, Z down) the volume is its mirror image. --y0 and --frame are
+       in the written frame either way; the box is reconstructed at its place in recon's own frame and its rows reversed */
+    const int flipy = (int)opt_i(&o, "flipy", 0);
+    const double wy0 = R0.y0;
+    if (flipy) R0.y0 = -(wy0 + (bny - 1) * dx);
     /* --frame 1: the box written in place in an array of the whole slices (n x n; the rest absent, reads 0), for a box around a mask
        (speed item 3: 1756p slab 1, the case mask's rows: 475 -> 255 s). The box's corner must sit on the 128-voxel chunk grid, which
        also keeps the two-level backprojection's 64-pixel tiles where the whole slice has them: the box's voxels are the whole run's,
        bit for bit (a box off that grid differed by rms 0.66 levels, max 13) */
     const int frame = (int)opt_i(&o, "frame", 0);
-    const double fo = -(n - 1) * dx / 2, foy = (R0.y0 - fo) / dx, fox = (R0.x0 - fo) / dx;
+    const double fo = -(n - 1) * dx / 2, foy = (wy0 - fo) / dx, fox = (R0.x0 - fo) / dx;
     const int64_t oy = frame ? (int64_t)llround(foy) : 0, ox = frame ? (int64_t)llround(fox) : 0;
     if (frame && (fabs(foy - (double)oy) > 1e-6 || fabs(fox - (double)ox) > 1e-6 || oy % 128 || ox % 128 || oy < 0 || ox < 0 || oy + bny > n || ox + bnx > n))
         return fprintf(stderr, "vol: --frame needs the box inside the slice, its corner (%.2f, %.2f) on the 128-voxel grid\n", foy, fox), 1;
@@ -654,14 +673,16 @@ static int cmd_vol(int argc, char **argv)
         if (pz0 >= 0 && (z != pz1 || z / CZ != pz0 / CZ) && (rc = st_block(&S, &pz0, &pz1))) break;
         rbox_stat st;
         if ((rc = rctx_box(&X, &G, &R, &bo, v, &st))) break;
+        if (flipy) par_for(R.nz, flip_slice, &(flipjob){.v = v, .ny = bny, .nx = bnx});
         if (!Z) {   /* the first slab: the window, then the array */
-            if (!(lo < hi)) window_of(v, R.nz, bny, bnx, -R0.x0 / dx, -R0.y0 / dx, X.axis / dx, 0.0005, 0.9995, &lo, &hi);
-            char a[1024];
+            if (!(lo < hi)) window_of(v, R.nz, bny, bnx, -R0.x0 / dx, -wy0 / dx, X.axis / dx, 0.0005, 0.9995, &lo, &hi);
+            char a[1400];
             snprintf(a, sizeof a,
-                     "{\"recon\": {\"Z0\": %.17g, \"dx\": %.17g, \"x0\": %.17g, \"y0\": %.17g, \"y_up\": true, \"lo_per_cm\": %.9g, \"hi_per_cm\": %.9g, \"axis\": %.9g, \"rows_per_mm\": %.9g, "
+                     "{\"recon\": {\"Z0\": %.17g, \"dx\": %.17g, \"x0\": %.17g, \"y0\": %.17g, \"y_up\": %s, \"handedness\": \"%s\", \"lo_per_cm\": %.9g, \"hi_per_cm\": %.9g, \"axis\": %.9g, \"rows_per_mm\": %.9g, "
                      "\"zref_mm\": %.9g, \"delta_beta\": %g, \"unsharp_sigma\": %g, \"unsharp_coef\": %g, \"bp\": %d, "
                      "\"note\": \"u8 = 255 (mu - lo) / (hi - lo), mu in 1/cm; slice i is Z = Z0 + i of recon's frame\"}}",
-                     Z0, dx, frame ? fo : R0.x0, frame ? fo : R0.y0, lo, hi, X.axis, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, bo.bp);
+                     Z0, dx, frame ? fo : R0.x0, frame ? fo : wy0, flipy ? "false" : "true",
+                     flipy ? "true: (x, y, z) right-handed as in the published volumes" : "mirrored: flip y for the published volumes' orientation", lo, hi, X.axis, X.rpm, X.zref, X.P.delta_beta, X.P.usigma, X.P.ucoef, bo.bp);
             const int64_t shape[3] = {nz, frame ? n : bny, frame ? n : bnx};
             const int chunk[3] = {128, 128, 128};
             /* the final volume: volcomp at q 1 (user, 2026-12-14; --codec blosc: blosc-zstd as before). Nothing new is written raw */
@@ -683,7 +704,7 @@ static int cmd_vol(int argc, char **argv)
         u8job U = {.v = v, .u = ub, .n = plane, .s = (float)(255 / (hi - lo)), .l = (float)lo};
         par_for(R.nz, u8slice, &U);
         const double tu8 = now_s();
-        vq_slab(&Q, ub, R.nz, bny, bnx, -R0.x0 / dx, -R0.y0 / dx, X.axis / dx);
+        vq_slab(&Q, ub, R.nz, bny, bnx, -R0.x0 / dx, -wy0 / dx, X.axis / dx);
         host_slot += tslot - th, host_u8 += tu8 - tslot, host_vq += now_s() - tu8;
         if (f32 && (fseeko(f32, (off_t)z * plane * 4, SEEK_SET) || fwrite(v, sizeof(float), (size_t)R.nz * plane, f32) != (size_t)R.nz * plane)) {
             fprintf(stderr, "vol: cannot write the f32 box\n"), rc = 1;

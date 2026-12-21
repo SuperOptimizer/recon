@@ -9,6 +9,10 @@ typedef struct {
     int np;
     double off[ACQ_MAXPART];   /* stitched column of each part's column 0 */
     double shear[ACQ_MAXPART], roff[ACQ_MAXPART];   /* optional lines shear / rowoff NAME: see prep.h */
+    int warp;                  /* lines warp_u / warp_v NAME c0 .. c9 were read: see prep.h */
+    double wu[ACQ_MAXPART][10], wv[ACQ_MAXPART][10];
+    int nmv[ACQ_MAXPART];       /* lines move NAME deg c0 c1 c2 v (or one move NAME c0 c1 c2); need the warp lines: see prep.h */
+    double mv[ACQ_MAXPART][PREP_MAXKNOT][5];
     int apply;                 /* calib_write: the shear and row offset as live lines (else comments) */
     double axis;               /* rotation axis column on the stitched detector */
     double rows_per_mm;        /* detector rows per mm of stage z */

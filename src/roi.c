@@ -89,7 +89,7 @@ static int file_band(const acq *A, const prep *P, const fbp_geo *G, const fbp_ro
         if (r1 > r0) *R0 = r0 < *R0 ? r0 : *R0, *R1 = r1 > *R1 ? r1 : *R1, *last = f;
     }
     if (*last < 0) return -1;
-    const int m = P->pm + P->ur;
+    const int m = P->pm + P->ur + P->wm;
     *A0 = *R0 - m < 0 ? 0 : *R0 - m, *A1 = *R1 + m > P->H ? P->H : *R1 + m;
     if (sldfull && P->sld_f > 0) *A0 = 0, *A1 = P->H;   /* the glare correction reads whole frames (sldfull 0: the band it leaves) */
     return 0;
@@ -399,7 +399,7 @@ static void do_file(void *u, int64_t ji)
         st[i] = pin >= 0 ? pinbuf[2 * pin + i] : xmalloc(sizeof(float) * (size_t)na * (J->gprep && P->np * P->W > Ws ? P->np * P->W : Ws)), ph[i] = J->gpu ? nullptr : xmalloc(sizeof(float) * (size_t)nr * Ws);
     cf *scr = xmalloc(sizeof(cf) * 2 * G->nfft);
     int pend[2], np_ = 0;
-    double wf[2][ACQ_MAXPART] = {{0}};
+    double wf[2][3 * ACQ_MAXPART] = {{0}};   /* per part the flat-field weight, then (from ACQ_MAXPART) prep_move's columns and rows */
     /* the glare correction: one map per part per RECON_SLD_STRIDE (10) frames of the file, from the group's first needed frame */
     float *gmap[ACQ_MAXPART] = {0};
     int ggrp[ACQ_MAXPART];
@@ -411,11 +411,13 @@ static void do_file(void *u, int64_t ji)
             for (int p = 0; p < A->np; p++) {
                 memcpy(st[np_] + (size_t)p * na * P->W, F[p].f + (size_t)(f - f0) * na * P->W, sizeof(float) * (size_t)na * P->W);
                 wf[np_][p] = prep_flat_w(P, p, acq_find(&A->p[p], ACQ_PROJ, si)->t[f]);
+                prep_move(P, p, acq_find(&A->p[p], ACQ_PROJ, si)->ang[f], &wf[np_][ACQ_MAXPART + p], &wf[np_][2 * ACQ_MAXPART + p]);
             }
             pend[np_++] = f;
             tick(J, 1, &tm);
         } else if (f <= last && J->need[kb + f]) {   /* flat field and stitch into the next free slot */
             const float *parts[ACQ_MAXPART];
+            double mv[2 * ACQ_MAXPART] = {0};
             for (int p = 0; p < A->np; p++) {
                 const acq_scan *Sp = acq_find(&A->p[p], ACQ_PROJ, si);
                 float *x = F[p].f + (size_t)(f - f0) * na * P->W;
@@ -423,14 +425,14 @@ static void do_file(void *u, int64_t ji)
                     if ((f - f0) / sstride != ggrp[p]) prep_sld_map(P, p, x, gmap[p]), ggrp[p] = (f - f0) / sstride;
                     for (size_t i = 0; i < (size_t)P->H * P->W; i++) x[i] -= gmap[p][i];
                 }
-                prep_flat(P, p, Sp->t[f], A0, A1, x);
+                prep_flat(P, p, Sp->t[f], A0, A1, x), prep_move(P, p, Sp->ang[f], &mv[p], &mv[ACQ_MAXPART + p]);
                 if (J->stripe[p])   /* fixed-pattern column offsets (recon stripes) removed in the -log domain: T * exp(offset) */
                     for (int r = 0; r < A1 - A0; r++)
                         for (int u = 0; u < P->W; u++) x[(size_t)r * P->W + u] *= J->stripe[p][u];
                 parts[p] = x;
             }
             if (J->norm) prep_norm(P, (float *const *)parts, na, J->air0, J->air1);
-            prep_stitch(P, parts, A0, na, st[np_]);
+            prep_stitch(P, parts, A0, na, mv, st[np_]);
             pend[np_++] = f;
             tick(J, 1, &tm);
         }
@@ -494,6 +496,17 @@ int rctx_open(rctx *X, const opts *o)
     if (acq_open(dir, A) || prep_open(P, A, opt_s(o, "cache", nullptr))) return -1;
     if (calib_read(cal, A, C)) return fprintf(stderr, "recon: cannot read the calibration %s\n", cal), -1;
     for (int p = 0; p < A->np; p++) P->off[p] = C->off[p], P->shear[p] = C->shear[p], P->roff[p] = C->roff[p];
+    const char *pf = opt_s(o, "prefer", nullptr);
+    for (int p = 0; pf && p < A->np; p++)
+        if (!strcmp(A->p[p].name, pf)) P->only = p + 1;
+    if (pf && !P->only) return fprintf(stderr, "recon: --prefer: no part %s\n", pf), -1;
+    if (C->warp) {
+        memcpy(P->mv, C->mv, sizeof P->mv), memcpy(P->nmv, C->nmv, sizeof P->nmv), prep_set_warp(P, C->wu, C->wv);
+        for (int p = 0; p < A->np; p++)
+            for (int i = 0; i < P->nmv[p]; i++)
+                printf("recon: part %s moved from %.0f deg: %.3f columns, %.3f px once a turn, %.3f rows\n", A->p[p].name, P->mv[p][i][0], P->mv[p][i][1], hypot(P->mv[p][i][2], P->mv[p][i][3]), P->mv[p][i][4]);
+        printf("recon: detector distortion map from the calibration, up to %d rows\n", P->wm - 2);
+    }
     X->rpm = opt_f(o, "rows-per-mm", C->rows_per_mm);   /* the scale of stage z on the detector: measured (calib) unless given */
     double omax = 0;
     for (int p = 0; p < A->np; p++) omax = fmax(omax, P->off[p]);
@@ -896,7 +909,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
 static int cmd_roi(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
-                                        "ucoef", "axis", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "mtf", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
+                                        "ucoef", "axis", "prefer", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "mtf", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.zarr --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "

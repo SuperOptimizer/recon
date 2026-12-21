@@ -5,21 +5,25 @@
 # core with volcomp q 1 in the same pass (--zr, gpurun), its chunk dirs moved into OUT.zarr. KEEPF=DIR keeps each FBP slab
 # (DIR/f<K>.zarr, moved in the background) for mask making; delete them by exact path when the mask is done.
 # Then mask (A) (tools/e2e/maska.py) into OUT_A_q1.zarr unless MASK=none.
+# FLIPY (1, since 2026-12-21): rows run down as in the published volumes, true handedness (vol --flipy); 0: the mirrored frame of the
+# eight volumes made before. YB counts rows of the written frame.
 # FBPDRV=libcuda runs FBP on libcuda (set by itself when nvrm refuses a frame buffer over 32 GB).
 # usage: S=STAGE C=CACHE ZLO= ZHI= YB= NY= HALF=(n-1)/2 [D=WORK] [KEEPF=DIR] [GPU=0/1 with GPURUN_OWNER=recon: one scan per GPU] e2e.sh OUT.zarr [K0 K1]
+# Stop at a slab boundary (hand the GPU over): touch WORK/stop; the run ends after the slab in hand ("e2e: STOPPED", exit 75), with the
+# next slab's finished FBP kept. Resume: the same command with K0 = the slab it names. Its masked volume is then a separate step (MASK=none).
 # machine paths (binaries, model, scratch, gpurun) from tools/e2e/local.env (gitignored; local.env.example lists them)
 [ -f "${RECON_LOCAL:-$(dirname $0)/local.env}" ] && . "${RECON_LOCAL:-$(dirname $0)/local.env}"
 : ${RECON_SCRATCH:=${TMPDIR:-/tmp}/recon} ${RECON_PY:=python3} ${RECON_FRAME_BIN:=recon} ${RECON_N2I:=n2i} ${RECON_N2I_MODEL:?set RECON_N2I_MODEL (local.env)} ${RECON_GPURUN:?set RECON_GPURUN (local.env)}
 export RECON_FRAME_BIN RECON_N2I_MODEL RECON_PREFLIGHT NWC_CACHE NWC_MCC VCCODEC_DIR
 F=$1; : ${S:?} ${C:?} ${ZLO:?} ${ZHI:?} ${YB:?} ${NY:?} ${HALF:?}
-CORE=1024; K0=${2:-0}; K1=${3:-$(( (ZHI - ZLO) / CORE ))}
+CORE=${CORE:-1024}; K0=${2:-0}; K1=${3:-$(( (ZHI - ZLO) / CORE ))}
 P=/dev/shm/recon-e2e-$(basename $F .zarr); [ "${PIPE:-1}" = 1 ] && P=$RECON_SCRATCH/fbp-$(basename $F .zarr); D=${D:-$RECON_SCRATCH/e2e-$(basename $F .zarr)}; mkdir -p $P $D; [ -n "$KEEPF" ] && mkdir -p $KEEPF
 GR=${GR:-$RECON_GPURUN}; N2I=${N2IB:-$RECON_N2I}
 cat > $D/fbp.sh <<'EOS'
 unset RECON_GPU_LOCK RECON_GPU_YIELD; export CUDA_DEVICE_ORDER=PCI_BUS_ID RECON_THREADS=16
 [ -z "$RECON_PREFLIGHT" ] || sh $RECON_PREFLIGHT || exit 3
 rm -rf $OUT; exec /usr/bin/time -f "%e s wall, %M KB" $RECON_FRAME_BIN vol --scroll $S --cache $C --calib $C/calib.txt \
-  --theta 0.909 --z0 $Z0 --nz $NZ --y0 $(echo "$YB - $HALF" | bc) --ny $NY --frame 1 --lo -0.25 --hi 0.50 --codec blosc --out $OUT $FBPX
+  --theta 0.909 --z0 $Z0 --nz $NZ --y0 $(echo "$YB - $HALF" | bc) --ny $NY --frame 1 --lo -0.25 --hi 0.50 --codec blosc --flipy ${FLIPY:-1} --out $OUT $FBPX
 EOS
 cat > $D/n2i.sh <<'EOS'
 unset RECON_GPU_LOCK RECON_GPU_YIELD; export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -34,7 +38,7 @@ T0=$(date +%s); echo "e2e: start $(date)"
 geom() { s=$(( ZLO + $1 * CORE )); z0=$(( s - 128 > ZLO ? s - 128 : ZLO )); m=$(( s - z0 )); ce=$(( s + CORE - 1 < ZHI ? s + CORE - 1 : ZHI ))
   nc=$(( ce - s + 1 )); z1=$(( ce + 128 < ZHI ? ce + 128 : ZHI )); nz=$(( z1 - z0 + 1 )); }
 fin() {   # slab $1 done: its FBP kept or deleted, the N2I core's chunk dirs into F
-  fk=$1; geom $fk
+  fk=$1; geom $fk; rm -f $P/f$fk.ok
   if [ -n "$KEEPF" ]; then echo "$z0" > $P/f$fk.zarr/z0.txt; nice -n 19 mv $P/f$fk.zarr $KEEPF/ & else rm -rf $P/f$fk.zarr; fi
   if [ ! -s $F/.zarray ]; then mkdir -p $F
     sed "s/\"shape\": *\[[0-9]*,/\"shape\": [$((ZHI - ZLO + 1)),/" $D/n$fk.zarr/.zarray > $F/.zarray; cp $D/n$fk.zarr/.zattrs $F/.zattrs
@@ -49,8 +53,12 @@ fin() {   # slab $1 done: its FBP kept or deleted, the N2I core's chunk dirs int
 k4() {   # slab $1: its case masks from its FBP slab, $D/k4_$1.npz and $D/k4_$1_n2i.npy
   MASKA_K4OUT=$D/k4_$1.npz $RECON_PY -I $(dirname $0)/maska.py $P/f$1.zarr $D/k4x ${MASKT:-112} ${MASKJ:-3} > $D/k4_$1.log 2>&1
 }
-fbp() {   # slab $1 [x: exclusive]
-  geom $1
+fbp() {   # slab $1 [x: exclusive]; a finished one left by a stopped run is used again (its .ok mark names the geometry)
+  geom $1; fbptag="$z0 $nz $YB $NY $HALF $S ${FLIPY:-1}"
+  [ "$(cat $P/f$1.ok 2>/dev/null)" = "$fbptag" ] && [ -s $P/f$1.zarr/.zarray ] && { echo "e2e: FBP $1 kept from the stopped run"; return 0; }
+  rm -f $P/f$1.ok; fbprun "$@" && echo "$fbptag" > $P/f$1.ok
+}
+fbprun() {
   if [ "${PIPE:-1}" = 1 ] && [ "$2" != x ]; then
     NWC_VRAM=6000M sh $GR -g ${GPU:-recon} -c -e 3600 env ${FBPDRV:+MCUDA_DRIVER=$FBPDRV} S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr FBPX="--slab ${FBPSLAB:-4}" sh $D/fbp.sh > $D/fbp$1.log 2>&1
   else sh $GR -g ${GPU:-recon} -e 3600 env ${FBPDRV:+MCUDA_DRIVER=$FBPDRV} S=$S C=$C HALF=$HALF Z0=$z0 NZ=$nz YB=$YB NY=$NY OUT=$P/f$1.zarr sh $D/fbp.sh > $D/fbp$1.log 2>&1; fi
@@ -86,6 +94,9 @@ if [ "${PIPE:-1}" = 1 ]; then
     fi
     wait $pp; t2=$(date +%s)
     [ "$(cat $D/n2i$k.rc)" = 0 ] || { echo "e2e: N2I $k shared failed, again exclusively"; n2i $k x; [ "$(cat $D/n2i$k.rc)" = 0 ] || { echo "e2e: N2I $k failed"; exit 1; }; }
+    if [ -e $D/stop ] && [ $k -lt $K1 ]; then   # both jobs are done here, so the GPU is free
+      [ -n "$kp" ] && wait $kp; fin $k; wait; rm -f $D/stop; echo "e2e: STOPPED after slab $k; resume with K0 = $((k + 1)), K1 = $K1"; exit 75
+    fi
     [ $((k + 2)) -le $K1 ] && { tf0=$(date +%s); fbp $((k + 2)) & fp=$!; }
     fin $k
     if [ $k -lt $K1 ]; then echo "e2e: slab $k: N2I $((t2 - tp)) s (with FBP $((k + 1)) alongside, $tf s); $(( $(date +%s) - T0 )) s so far"

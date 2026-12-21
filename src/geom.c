@@ -250,10 +250,10 @@ RECON_CMD(flatchk, cmd_flatchk, "static flat-field quality in the air at the det
    frames (a fixed pattern is stable), the largest offsets. --out FILE: one line per part, the stripe (W values) for --destripe. */
 static int cmd_stripes(int argc, char **argv)
 {
-    static const char *const known[] = {"scroll", "cache", "calib", "every", "out", nullptr};
+    static const char *const known[] = {"scroll", "cache", "calib", "every", "out", "files", nullptr};
     const opts o = {argc, argv, known};
     const char *dir = opt_s(&o, "scroll", nullptr), *cal = opt_s(&o, "calib", nullptr), *out = opt_s(&o, "out", nullptr);
-    if (opt_check(&o, "--scroll DIR --calib FILE [--cache DIR] [--every 4] [--out stripes.txt]") || !dir || !cal) return 2;
+    if (opt_check(&o, "--scroll DIR --calib FILE [--cache DIR] [--every 4] [--files J0,J1] [--out stripes.txt]") || !dir || !cal) return 2;
     acq A;
     prep P;
     calib C;
@@ -265,16 +265,19 @@ static int cmd_stripes(int argc, char **argv)
         for (int s = 0; acq_find(&A.p[p], ACQ_PROJ, s); s++)
             if (acq_find(&A.p[p], ACQ_PROJ, s)->helical) S = acq_find(&A.p[p], ACQ_PROJ, s);
         if (!S) continue;
-        const int fpf = A.p[p].fpf, nfile = S->n / fpf;
+        const int fpf = A.p[p].fpf;
+        int j0 = 0, nfile = S->n / fpf;   /* --files: only these helix files (a partial ingest) */
+        const char *fl = opt_s(&o, "files", nullptr);
+        if (fl && sscanf(fl, "%d,%d", &j0, &nfile) != 2) return 2;
         double *m[2] = {xcalloc(W, sizeof(double)), xcalloc(W, sizeof(double))};
         int cnt[2] = {0, 0};
-        for (int j = 0; j < nfile; j += every) {
+        for (int j = j0; j < nfile; j += every) {
             char path[1200];
             acq_file(&A.p[p], S, j, path, sizeof path);
             upc_frames F;
             if (upc_read(path, &F, 1, 0, 0)) return fprintf(stderr, "stripes: cannot read %s\n", path), 1;
             prep_flat(&P, p, S->t[(size_t)j * fpf], 0, H, F.f);
-            const int half = j * 2 >= nfile;
+            const int half = j * 2 >= j0 + nfile;
             for (int r = 0; r < H; r++)
                 for (int u = 0; u < W; u++) m[half][u] += -log(fmax(F.f[(size_t)r * W + u], 1e-6)) / H;
             cnt[half]++;

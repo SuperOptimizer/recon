@@ -270,6 +270,78 @@ static inline float cubic(const float *r, int n, double x)
     return p[1] + 0.5f * t * (p[2] - p[0] + t * (2 * p[0] - 5 * p[1] + 4 * p[2] - p[3] + t * (3 * (p[1] - p[2]) + p[3] - p[0])));
 }
 
+void prep_warp_at(const prep *P, int p, double x, double v, double *su, double *sv)
+{
+    const double a = (x - 0.5 * (P->W - 1)) / (0.5 * P->W), b = (v - 0.5 * (P->H - 1)) / (0.5 * P->W);
+    const double E[10] = {1, a, b, a * a, a * b, b * b, a * a * a, a * a * b, a * b * b, b * b * b};
+    double du = 0, dv = 0;
+    for (int i = 0; i < 10; i++) du += P->wu[p][i] * E[i], dv += P->wv[p][i] * E[i];
+    *su = x + du, *sv = v + dv;
+}
+
+void prep_move(const prep *P, int p, double deg, double *du, double *dv)
+{
+    const int n = P->nmv[p];
+    *du = *dv = 0;
+    if (!n) return;
+    const double (*K)[5] = P->mv[p];
+    int i = 0;
+    while (i < n - 1 && deg >= K[i + 1][0]) i++;
+    const int j = i < n - 1 ? i + 1 : i;
+    double t = j > i ? (deg - K[i][0]) / (K[j][0] - K[i][0]) : 0, c[5];
+    t = fmax(fmin(t, 1), 0);
+    for (int k = 1; k < 5; k++) c[k] = K[i][k] + t * (K[j][k] - K[i][k]);
+    *du = c[1] + c[2] * cos(deg * M_PI / 180) + c[3] * sin(deg * M_PI / 180), *dv = c[4];
+}
+
+void prep_set_warp(prep *P, const double (*wu)[10], const double (*wv)[10])
+{
+    double m = 0;
+    memcpy(P->wu, wu, sizeof P->wu), memcpy(P->wv, wv, sizeof P->wv);
+    for (int p = 0; p < P->np; p++)
+        for (int i = 0; i <= 16; i++)
+            for (int j = 0; j <= 16; j++) {
+                double su, sv;
+                const double v = (P->H - 1) * j / 16.0;
+                prep_warp_at(P, p, (P->W - 1) * i / 16.0, v, &su, &sv);
+                m = fmax(m, fabs(sv - v));
+            }
+    double mr = 0;
+    for (int p = 0; p < P->np; p++)
+        for (int i = 0; i < P->nmv[p]; i++) mr = fmax(mr, fabs(P->mv[p][i][4]));
+    P->warp = 1, P->wm = (int)ceil(m + mr) + 2;
+}
+
+/* the warp undone while stitching: bicubic (Keys) from each part, clamped at its edges and the band's ends */
+static void stitch_warp(const prep *P, const float *const *parts, int a0, int nr, const double *mv, float *out)
+{
+    const int W = P->W, Ws = P->Wst;
+    for (int r = 0; r < nr; r++)
+        for (int U = 0; U < Ws; U++) {
+            double wsum = 0, s = 0;
+            for (int p = 0; p < P->np; p++) {
+                const double x = U - P->off[p];
+                if (x < -1e-6 || x > W - 1 + 1e-6) continue;
+                double su, sv, y = 0;
+                prep_warp_at(P, p, x, a0 + r, &su, &sv);
+                if (mv) su += mv[p], sv += mv[ACQ_MAXPART + p];
+                su = fmax(fmin(su, W - 1), 0), sv = fmax(fmin(sv - a0, nr - 1), 0);
+                const int iu = (int)floor(su), iv = (int)floor(sv);
+                const double fu = su - iu, fv = sv - iv;
+                const double ku[4] = {0.5 * fu * (fu * (2 - fu) - 1), 1 + 0.5 * fu * fu * (3 * fu - 5), 0.5 * fu * (fu * (4 - 3 * fu) + 1), 0.5 * fu * fu * (fu - 1)};
+                const double kv[4] = {0.5 * fv * (fv * (2 - fv) - 1), 1 + 0.5 * fv * fv * (3 * fv - 5), 0.5 * fv * (fv * (4 - 3 * fv) + 1), 0.5 * fv * fv * (fv - 1)};
+                for (int j = 0; j < 4; j++) {
+                    const int jj = iv - 1 + j < 0 ? 0 : iv - 1 + j >= nr ? nr - 1 : iv - 1 + j;
+                    const float *q = parts[p] + (size_t)jj * W;
+                    for (int i = 0; i < 4; i++) y += kv[j] * ku[i] * q[iu - 1 + i < 0 ? 0 : iu - 1 + i >= W ? W - 1 : iu - 1 + i];
+                }
+                const double w = (fmax(fmin(x, W - 1 - x), 0) + 0.5) * (P->only && P->only != p + 1 ? 1e-6 : 1);
+                s += w * y, wsum += w;
+            }
+            out[(size_t)r * Ws + U] = wsum > 0 ? (float)(s / wsum) : 1.0f;
+        }
+}
+
 /* part p's rows moved by roff[p] (Catmull-Rom in v, clamped at the band's ends) and its columns by shear[p] per row */
 static void stitch_general(const prep *P, const float *const *parts, int a0, int nr, float *out)
 {
@@ -305,7 +377,7 @@ static void stitch_general(const prep *P, const float *const *parts, int a0, int
             for (int p = 0; p < P->np; p++) {
                 const double u = U - P->off[p] - P->shear[p] * dv;
                 if (u < -1e-6 || u > W - 1 + 1e-6) continue;
-                const double w = fmax(fmin(u, W - 1 - u), 0) + 0.5;
+                const double w = (fmax(fmin(u, W - 1 - u), 0) + 0.5) * (P->only && P->only != p + 1 ? 1e-6 : 1);
                 const float *row = src[p] + (size_t)r * W;
                 s += w * (fabs(u - rint(u)) < 1e-6 ? row[(int)rint(u) < 0 ? 0 : (int)rint(u) >= W ? W - 1 : (int)rint(u)] : cubic(row, W, u));
                 wsum += w;
@@ -316,9 +388,10 @@ static void stitch_general(const prep *P, const float *const *parts, int a0, int
     for (int p = 0; p < P->np; p++) free(tmp[p]);
 }
 
-void prep_stitch(const prep *P, const float *const *parts, int a0, int nr, float *out)
+void prep_stitch(const prep *P, const float *const *parts, int a0, int nr, const double *mv, float *out)
 {
     const int W = P->W, Ws = P->Wst;
+    if (P->warp) return stitch_warp(P, parts, a0, nr, mv, out);
     for (int p = 0; p < P->np; p++)
         if (P->shear[p] != 0 || P->roff[p] != 0) return stitch_general(P, parts, a0, nr, out);
     for (int U = 0; U < Ws; U++) {
@@ -327,7 +400,7 @@ void prep_stitch(const prep *P, const float *const *parts, int a0, int nr, float
             const double u = U - P->off[p];
             up[p] = u;
             if (u < -1e-6 || u > W - 1 + 1e-6) continue;
-            wp[p] = fmax(fmin(u, W - 1 - u), 0) + 0.5;   /* distance to the part's own edge: linear blend over every overlap */
+            wp[p] = (fmax(fmin(u, W - 1 - u), 0) + 0.5) * (P->only && P->only != p + 1 ? 1e-6 : 1);   /* distance to the part's own edge: linear blend over every overlap */
             wsum += wp[p];
         }
         for (int r = 0; r < nr; r++) {
@@ -487,7 +560,7 @@ static int test_prep_stitch(void)
     for (int r = 0; r < 3; r++)
         for (int u = 0; u < 100; u++) a[r * 100 + u] = (float)sin(0.05 * u + r), b[r * 100 + u] = (float)sin(0.05 * (u + 63.4) + r);
     const float *parts[2] = {a, b};
-    prep_stitch(&P, parts, 0, 3, o);
+    prep_stitch(&P, parts, 0, 3, nullptr, o);
     double err = 0;
     for (int r = 0; r < 3; r++)
         for (int U = 0; U < 163; U++) err = fmax(err, fabs(o[r * P.Wst + U] - sin(0.05 * U + r)));
@@ -501,7 +574,7 @@ static int test_prep_stitch(void)
         for (int u = 0; u < 100; u++)
             a2[r * 100 + u] = (float)sin(0.05 * u + 0.11 * r), b2[r * 100 + u] = (float)sin(0.05 * (u + 63.4 + 0.3 * (r - 0.4 - vc)) + 0.11 * (r - 0.4));
     const float *parts2[2] = {a2, b2};
-    prep_stitch(&P, parts2, 0, H2, o2);
+    prep_stitch(&P, parts2, 0, H2, nullptr, o2);
     for (int r = 3; r < H2 - 3; r++)
         for (int U = 0; U < 155; U++) err = fmax(err, fabs(o2[r * P.Wst + U] - sin(0.05 * U + 0.11 * r)));   /* part 1 ends at 157.6 on the top rows */
     free(a2), free(b2), free(o2);
@@ -510,6 +583,65 @@ static int test_prep_stitch(void)
     return err > 2e-4;
 }
 RECON_TEST(prep_stitch);
+
+static int test_prep_warp(void)
+{
+    /* a smooth field seen by two parts through different cubic maps comes back undistorted, whole or in a band with the margin */
+    enum { H = 60, W = 120 };
+    prep P = {.np = 2, .H = H, .W = W, .off = {0, 80.4}};
+    P.Wst = 81 + W;
+    const double wu[ACQ_MAXPART][10] = {{0.2, 0.3, -0.4, 0.5, -0.8, 0.3, 0.2, 0.1, -0.2, 0.1}, {-0.3, 0.1, 0.6, 0.5, -0.8, 0.3, 0.2, 0.1, -0.2, 0.1}};
+    const double wv[ACQ_MAXPART][10] = {{0, -0.6, 0.1, 0.9, 0.3, -0.2, 0.1}, {0.4, -0.6, 0.1, 0.9, 0.3, -0.2, 0.1}};
+    prep_set_warp(&P, wu, wv);
+    float *a[2], *o = xmalloc(sizeof(float) * H * P.Wst), *o2 = xmalloc(sizeof(float) * H * P.Wst);
+    for (int p = 0; p < 2; p++) {
+        a[p] = xmalloc(sizeof(float) * H * W);
+        for (int r = 0; r < H; r++)
+            for (int u = 0; u < W; u++) {   /* the ideal point recorded at (u, r), by iteration */
+                double x = u, v = r, su, sv;
+                for (int k = 0; k < 30; k++) prep_warp_at(&P, p, x, v, &su, &sv), x += u - su, v += r - sv;
+                a[p][r * W + u] = (float)sin(0.05 * (x + P.off[p]) + 0.09 * v);
+            }
+    }
+    const float *q[2] = {a[0], a[1]}, *qb[2] = {a[0] + 20 * W, a[1] + 20 * W};
+    prep_stitch(&P, q, 0, H, nullptr, o), prep_stitch(&P, qb, 20, 25, nullptr, o2);
+    double err = 0, eb = 0;
+    for (int r = P.wm; r < H - P.wm; r++)
+        for (int U = 4; U < 194; U++) err = fmax(err, fabs(o[r * P.Wst + U] - sin(0.05 * U + 0.09 * r)));
+    for (int r = P.wm; r < 25 - P.wm; r++)
+        for (int U = 0; U < P.Wst; U++) eb = fmax(eb, fabs(o2[r * P.Wst + U] - o[(20 + r) * P.Wst + U]));
+    for (int p = 0; p < 2; p++) free(a[p]);
+    free(o), free(o2);
+    if (err > 2e-3 || eb > 1e-6) printf("prep_warp: max error %.3g, band against whole %.3g\n", err, eb);
+    return err > 2e-3 || eb > 1e-6;
+}
+RECON_TEST(prep_warp);
+
+/* the move's knots (linear between, constant beyond), and the stitch reading the moved part back in place */
+static int test_prep_move(void)
+{
+    enum { W = 64, H = 40 };
+    static prep P;
+    memset(&P, 0, sizeof P);
+    P.np = 1, P.W = W, P.H = H, P.Wst = W, P.warp = 1, P.nmv[0] = 2;
+    memcpy(P.mv[0], (const double[2][5]){{0, 1, 0, 2, 0.5}, {720, 2, 0, 4, 1.5}}, sizeof(double) * 10);
+    double u, v, mv[2 * ACQ_MAXPART] = {0}, e = 0;
+    prep_move(&P, 0, 450, &u, &v), e = fmax(e, fabs(u - (1.625 + 3.25)) + fabs(v - 1.125));
+    prep_move(&P, 0, -90, &u, &v), e = fmax(e, fabs(u + 1) + fabs(v - 0.5));
+    prep_move(&P, 0, 720, &u, &v), e = fmax(e, fabs(u - 2) + fabs(v - 1.5));
+    float *a = xmalloc(sizeof(float) * W * H), *o = xmalloc(sizeof(float) * W * H);
+    mv[0] = 1.3, mv[ACQ_MAXPART] = -0.6;
+    for (int r = 0; r < H; r++)
+        for (int x = 0; x < W; x++) a[r * W + x] = (float)(sin((x - 1.3) * 0.2) + cos((r + 0.6) * 0.15));
+    prep_stitch(&P, (const float *const[]){a}, 0, H, mv, o);
+    double es = 0;
+    for (int r = 4; r < H - 4; r++)
+        for (int x = 4; x < W - 4; x++) es = fmax(es, fabs(o[r * W + x] - (sin(x * 0.2) + cos(r * 0.15))));
+    free(a), free(o);
+    if (e > 1e-9 || es > 2e-3) printf("prep_move: knots %.3g, stitch %.3g\n", e, es);
+    return e > 1e-9 || es > 2e-3;
+}
+RECON_TEST(prep_move);
 
 int prep_norm(const prep *P, float *const *parts, int nr, int air0, int air1)
 {

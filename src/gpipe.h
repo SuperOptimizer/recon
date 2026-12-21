@@ -41,6 +41,7 @@ double gpipe_feed_seconds(const gpipe *g);
    error. Then gpipe_parts takes each frame's raw parts (np x (a1 - a0) x W floats, pinned, part after part) and its flat-field end
    weight per part (prep_flat's w1) instead of stitched rows */
 int gpipe_prep_init(gpipe *g, const prep *P, const float *const *stripe, int norm, int air0, int air1);
+/* wa, wb: 3 ACQ_MAXPART each, the weights, then the parts' columns and rows moved (prep_move) */
 int gpipe_parts(gpipe *g, const float *a, const float *b, const double *wa, const double *wb, int a0, int a1, int r0, int r1, int ka, int kb);
 /* the device stage of prep_phase alone, for tests: oa / ob receive rows [r0, r1) of Wst floats (host) */
 int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, float *oa, float *ob);

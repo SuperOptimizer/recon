@@ -1,7 +1,7 @@
 #!/bin/sh
 # one object of tools/ingest.sh: fetched into OUT/.ingest/tmp, converted (recon pbraw) or compressed (zstd) into the tree, checked, the raw
 # copy deleted; one "ok" line in the log. usage: ingest1.sh KEY SIZE ETAG MODE [NOISE|FLAT]   (MODE zst, lossless, proj, noise)
-# env: PREFIX OUT RECON STEP MINFREE_GB INGEST_TMP (set by ingest.sh), TMP_MINFREE_GB (300)
+# env: PREFIX OUT RECON STEP MINFREE_GB INGEST_TMP (set by ingest.sh), TMP_MINFREE_GB (300), CONV_SLOTS (unset: no limit; N: at most N conversions at once, 2 GB each)
 k=$1; sz=$2; et=$3; mode=$4; arg=${5:-}
 BUCKET=https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com
 I=$OUT/.ingest
@@ -22,6 +22,13 @@ for t in 1 2 3; do
 done
 [ $ok = 1 ] || { rm -f "$tmp"; echo "FAILED fetch $k" >> $I/log; exit 1; }
 t1=$(date +%s.%N)
+if [ -n "${CONV_SLOTS:-}" ]; then   # a free slot of CONV_SLOTS (locks, freed when this script ends, however it ends)
+  got=; while [ -z "$got" ]; do
+    for c in $(seq $CONV_SLOTS); do exec 9> "$T/.conv$c"; flock -n 9 && { got=1; break; }; done
+    [ -n "$got" ] || sleep 1
+  done
+  t1=$(date +%s.%N)
+fi
 case $mode in
   zst) zstd -q -1 -f "$tmp" -o "$fin.part" && mv "$fin.part" "$fin" || ok=0;;
   noise) $RECON pbnoise --dark "$tmp" --flat "$arg" --out "$(dirname "$(dirname "$dst")")/noise.txt" > /dev/null &&

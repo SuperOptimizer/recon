@@ -56,6 +56,8 @@ static double refine(const double *y, int n, double x0, double dx, double *peak)
     return x0 + (b + (d < 0 ? 0.5 * (y[b - 1] - y[b + 1]) / d : 0)) * dx;
 }
 
+static int cal_j0 = -1, cal_j1;   /* calib --files J0,J1: only these helix files (a partial ingest) */
+
 int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
 {
     const int H = P->H, W = P->W;
@@ -89,7 +91,7 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
         const int bh = (H - 100 - 2 * DY) / NB;
         int used = 0;
         for (int q = 0; q < pairs; q++) {
-            const int j = hfiles / 4 + (int)((long)q * (hfiles / 2) / pairs);
+            const int j = cal_j0 >= 0 ? cal_j0 + (int)((long)q * (cal_j1 - cal_j0) / pairs) : hfiles / 4 + (int)((long)q * (hfiles / 2) / pairs);
             for (int fk = 0; fk < fpf; fk += fpf / 10 > 0 ? fpf / 10 : 1) {
                 float *a = framek(P, A, pl, acq_find(&A->p[pl], ACQ_PROJ, sidx), j, fk), *b = framek(P, A, pr, acq_find(&A->p[pr], ACQ_PROJ, sidx), j, fk);
                 if (!a || !b) { free(a), free(b); return -1; }
@@ -145,7 +147,7 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
     /* 2. axis: frames half a turn apart in the part with the axis (the rightmost part: half acquisition with the axis near its right edge) */
     {
         const int pa = order[A->np - 1];
-        const acq_scan *S = acq_find(&A->p[pa], ACQ_PROJ, 0);
+        const acq_scan *S = acq_find(&A->p[pa], ACQ_PROJ, cal_j0 >= 0 ? sidx : 0);
         int turn = 0;   /* frames per turn (a helix may have many turns: half a turn, not half the scan) */
         while (turn + 1 < S->n && S->ang[turn + 1] - S->ang[0] < 360 - 1e-3) turn++;
         turn++;
@@ -157,7 +159,7 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
         const int nc = (int)((hi - lo) * 2) + 1;
         double *y = xcalloc((size_t)nc, sizeof *y);
         for (int q = 0; q < pairs; q++) {
-            const int j = (int)((long)q * half / pairs);
+            const int j = (cal_j0 >= 0 ? cal_j0 : 0) + (int)((long)q * half / pairs);
             float *a = frame0(P, A, pa, S, j), *b = frame0(P, A, pa, S, j + half);
             if (!a || !b) { free(a), free(b), free(y); return -1; }
             /* a helix moves the stage between the two: a's row r is b's row r + sh (calib step 3's convention, the pixel size's scale) */
@@ -198,7 +200,8 @@ int calib_measure(const acq *A, const prep *P, calib *C, int pairs)
             turn++;
             const int tf = turn / fpf;
             for (int q = 0; q < pairs && tf > 0; q++) {
-                const int j = nfile / 4 + (int)((long)q * (nfile / 2 - tf > 1 ? nfile / 2 - tf : 1) / pairs);   /* the middle of the helix */
+                const int j = cal_j0 >= 0 ? cal_j0 + (int)((long)q * (cal_j1 - cal_j0 - tf > 1 ? cal_j1 - cal_j0 - tf : 1) / pairs)
+                                          : nfile / 4 + (int)((long)q * (nfile / 2 - tf > 1 ? nfile / 2 - tf : 1) / pairs);   /* the middle of the helix */
                 const double dz = S->z[(size_t)j * fpf] - S->z[(size_t)(j + tf) * fpf];   /* stage moves: rows move by dz * rows/mm */
                 const double pred = fabs(dz) * C->rows_per_mm;   /* dz > 0: features move down the detector, dz < 0: up */
                 enum { R = 15 };
@@ -246,7 +249,7 @@ int calib_read(const char *path, const acq *A, calib *C)
     if (!b) return -1;
     memset(C, 0, sizeof *C);
     C->np = A->np;
-    int got = 0;
+    int got = 0, moved = 0;
     for (char *l = strtok(b, "\n"); l; l = strtok(nullptr, "\n")) {
         char k[64], nm[64];
         double v;
@@ -256,6 +259,23 @@ int calib_read(const char *path, const acq *A, calib *C)
         } else if (sscanf(l, "shear %63s %lf", nm, &v) == 2 || sscanf(l, "rowoff %63s %lf", nm, &v) == 2) {
             for (int p = 0; p < A->np; p++)
                 if (!strcmp(A->p[p].name, nm)) *(l[0] == 's' ? &C->shear[p] : &C->roff[p]) = v;
+        } else if (!strncmp(l, "warp_", 5)) {
+            double c[10];
+            char ax;
+            if (sscanf(l, "warp_%c %63s %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &ax, nm, c, c + 1, c + 2, c + 3, c + 4, c + 5, c + 6, c + 7, c + 8, c + 9) != 12 ||
+                (ax != 'u' && ax != 'v')) return fprintf(stderr, "calib: bad line %s\n", l), free(b), -1;
+            for (int p = 0; p < A->np; p++)
+                if (!strcmp(A->p[p].name, nm)) memcpy(ax == 'u' ? C->wu[p] : C->wv[p], c, sizeof c), C->warp = 1;
+        } else if (!strncmp(l, "move ", 5)) {
+            double c[5] = {0};
+            const int m = sscanf(l, "move %63s %lf %lf %lf %lf %lf", nm, c, c + 1, c + 2, c + 3, c + 4);
+            if (m == 4) c[3] = c[2], c[2] = c[1], c[1] = c[0], c[0] = 0;
+            for (int p = 0; p < A->np; p++)
+                if (!strcmp(A->p[p].name, nm)) {
+                    const int n1 = C->nmv[p];
+                    if ((m != 4 && m != 6) || n1 == PREP_MAXKNOT || (n1 && c[0] <= C->mv[p][n1 - 1][0])) return fprintf(stderr, "calib: bad line %s\n", l), free(b), -1;
+                    memcpy(C->mv[p][C->nmv[p]++], c, sizeof c), moved = 1;
+                }
         } else if (sscanf(l, "%63s %lf", k, &v) == 2) {
             if (!strcmp(k, "axis")) C->axis = v, got |= 1 << 8;
             if (!strcmp(k, "rows_per_mm")) C->rows_per_mm = v, got |= 1 << 9;
@@ -263,19 +283,22 @@ int calib_read(const char *path, const acq *A, calib *C)
         }
     }
     free(b);
+    if (moved && !C->warp) return fprintf(stderr, "calib: move lines need the warp lines\n"), -1;
     return got == ((1 << A->np) - 1 | 3 << 8) ? 0 : -1;
 }
 
 static int cmd_calib(int argc, char **argv)
 {
-    static const char *const known[] = {"scroll", "cache", "out", "pairs", "shear", nullptr};
+    static const char *const known[] = {"scroll", "cache", "out", "pairs", "shear", "files", nullptr};
     const opts o = {argc, argv, known};
     const char *dir = opt_s(&o, "scroll", nullptr), *out = opt_s(&o, "out", nullptr);
-    if (opt_check(&o, "--scroll DIR [--cache DIR] [--out calib.txt] [--pairs 16] [--shear 0|1]") || !dir) return 2;
+    if (opt_check(&o, "--scroll DIR [--cache DIR] [--out calib.txt] [--pairs 16] [--shear 0|1] [--files J0,J1]") || !dir) return 2;
     acq A;
     prep P;
     calib C;
     if (acq_open(dir, &A) || prep_open(&P, &A, opt_s(&o, "cache", nullptr))) return 1;
+    const char *fl = opt_s(&o, "files", nullptr);
+    if (fl && sscanf(fl, "%d,%d", &cal_j0, &cal_j1) != 2) return 2;
     const double t0 = now_s();
     int rc = calib_measure(&A, &P, &C, (int)opt_i(&o, "pairs", 16));
     printf("calib: %.1f s\n", now_s() - t0);

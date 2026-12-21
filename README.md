@@ -45,6 +45,20 @@ chunks compressed in parallel (`src/zf.c`). A reconstructed float32 box is 82 % 
 takes about 3 s, decode included. Raw files written before are still read: the old `.f32` flat caches, and raw boxes through `tools/rvol.py`.
 `rvol.load(path, shape)` reads either form, and `rvol.save` writes a zarr the same way recon does. `vol --blosc 0` is refused.
 
+### Optional calibration lines and flags (12-21)
+
+- `warp_u NAME c0 .. c9`, `warp_v NAME c0 .. c9`: the detector's distortion map (a cubic; basis in `src/prep.h`), undone while the parts are
+  stitched. On two det3 scans it takes the misfit of held-out frames from 0.55 px (columns) and 0.25 px (rows) to under 0.1 px.
+- `move NAME deg c0 c1 c2 v` (needs the warp lines; one line per knot, by the running angle, linear between): part NAME sees everything
+  c0 + c1 cos(angle) + c2 sin(angle) columns and v rows further, because the object moved against the axis between the parts' scans.
+  PHerc1218: 1.04 px at mid-height, 2.40 px (21 um) at the scan's end; PHerc0306B: 0.32 px at mid-height. Find it per frame, turn by
+  turn: a fit that pools frames over a turn averages it away.
+- `recon vol --flipy 1`: rows written in the published volumes' order (true handedness; without it our frame is a mirror image);
+  recorded in `.zattrs`. `tools/e2e/e2e.sh` sets it.
+- `recon vol --prefer NAME`: the overlap from one part alone, to check how the parts line up.
+- `recon calib|stripes --files J0,J1`: from part of a scan, while the rest is still being fetched.
+- `tools/e2e/e2e.sh`: `touch WORK/stop` ends the run after the slab in hand (exit 75); it prints the K0 to resume from.
+
 ## Projection codec (pband)
 
 `src/pband.c`: the stored projections are pcodec cells (ultra's ingest kept them at a step of 1 noise sigma in the variance-stabilised

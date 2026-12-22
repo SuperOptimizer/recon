@@ -59,6 +59,54 @@ static float *series_mean(const acq_part *A, const acq_scan *S, const char *cach
     return m;
 }
 
+static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+
+double prep_flat_step(const float *f0, const float *f1, int H, int W)
+{
+    enum { B = 8, D = 3, E = 5 };   /* block, step in blocks (24 px), blocks left out at the detector's edges */
+    const int h = H / B, w = W / B;
+    if (h < 2 * E + D + 2 || w < 2 * E + D + 2) return 0;
+    const size_t N = (size_t)h * w;
+    double *a = xcalloc(N, sizeof *a), *b = xcalloc(N, sizeof *b), *s = xmalloc(sizeof(double) * 2 * N), m = 0;
+    for (int r = 0; r < h * B; r++)
+        for (int c = 0; c < w * B; c++) a[(size_t)(r / B) * w + c / B] += f0[(size_t)r * W + c], b[(size_t)(r / B) * w + c / B] += f1[(size_t)r * W + c];
+    for (size_t i = 0; i < N; i++) m += a[i] / (double)N;
+    for (size_t i = 0; i < N; i++) b[i] = a[i] > 0.1 * m && b[i] > 0.01 * m ? -log(b[i] / a[i]) : 1e9;   /* 1e9: hardly lit, left out */
+    size_t n = 0;
+    for (int r = E; r < h - E; r++)
+        for (int c = E; c < w - E; c++) {
+            const double v = b[(size_t)r * w + c];
+            if (v > 1e8) continue;
+            if (c + D < w - E && b[(size_t)r * w + c + D] < 1e8) s[n++] = fabs(b[(size_t)r * w + c + D] - v);
+            if (r + D < h - E && b[(size_t)(r + D) * w + c] < 1e8) s[n++] = fabs(b[(size_t)(r + D) * w + c] - v);
+        }
+    double q = 0;
+    if (n) qsort(s, n, sizeof *s, cmpd), q = s[(size_t)(0.999 * (double)(n - 1))];
+    free(a), free(b), free(s);
+    return q;
+}
+
+int test_flat_step(void)
+{
+    enum { H = 400, W = 600 };
+    float *a = xmalloc(sizeof(float) * H * W), *b = xmalloc(sizeof(float) * H * W);
+    unsigned s = 1;
+    for (int r = 0; r < H; r++)
+        for (int c = 0; c < W; c++) {
+            const double g = 3000 * (1 - 0.3 * hypot(r - 200, c - 300) / 360);   /* a beam profile, 0.3 % noise, the end flat 4 % weaker overall */
+            s = s * 1103515245u + 12345u, a[r * W + c] = (float)(g * (1 + 0.003 * ((s >> 16 & 1023) / 511.5 - 1)));
+            s = s * 1103515245u + 12345u, b[r * W + c] = (float)(0.96 * g * (1 + 0.003 * ((s >> 16 & 1023) / 511.5 - 1)));
+        }
+    const double q0 = prep_flat_step(a, b, H, W);
+    for (int r = 0; r < H; r++)
+        for (int c = 250 - r / 3; c < 300 - r / 3; c++) b[r * W + c] *= 0.97f;   /* a slanted strip 3 % darker in the end flat */
+    const double q1 = prep_flat_step(a, b, H, W);
+    free(a), free(b);
+    if (!(q0 < 2e-3) || !(q1 > 0.02 && q1 < 0.045)) return printf("flat step %.2e clean, %.2e with a strip\n", q0, q1), 1;
+    return 0;
+}
+RECON_TEST(flat_step);
+
 int prep_open(prep *P, const acq *A, const char *cache)
 {
     memset(P, 0, sizeof *P);
@@ -86,6 +134,24 @@ int prep_open(prep *P, const acq *A, const char *cache)
         if (P->flat1[p])
             for (size_t i = 0; i < N; i++) P->flat1[p][i] -= P->dark[p][i];
         P->tf0[p] = f0->tmid, P->tf1[p] = f1->tmid;
+    }
+    if (cache) {   /* the flat state of this scan (0 .. 1, or -1: in time), for every command: calib, geom and stripes as well as the volumes */
+        char fw[1200];
+        snprintf(fw, sizeof fw, "%s/flatw.txt", cache);
+        FILE *f = fopen(fw, "r");
+        if (f) {
+            if (fscanf(f, "%lf", &P->flatw) != 1) P->flatw = -1;
+            fclose(f);
+        }
+    }
+    for (int p = 0; p < A->np; p++) {
+        if (!P->flat1[p]) continue;
+        const double q = prep_flat_step(P->flat0[p], P->flat1[p], P->H, P->W);
+        if (q > PREP_FLATSTEP)
+            fprintf(stderr, "WARNING: flats of part %s: the ones before and after the scan differ by steps of %.1f %% (good pairs: 0.1 to 0.3 %%). Something stood in the beam in one of them, or the beam changed: "
+                    "blending them leaves broad ring bands. Look at both; use the good one alone (0 = before, 1 = after, in <cache>/flatw.txt, before calib and stripes).%s\n",
+                    A->p[p].name, 100 * q, P->flatw >= 0 ? " flatw.txt is set." : "");
+        else printf("prep: flats of part %s before and after the scan agree (steps %.2f %%)\n", A->p[p].name, 100 * q);
     }
     prep_phase_params(P, &A->p[0], 0, 0, 0);
     return 0;

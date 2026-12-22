@@ -128,6 +128,9 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   removed from the flat-fielded projections (on by default when that file exists; `--destripe none` turns it off)
 - helical weights: every view of a voxel weighs the same (`--taper 1`, the default; the old sin^2 taper over the turn overlap is
   `--taper 0`): split-half noise -1.8 % (PHerc0306B) and -1.35 % (PHerc0125), up to -5.6 % in overlap slices, no z seam change
+- flats before against after: every command that opens a scan with two flat series compares their shapes and prints `WARNING: flats of part ..` when
+  they differ by steps over 0.5 % (good pairs: 0.1 to 0.3 %): blending two flats that differ leaves broad ring bands. Look at both, then write the good
+  one's weight (0 before, 1 after) to `<cache>/flatw.txt` BEFORE `calib`, `geom` and `stripes`: they read it too.
 - flat state: measured per scan by `recon flatcal` into `<cache>/flatw.txt` (or set with `--flat-w W`; -1: flats interpolated in time
   between the start and end series). PHerc0125: end-flat weight 0.05 (rms ring step at the HA / TA overlap 0.0060 1/cm, against 0.050
   with end flats and 0.025 interpolated); PHerc0306B: interpolated (every state within 0.0003: its flats are static)

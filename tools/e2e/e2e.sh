@@ -56,7 +56,9 @@ k4() {   # slab $1: its case masks from its FBP slab, $D/k4_$1.npz and $D/k4_$1_
 fbp() {   # slab $1 [x: exclusive]; a finished one left by a stopped run is used again (its .ok mark names the geometry)
   geom $1; fbptag="$z0 $nz $YB $NY $HALF $S ${FLIPY:-1}"
   [ "$(cat $P/f$1.ok 2>/dev/null)" = "$fbptag" ] && [ -s $P/f$1.zarr/.zarray ] && { echo "e2e: FBP $1 kept from the stopped run"; return 0; }
-  rm -f $P/f$1.ok; fbprun "$@" && echo "$fbptag" > $P/f$1.ok
+  rm -f $P/f$1.ok; fbprun "$@" && echo "$fbptag" > $P/f$1.ok; fbprc=$?
+  [ "$1" = "$K0" ] && grep "^WARNING: flats" $D/fbp$1.log   # shown in the run's own log
+  return $fbprc
 }
 fbprun() {
   if [ "${PIPE:-1}" = 1 ] && [ "$2" != x ]; then

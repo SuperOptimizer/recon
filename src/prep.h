@@ -48,6 +48,10 @@ void prep_set_warp(prep *P, const double (*wu)[10], const double (*wv)[10]);
 /* darks and flats of every part (means over each series), cached as raw float files under cache_dir if it is not nullptr.
    0 ok */
 int prep_open(prep *P, const acq *A, const char *cache_dir);
+/* how much two dark-subtracted flats (H x W) differ in shape: the 99.9 % quantile of |-log(f1 / f0)|'s step over 24 px, across and down,
+   on 8 x 8 block means. Static flats give about 1e-3; prep_open warns over PREP_FLATSTEP (something in the beam in one of them) */
+double prep_flat_step(const float *f0, const float *f1, int H, int W);
+#define PREP_FLATSTEP 5e-3
 void prep_free(prep *P);
 /* set the phase-retrieval parameters (delta_beta <= 0: no phase retrieval; ucoef 0: no unsharp mask) */
 void prep_phase_params(prep *P, const acq_part *A0, double delta_beta, double usigma, double ucoef);

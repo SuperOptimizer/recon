@@ -1,6 +1,9 @@
 # recon for microbuild (github.com/SuperOptimizer/microbuild): the Makefile's commands, so the same bytes; the Makefile
 # shims to it when microbuild is installed.   microbuild  (build/recon)   microbuild test :check
-MCC = env("MCC", env("HOME") + "/.local/mcc/mcc")
+# on Windows (the install has an mcc.exe) the output goes to out/: a Windows directory cannot hold both BUILD and build
+MCC = env("MCC", env("HOME") + "/.local/mcc/" + ("mcc.exe" if exists(env("HOME") + "/.local/mcc/mcc.exe") else "mcc"))
+WIN = exists(dir(MCC) + "mcc.exe")
+workspace(out = "out" if WIN else "build")
 CUDA = env("CUDA", dir(MCC) + "cuda")
 LIBC = words(env("LIBC", "-static"))
 FP = ["-ffast-math"]

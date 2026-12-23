@@ -16,6 +16,11 @@ make MCC=/path/to/mcc
 build/recon test                      # CPU tests, plus GPU tests when a device is present
 ```
 
+On Windows, natively (no WSL, no other compiler), with an install of microc's `rootfs/mkwininstall.sh`: `M/mcc.exe make MCC=M/mcc.exe -j16`
+makes `out/recon.exe` (out, not build: the file BUILD is in the way); `out/recon.exe test` as above. Tested 2026-12-23 on Windows 11 with an
+RTX 5080 Laptop: 32 passed and 2 skipped (they need sample data), on the GPU and with `MCUDA_BACKEND=cpu` (6 min, nearly all of it
+`hbp`). No scan has been reconstructed there yet, and of `tools/` only `e2efail_test.sh` was run.
+
 ## Main commands
 
 | command | what it does |

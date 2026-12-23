@@ -1,4 +1,5 @@
 build/
 build2/
+out/
 __pycache__/
 tools/e2e/local.env

@@ -897,6 +897,23 @@ RECON_CMD(zmask, cmd_zmask, "a u8 zarr through a 1/4-resolution keep mask (.npy,
 
 /* recon zbin: a u8 zarr's slices [z0, z0 + nz) binned 4x4x4 (mean) into raw f32 z-major (nz/4 x ny/4 x nx/4), u8 levels: the input of
    the 1/4-resolution papyrus mask (p1756/mask1756.py) without the full attenuation */
+typedef struct { const uint8_t *b; float *f; size_t plane; int64_t by, bx, nx; } binjob;
+static void bin_slice(void *u, int64_t k)
+{
+    const binjob *J = u;
+    float *f = J->f + k * J->by * J->bx;
+    for (int64_t y = 0; y < J->by; y++)
+        for (int64_t x = 0; x < J->bx; x++) {
+            unsigned s = 0;
+            for (int dz = 0; dz < 4; dz++)
+                for (int dy = 0; dy < 4; dy++) {
+                    const uint8_t *r = J->b + (size_t)(4 * k + dz) * J->plane + (size_t)(4 * y + dy) * J->nx + 4 * x;
+                    s += r[0] + r[1] + r[2] + r[3];
+                }
+            f[y * J->bx + x] = s / 64.0f;
+        }
+}
+
 static int cmd_zbin(int argc, char **argv)
 {
     static const char *const known[] = {"zarr", "z0", "nz", "out", nullptr};
@@ -909,24 +926,17 @@ static int cmd_zbin(int argc, char **argv)
     if (z0 < 0 || nz < 4 || z0 + nz > sh[0]) return zarr_close(Z), fprintf(stderr, "zbin: --z0 / --nz outside the input\n"), 1;
     const int64_t by = sh[1] / 4, bx = sh[2] / 4, bz = nz / 4;
     const size_t plane = (size_t)(sh[1] * sh[2]);
-    uint8_t *b = xmalloc(plane * 4);
-    float *f = xmalloc(sizeof(float) * (size_t)(by * bx));
+    uint8_t *b = xmalloc(plane * 128);
+    float *f = xmalloc(sizeof(float) * (size_t)(by * bx) * 32);
     FILE *w = fopen(out, "wb");
     int rc = !w;
-    for (int64_t k = 0; !rc && k < bz; k++) {
-        const int64_t lo[3] = {z0 + 4 * k, 0, 0}, n[3] = {4, sh[1], sh[2]};
+    for (int64_t k = 0; !rc && k < bz;) {   /* to the next chunk border, so that no chunk is decoded twice */
+        const int64_t z = z0 + 4 * k, room = (128 - z % 128) / 4, left = bz - k, m = room < 1 ? 1 : room < left ? room : left, lo[3] = {z, 0, 0}, n[3] = {4 * m, sh[1], sh[2]};
         if ((rc = zarr_read(Z, lo, n, b))) break;
-        for (int64_t y = 0; y < by; y++)
-            for (int64_t x = 0; x < bx; x++) {
-                unsigned s = 0;
-                for (int dz = 0; dz < 4; dz++)
-                    for (int dy = 0; dy < 4; dy++) {
-                        const uint8_t *r = b + dz * plane + (size_t)(4 * y + dy) * sh[2] + 4 * x;
-                        s += r[0] + r[1] + r[2] + r[3];
-                    }
-                f[y * bx + x] = s / 64.0f;
-            }
-        rc = fwrite(f, sizeof(float), (size_t)(by * bx), w) != (size_t)(by * bx);
+        binjob J = {.b = b, .f = f, .plane = plane, .by = by, .bx = bx, .nx = sh[2]};
+        par_for(m, bin_slice, &J);
+        rc = fwrite(f, sizeof(float), (size_t)(by * bx * m), w) != (size_t)(by * bx * m);
+        k += m;
     }
     if (w) fclose(w);
     printf("zbin: %lld x %lld x %lld -> %s\n", (long long)bz, (long long)by, (long long)bx, out);
@@ -949,13 +959,14 @@ static int cmd_zraw(int argc, char **argv)
     if (z0 < 0 || nz < 1 || z0 + nz > sh[0] || y0 < 0 || ny < 1 || y0 + ny > sh[1] || x0 < 0 || nx < 1 || x0 + nx > sh[2] || st < 1)
         return zarr_close(Z), fprintf(stderr, "zraw: the box is outside the input\n"), 1;
     const size_t plane = (size_t)(ny * nx);
-    const int64_t B = st > 1 ? 1 : 16;
+    const int64_t B = st > 1 ? 1 : 128;   /* to the next chunk border each time: no chunk decoded twice */
     uint8_t *b = xmalloc(plane * (size_t)B);
     FILE *w = fopen(out, "wb");
     int rc = !w;
     int64_t nw = 0;
-    for (int64_t z = 0; !rc && z < nz; z += B * st) {
-        const int64_t k = (nz - z) < B ? nz - z : B, lo[3] = {z0 + z, y0, x0}, n[3] = {k, ny, nx};
+    for (int64_t z = 0, k; !rc && z < nz; z += k * st) {
+        k = B - (B > 1 ? (z0 + z) % B : 0), k = nz - z < k ? nz - z : k;
+        const int64_t lo[3] = {z0 + z, y0, x0}, n[3] = {k, ny, nx};
         rc = zarr_read(Z, lo, n, b) || fwrite(b, 1, plane * (size_t)k, w) != plane * (size_t)k;
         nw += k;
     }

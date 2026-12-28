@@ -36,19 +36,27 @@ def main():
     def f(z): o = nd.binary_erosion(air[z], np.ones((3, 3)), iterations=4, border_value=1); L, k = nd.label(o); out[z] = np.isin(L, np.setdiff1d(L[[0, 0, -1, -1], [0, -1, 0, -1]], 0))
     each(f, len(air)); lab, k = nd.label(core & (mean > level - 4), np.ones((3, 3, 3))); size = np.bincount(lab.ravel(), minlength=k + 1); size[0] = 0; side = np.zeros(k + 1, bool)
     for e in (np.s_[:, :9], np.s_[:, -9:], np.s_[:, :, :9], np.s_[:, :, -9:]): side[np.unique(lab[e])] = True
-    side |= size > 20000; side[0] = False; hi = side[lab]; near = shared(hi.shape, np.float32)
+    def smooth(c, b, W=(9, 5, 5)): u = lambda v: nd.uniform_filter(v, W); n = np.maximum(u(c), 1e-6); q = u(c * b) / n; return (c > 0) & (n > .03) & (u(c * b * b) / n - q * q < a.even ** 2)   # even plastic: the values within differ by 4 to 6 levels (standard deviation over 36 x 20 x 20 voxels), within papyrus by 9 and more, but for specks
+    def plastic(k):   # a large bright piece that reaches no side: part of the case, or a dense lump of papyrus
+        w = np.flatnonzero((lab == k).any((1, 2))); g = [0, 0]
+        for i in w[np.linspace(0, len(w) - 1, 8).astype(int)]:
+            p = np.argwhere(lab[i] == k); y0, x0 = np.maximum(2 * p.min(0) - 8, 0); y1, x1 = 2 * p.max(0) + 10; z = slice(max(2 * i - 4, 0), 2 * i + 5); q = np.s_[z, y0:y1, x0:x1]; c = np.stack([nd.distance_transform_edt(v) for v in mat[q]]) >= 1.5; m = min(2 * i, 4); here = np.repeat(np.repeat(lab[i, y0 // 2:, x0 // 2:] == k, 2, 0), 2, 1)[:c.shape[1], :c.shape[2]]
+            e = smooth(c.astype(np.float32), np.asarray(B[q]))[m]; h = np.zeros(e.shape, bool); h[:here.shape[0], :here.shape[1]] = here; g[0] += int((e & h).sum()); g[1] += int((c[m] & h).sum())
+        return g[0] > .1 * g[1], g[0] / max(g[1], 1)
+    for k in np.flatnonzero((size > 20000) & ~side):
+        side[k], share = plastic(k); print(f"a bright piece of {size[k]} voxels of 1/8 on its own: {100 * share:.1f} % of it even, so it is {'case' if side[k] else 'papyrus'}")
+    side[0] = False; hi = side[lab]; near = shared(hi.shape, np.float32)
     def f(b): z = 16 * b; lo = max(z - 13, 0); near[z:z + 16] = np.minimum(nd.distance_transform_edt(~hi[lo:z + 29]) if hi[lo:z + 29].any() else np.full(hi[lo:z + 29].shape, 13.), 13)[z - lo:z - lo + 16]
     each(f, (len(hi) + 15) // 16); pap = float(np.median(mean[core & (near > 12)])); mid = (level + pap) / 2   # rods outside the case reach no side, but are as even
     case = hi | core & (mean > mid) & (near <= 3); lab, k = nd.label(core & ~case, np.ones((3, 3, 3))); size = np.bincount(lab.ravel(), minlength=k + 1); size[0] = 0; skin = np.bincount(lab[near <= 2], minlength=k + 1) > 0; skin &= size < .05 * size.max(); skin[0] = False; case |= skin[lab]; size[skin] = 0; body = size[lab] > 200   # the case's rough underside is one with it; papyrus and wall are never without a gap where each is 24 voxels deep
     print(f"solid above {t:.1f}; level of the case {level:.1f}, of the scroll {pap:.1f}; case {case.sum() / 1e6:.2f} M voxels of 1/8 ({int(side.sum())} pieces), scroll {size.max() / 1e6:.2f} M, others {(size.sum() - size.max()) / 1e6:.3f} M")
-    if size.max() < 20000: raise SystemExit("mask: no scroll found")
+    if size.max() < 20000: print("NO SCROLL found: nothing kept; look at the pictures"); shared(B.shape, np.uint8).tofile(a.out); shots(B, t, np.zeros(B.shape, bool), a); return
     q = lab == np.argmax(size); q = [np.flatnonzero(q.any(x)) for x in ((0, 2), (0, 1))]; C = tuple(np.s_[max(2 * int(v[0]) - 80, 0):2 * int(v[-1]) + 82] for v in q)   # the scroll and 320 voxels round it: nothing else is looked at
     a.erode = 6; touch = shared(B.shape, np.uint8); keep = shared(B.shape, np.uint8); st = shared((a.nz, 4), float); thick = shared(B.shape, np.uint8); tick("case and scroll")
-    # film is even plastic too: the values in its strands' middle differ by 4 to 6 levels (standard deviation over 36 x 20 x 20 voxels), those within papyrus by 9 and more, but for specks
+    # film is even plastic too
     up = lambda v, z: np.pad(np.repeat(np.repeat(v[min(z // 2, len(v) - 1)], 2, 0), 2, 1), ((0, a.ny - 2 * v.shape[1]), (0, a.nx - 2 * v.shape[2])))[C]; even = shared(B.shape, bool)
     def f(k):
-        z = 16 * k; lo = max(z - 4, 0); hi = min(z + 20, a.nz); e = np.stack([nd.distance_transform_edt(mat[i][C]) >= 1.5 for i in range(lo, hi)]).astype(np.float32); b = np.asarray(B[lo:hi])[(np.s_[:],) + C]; w = lambda v: nd.uniform_filter(v, (9, 5, 5)); n = np.maximum(w(e), 1e-6); m = w(e * b) / n
-        q = (e > 0) & (n > .03) & (w(e * b * b) / n - m * m < a.even ** 2)
+        z = 16 * k; lo = max(z - 4, 0); hi = min(z + 20, a.nz); q = smooth(np.stack([nd.distance_transform_edt(mat[i][C]) >= 1.5 for i in range(lo, hi)]).astype(np.float32), np.asarray(B[lo:hi])[(np.s_[:],) + C])
         for i in range(z, min(z + 16, a.nz)): even[i][C] = q[i - lo] & ~up(case, i)
     each(f, (a.nz + 15) // 16); tick("even strands")
     def f(z):
@@ -77,6 +85,8 @@ def main():
     each(f, a.nz); tick("whole pieces")
     print(f"{k} pieces, {int(drop[1:].sum())} dropped ({vol[drop].sum()} pixels), loose pieces kept {max(k - int(drop[1:].sum()) - 1, 0)}: {np.sort(vol[~drop])[::-1][1:9]} pixels"); keep.tofile(a.out)
     print(f"kept {100 * keep.mean():.2f} % of the box; of the scroll's edge {100 * st[:, 2].sum() / max(st[:, 1].sum(), 1):.2f} % lies against the case (within {4 * (GAP + 1)} voxels); by slice at most {100 * (st[:, 2] / np.maximum(st[:, 1], 1)).max():.1f} %; kept per slice {st[::2, 0].min():.0f} .. {st[::2, 0].max():.0f}")
+    shots(B, t, keep, a)
+def shots(B, t, keep, a):
     from PIL import Image
     P = []
     for z in np.linspace(0, a.nz - 1, a.shots + 2).astype(int)[1:-1]:

@@ -12,8 +12,8 @@ def main():
     name = f"{time.strftime('%Y%m%d%H%M%S', t)}-{um:.3f}um-{kev}keV-dls-i12-recon-pag{a.db}-masked.zarr"; o = f"{a.out}/{name}"; os.makedirs(a.out, exist_ok=True)
     run(R, "zpyr", "--group", W + "/vol", RECON_PYR_Q="1"); run(R, "zv3", "--group", W + "/vol", "--out", o, "--name", "/", "--source", a.url)
     q0 = json.load(open(W + "/vol/0/.zarray"))["compressor"]["q"]
-    step = [(hs[i]["off"] - hs[i + 1]["off"]) / (hs[i]["y"] - hs[i + 1]["y"]) for i in range(len(hs) - 1)]; g = lambda f, e: (re.findall(e, open(f, errors="replace").read()) or [None])[-1]
-    M = [g(f"{W}/log/mask{k}.log", r"scroll's edge ([\d.]+) % lies against the case .*?by slice at most ([\d.]+) %") for k in ks]; C = [open(f"{W}/cal/{k}/calib.txt").read() for k in ks]; left = [re.findall(r"[xyz] ([\d.]+)", h["left"]) for h in hs[1:]]
+    step = [(hs[i]["off"] - hs[i + 1]["off"]) / (hs[i]["y"] - hs[i + 1]["y"]) for i in range(len(hs) - 1)]; g = lambda f, e: (re.findall(e, open(f, errors="replace").read()) if os.path.exists(f) else [])[-1:] or [None]
+    M = [g(f"{W}/log/mask{k}.log", r"scroll's edge ([\d.]+) % lies against the case .*?by slice at most ([\d.]+) %")[0] for k in ks]; C = [open(f"{W}/cal/{k}/calib.txt").read() for k in ks]; left = [re.findall(r"[xyz] ([\d.]+)", h["left"]) for h in hs[1:]]
     at = json.load(open(o + "/zarr.json")); sc = lambda l: dict(path=str(l), coordinateTransformations=[dict(type="scale", scale=[um * 2**l] * 3), dict(type="translation", translation=[um * (2**l - 1) / 2] * 3)])
     at["attributes"] = dict(ome=dict(version="0.5", multiscales=[dict(name="/", axes=[dict(name=c, type="space", unit="micrometer") for c in "zyx"], datasets=[sc(l) for l in range(6)], type="mean", metadata=dict(downsampling_method="mean"))]),
         recon=dict(created=time.strftime("%Y-%m-%dT%H:%M:%SZ", t), program="https://github.com/SuperOptimizer/recon", commit=a.commit, projections=a.url, facility="Diamond Light Source, beamline I12", energy_keV=kev, voxel_um=um, detector_distance_mm=round(J["detector_z"], 3), heights=J["shape"][0], lateral_positions=J["shape"][1], views_per_turn=3600, half_acquisition=True,
@@ -39,8 +39,8 @@ https://github.com/SuperOptimizer/recon{', commit ' + a.commit if a.commit else 
 3. Rings: each detector pixel's own offset, from the mean over all views of a turn.
 4. Phase: Paganin's filter, delta/beta {a.db}, no unsharp mask. 60, 125, 250 and 500 were compared on PHerc0842: 125 keeps the sheets apart, 250 and more blur them.
 5. Filtered backprojection along the diverging rays.
-6. The heights laid on one grid: shift, turn and place along z measured by 3-D correlation in the slices that both have; left over at most {d(0):.2f}, {d(1):.2f}, {d(2):.2f} voxels in x, y, z (robust standard deviation over patches). Where two heights have a slice they are blended, each by its distance to its own end.
-7. Mask: the scroll is kept with at most 24 voxels of air round it. The case and free film are 0, nothing nearer than 12 voxels to the case is kept. Kept voxels are at least 1 (before volcomp).
+6. The heights laid on one grid: shift, turn and place along z measured by 3-D correlation in the slices that both have; left over at most {d(0):.2f}, {d(1):.2f}, {d(2):.2f} voxels in x, y, z (robust standard deviation over patches). Where two heights have a slice they are blended, each by its distance to its own end; 57 slices of each height that a spot on the detector disturbs are taken from the height beside it.
+7. Mask: the scroll is kept with at most 24 voxels of air round it. The printed case and the film between case and scroll are 0, nothing nearer than 12 voxels to the case is kept. Case and film are told from papyrus by their evenness. Kept voxels are at least 1 (before volcomp).
 
 Levels: 0 is {a.lo} and 255 is {a.hi} 1/cm.
 
@@ -51,7 +51,8 @@ z runs against the detector's rows, y down, x to the right: the same handedness 
 ## What to know before using it
 
 - The outermost layer: where the scroll leans on its case, up to 12 voxels ({12 * um:.0f} um) of papyrus are cut off with the wall. That is {', '.join(m[0] if m else '-' for m in M)} % of the scroll's edge in the heights from first to last (at most {max(float(m[1]) for m in M if m):.0f} % in one slice). Treat the outer 24 voxels as uncertain there.
-- Film that hugs the scroll could not be told from papyrus: it stays as a thin bright line at the edge in places. Single thin pieces of papyrus that stand free may have gone with the film.
+- Film: short strands that lie close against the scroll are still there in places, as a thin even line at the edge. Single thin pieces of papyrus that stand free may have gone with the film.
+- Rings: a faint ring 2126 voxels from the axis is left in about 60 slices of the first height; none was seen elsewhere above the noise, but for the detector's usual fine ones.
 - volcomp is lossy: next to the mask's edge, voxels that should be 0 can be a few levels above it.
 - The voxel's size is the scan's nominal {um} um. The height stage gives {s} slices a millimetre ({1000 / np.mean(step) if step else um:.3f} um), the lateral stage about 7.88 um: the size is known to about 0.4 %.
 - Mean levels are not calibrated against a known material.

@@ -3,6 +3,7 @@
    u64 frame offsets[nf] | u32 frame CRC-32s[nf] | u64 stream length | pcodec stream | u32 CRC-32 of everything before | "UPFE". Since 2026-12-04 the text header's last line is
    "hcrc <8 hex digits>": CRC-32 of the text before that line and of the bytes from the skeleton length through the stream length. */
 #include "upc.h"
+#include "nx.h"
 #include "pcodec.h"
 #include "pband.h"   /* recon: the pband container (PBC1), read through the same calls */
 #include <stdio.h>
@@ -261,6 +262,7 @@ static uint8_t *load_tree(const char *path, size_t *n)
 }
 int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
 {
+    if (nx_is(path)) return nx_read(path, F, upto, r0, r1, 0);
     size_t n;
     uint8_t *c = load_tree_rows(path, r0, r1, &n);
     if (!c) return memset(F, 0, sizeof *F), -1;
@@ -270,6 +272,7 @@ int upc_read(const char *path, upc_frames *F, int upto, int r0, int r1)
 }
 int upc_read_q(const char *path, upc_frames *F, int upto, int r0, int r1)
 {
+    if (nx_is(path)) return nx_read(path, F, upto, r0, r1, 1);
     size_t n;
     uint8_t *c = load_tree_rows(path, r0, r1, &n);
     if (!c) return memset(F, 0, sizeof *F), -1;
@@ -280,6 +283,7 @@ int upc_read_q(const char *path, upc_frames *F, int upto, int r0, int r1)
 }
 int upc_is_pband(const char *path)
 {
+    if (nx_is(path)) return 1;   /* (16-bit cells too) */
     char m[4] = {0}, alt[4096];
     FILE *f = fopen(path, "rb");
     const size_t pl = strlen(path);

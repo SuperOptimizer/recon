@@ -1,6 +1,7 @@
-/* The acquisition model of a BM18 scroll scan, read from the BLISS master files (see acq.h). */
+/* The acquisition model of a BM18 scroll scan, read from the BLISS master files (see acq.h), or of a DLS I12 height (nx.h). */
 #include "acq.h"
 #include "h5.h"
+#include "nx.h"
 #include "recon.h"
 #include "upc.h"
 #include <zstd.h>
@@ -169,6 +170,7 @@ out:
 
 int acq_open(const char *dir, acq *A)
 {
+    if (nx_has(dir)) return nx_open(dir, A);   /* a DLS I12 height (nx.h) */
     memset(A, 0, sizeof *A);
     DIR *d = opendir(dir);
     if (!d) return fprintf(stderr, "acq: cannot open %s\n", dir), -1;
@@ -205,6 +207,11 @@ void acq_free(acq *A)
 void acq_file(const acq_part *P, const acq_scan *S, int k, char *out, int cap)
 {
     char src[1200];
+    if (!strcmp(P->det, "nx")) {   /* frames of a DLS detector file (nx.h) */
+        const int f0 = k * P->fpf, n = S->n - f0 < P->fpf ? S->n - f0 : P->fpf;
+        snprintf(out, (size_t)cap, "%s@%d+%d", P->dir, S->id + f0, n);
+        return;
+    }
     snprintf(src, sizeof src, "%s/scan%04d/%s_%04d.h5.upc", P->dir, S->id, P->det, k);
     upc_cached(src, out, cap);   /* the local LRU copy (upccache.c), or src itself */
 }

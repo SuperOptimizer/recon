@@ -23,12 +23,14 @@ B    ?= $(BDEF)
 ifeq ($(wildcard $(CUDA)/include/mcuda_device.h),)
 $(error no mcudahw at $(CUDA): MCC must be an install with the hostfs layout (mcc, cuda/, linux-x64/ext, VERSION))
 endif
+# the card: 1200a Blackwell, 890 Ada, 860 Ampere (as MCC's --cuda-arch)
+GPU  ?= 1200a
 # full fast math everywhere, host and device; the code is written to be correct under it
 FPFLAGS := -ffast-math
 CFLAGS := $(LIBC) -std=c23 -O3 -march=native $(FPFLAGS) -g -pthread -D_GNU_SOURCE -MMD -Isrc -Isrc/ultra \
           -DMCC_REV='"$(shell cat $(dir $(MCC))VERSION 2>/dev/null || echo unknown)"' -isystem $(CUDA)/include
 CUFLAGS := $(LIBC) -O3 $(FPFLAGS) -D_GNU_SOURCE -MMD -Isrc -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h \
-          --cuda-arch=1200a --cuda-fast-math
+          --cuda-arch=$(GPU) --cuda-fast-math
 LIBS   := -L$(CUDA)/lib64 -lcudart -lcurl -lzstd -lblosc -lz -lm -lpthread
 # (the sources sorted: the link order is wildcard's, which follows the locale)
 OBJ    := $(patsubst src/%.c,$(B)/%.o,$(sort $(wildcard src/*.c))) $(patsubst src/%.cu,$(B)/%.cu.o,$(sort $(wildcard src/*.cu))) $(USRC:%=$(B)/ultra_%.o)
@@ -40,7 +42,7 @@ MB ?= $(firstword $(if $(WIN),$(wildcard $(dir $(MCC))microbuild.exe)) $(shell c
 ifneq ($(and $(strip $(MB)),$(filter $(BDEF),$(B))),)
 $(B)/recon$(X): mb ;
 mb:
-	@MCC='$(MCC)' CUDA='$(CUDA)' LIBC='$(LIBC)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :recon
+	@MCC='$(MCC)' CUDA='$(CUDA)' GPU='$(GPU)' LIBC='$(LIBC)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) :recon
 .PHONY: mb
 else
 $(B)/recon$(X): $(OBJ)

@@ -452,7 +452,7 @@ static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
                                         "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap", "frame",
-                                        "prefer", "flipy", "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
+                                        "prefer", "flipy", "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "turn", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "

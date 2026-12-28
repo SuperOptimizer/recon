@@ -11,7 +11,7 @@ MCC_REV = readfile(dir(MCC) + "VERSION", "unknown")
 CFLAGS = LIBC + ["-std=c23", "-O3", "-march=native"] + FP + ["-g", "-pthread", "-D_GNU_SOURCE", "-MMD", "-Isrc", "-Isrc/ultra",
          "-DMCC_REV=\"" + MCC_REV + "\"", "-isystem", CUDA + "/include"]
 CUFLAGS = LIBC + ["-O3"] + FP + ["-D_GNU_SOURCE", "-MMD", "-Isrc", "-isystem", CUDA + "/include", "-include", CUDA + "/include/mcuda_device.h",
-          "--cuda-arch=1200a", "--cuda-fast-math"]
+          "--cuda-arch=" + env("GPU", "1200a"), "--cuda-fast-math"]
 LIBS = ["-L" + CUDA + "/lib64", "-lcudart", "-lcurl", "-lzstd", "-lblosc", "-lz", "-lm", "-lpthread"]
 CC1 = ["$cc", "$copts", "-c", "$src", "-o", "$out"]
 

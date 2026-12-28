@@ -134,6 +134,20 @@ int prep_open(prep *P, const acq *A, const char *cache)
         if (P->flat1[p])
             for (size_t i = 0; i < N; i++) P->flat1[p][i] -= P->dark[p][i];
         P->tf0[p] = f0->tmid, P->tf1[p] = f1->tmid;
+        if (cache) {   /* the pixels' own offsets (recon rings): the flats take them up */
+            char rp[1200];
+            snprintf(rp, sizeof rp, "%s/rings_%s.zarr", cache, Q->name);
+            int64_t s[2];
+            float *g = access(rp, F_OK) ? nullptr : zf_read(rp, "<f4", 2, s);
+            if (g && (s[0] != P->H || s[1] != P->W)) return free(g), fprintf(stderr, "prep: %s is of another detector\n", rp), -1;
+            for (size_t i = 0; g && i < N; i++) {
+                const float e = expf(-g[i]);
+                P->flat0[p][i] *= e;
+                if (P->flat1[p]) P->flat1[p][i] *= e;
+            }
+            if (g) printf("prep: part %s: rings from %s\n", Q->name, rp);
+            free(g);
+        }
     }
     if (cache) {   /* the flat state of this scan (0 .. 1, or -1: in time), for every command: calib, geom and stripes as well as the volumes */
         char fw[1200];

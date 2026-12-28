@@ -548,6 +548,7 @@ int rctx_open(rctx *X, const opts *o)
     }
     X->th = xmalloc(sizeof *X->th * X->nf), X->zeta = xmalloc(sizeof *X->zeta * X->nf);
     X->zref = acq_find(&A->p[0], ACQ_PROJ, 0)->z[0];
+    const double turn = opt_f(o, "turn", 0);   /* degrees added to every angle: a static height put onto its neighbour's grid (tools/dls) */
     double dzmax = 0, damax = 0;
     for (int s = 0; s < X->nscan; s++)
         for (int f = 0; f < acq_find(&A->p[0], ACQ_PROJ, s)->n; f++) {
@@ -559,7 +560,7 @@ int rctx_open(rctx *X, const opts *o)
                 damax = fmax(damax, fabs(S->ang[f] - acq_find(&A->p[0], ACQ_PROJ, s)->ang[f]));
             }
             /* the stage moving down moves features to higher rows */
-            X->th[X->kbase[s] + f] = a * M_PI / 180, X->zeta[X->kbase[s] + f] = -(z - X->zref) * X->rpm;
+            X->th[X->kbase[s] + f] = (a + turn) * M_PI / 180, X->zeta[X->kbase[s] + f] = -(z - X->zref) * X->rpm;
         }
     printf("recon: %lld frames in %d scans; parts differ by up to %.2g deg and %.2g mm (%.3f rows)\n", (long long)X->nf, X->nscan, damax, dzmax,
            dzmax * X->rpm);
@@ -909,7 +910,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
 static int cmd_roi(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "x0", "y0", "nx", "ny", "dx", "delta-beta", "usigma",
-                                        "ucoef", "axis", "prefer", "gpu", "batch", "bp", "tilt", "rot", "theta", "norm", "air0", "air1", "split", "part", "gpm", "mtf", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
+                                        "ucoef", "axis", "prefer", "gpu", "batch", "bp", "tilt", "rot", "turn", "theta", "norm", "air0", "air1", "split", "part", "gpm", "mtf", "theta-wiener", "theta-noise", "destripe", "rows-per-mm", "interp", "hbp-err", "hbp-os", "taper", "flat-w", "fine", "row-time", "vinterp", "sld", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out VOL.zarr --z0 Z --nz N [--x0 X --y0 Y --nx N --ny N --dx D] [--cache DIR] "

@@ -260,6 +260,22 @@ next scan while the current one reconstructs. Measured on the development machin
 path's ceiling), so PHerc0306B's 2.5 TB of raw take ~5.2 h and become ~0.8 TB of pband (32 %); conversion is 6.6 s of one core per
 100-frame file, far from limiting. The NAS's SFTP mount gives ~12 MB/s on uncached files whatever the parallelism.
 
+### Grid scans of DLS I12 (`tools/dls`)
+
+A scroll scanned at Diamond's beamline I12 lies in the open-data bucket as static 360 degree scans on a grid (three positions across, 8 to 20
+heights), each an NXtomo master (`NNNNNN.nxs`) and one HDF5 file of plain 16-bit frames (`pco1-NNNNNN.hdf`, 42 GB). One height is a directory for
+`recon --scroll`, read by `src/nx.c`:
+
+    python3 tools/dls/fetch.py URL_DIR SCAN.json ROW DIR 256:1900      # the lit rows of one height, into sparse files; goes on where it stopped
+    python3 tools/dls/warp.py DIR CACHE/calib.txt                      # the optics' distortion, the parts' places, the axis
+    recon rings --scroll DIR --calib CACHE/calib.txt --cache CACHE     # each detector pixel's own offset over the whole turn
+    recon vol --scroll DIR --calib CACHE/calib.txt --cache CACHE --out X.zarr --z0 .. --nz .. --turn DEG
+    python3 tools/dls/overlap.py A.u8 B.u8 NZ NY NX X0 Y0              # how two heights lie against each other, from the slices both have
+
+Pixels that saturate in the flats are bridged along the row, and rows outside the beam repeat the nearest lit one. The lens bends the image by
+up to 13 rows at the corners (PHerc0842, March 2025): with one radial distortion for all three positions 0.08 to 0.13 px are left over
+between the views. `make GPU=860` builds for a card older than the default (sm_86).
+
 ### Denoising (`tools/n2i`, Noise2Inverse)
 
 A 3-D U-Net trained per scan to map one half of the projections' reconstruction to the other (`vol --split 2 --part 0|1`: the

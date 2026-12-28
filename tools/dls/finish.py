@@ -6,7 +6,7 @@ import numpy as np
 H = os.path.dirname(os.path.abspath(__file__)); R = os.environ.get("RECON_BIN", H + "/../../build/recon")
 def run(*a, **e): subprocess.run([str(x) for x in a], check=True, env={**os.environ, **e})
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("work"); p.add_argument("out"); p.add_argument("--scroll", required=True); p.add_argument("--url", required=True); p.add_argument("--commit", default=""); p.add_argument("--db", default="125"); p.add_argument("--lo", type=float, default=-.15); p.add_argument("--hi", type=float, default=.45); p.add_argument("--note", nargs="*", default=[]); a = p.parse_args()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("work"); p.add_argument("out"); p.add_argument("--scroll", required=True); p.add_argument("--url", required=True); p.add_argument("--commit", default=""); p.add_argument("--db", default="125"); p.add_argument("--lo", type=float, default=-.15); p.add_argument("--hi", type=float, default=.45); p.add_argument("--rings", default="", help="what was found when looking for rings in the finished volume; without it the README says nothing of them"); p.add_argument("--note", nargs="*", default=[]); a = p.parse_args()
     W = a.work; S = json.load(open(W + "/state.json")); J = json.load(open(W + "/scan.json")); um = float(J["pixel size (um)"]); kev = J["energy (keV)"]; t = time.gmtime(); nz = S["nz"]; X0, NX, Y0, NY = S["box"]; ks = sorted(S["h"], key=int); hs = [S["h"][k] for k in ks]
     if S["joined"] != nz: raise SystemExit("the volume is not whole yet")
     name = f"{time.strftime('%Y%m%d%H%M%S', t)}-{um:.3f}um-{kev}keV-dls-i12-recon-pag{a.db}-masked.zarr"; o = f"{a.out}/{name}"; os.makedirs(a.out, exist_ok=True)
@@ -52,8 +52,7 @@ z runs against the detector's rows, y down, x to the right: the same handedness 
 
 - The outermost layer: where the scroll leans on its case, up to 12 voxels ({12 * um:.0f} um) of papyrus are cut off with the wall. That is {', '.join(m[0] if m else '-' for m in M)} % of the scroll's edge in the heights from first to last (at most {max(float(m[1]) for m in M if m):.0f} % in one slice). Treat the outer 24 voxels as uncertain there.
 - Film: short strands that lie close against the scroll are still there in places, as a thin even line at the edge. Single thin pieces of papyrus that stand free may have gone with the film.
-- Rings: a faint ring 2126 voxels from the axis is left in about 60 slices of the first height; none was seen elsewhere above the noise, but for the detector's usual fine ones.
-- volcomp is lossy: next to the mask's edge, voxels that should be 0 can be a few levels above it.
+{"- Rings: " + a.rings + chr(10) if a.rings else ""}- volcomp is lossy: next to the mask's edge, voxels that should be 0 can be a few levels above it.
 - The voxel's size is the scan's nominal {um} um. The height stage gives {s} slices a millimetre ({1000 / np.mean(step) if step else um:.3f} um), the lateral stage about 7.88 um: the size is known to about 0.4 %.
 - Mean levels are not calibrated against a known material.
 """ + "".join(f"- {n}\n" for n in a.note))

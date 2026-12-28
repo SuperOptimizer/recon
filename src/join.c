@@ -4,7 +4,8 @@
    nonzero = keep). Where two heights have the slice, they are blended, each by its distance to its own end: no seam in level or in noise. What no
    mask of the slice keeps becomes 0, what is kept at least 1. --z0 / --n write a range of whole chunk layers, so that a height can go as soon as its
    layers are written. --turn 1: the whole turned half round about x: slice and row counted from the other end of each height (FIRST stays the slice
-   of the whole that the height's first written one is); two flips, so left stays left. */
+   of the whole that the height's first written one is); two flips, so left stays left. --weak A:B: slices A .. B of each height, counted in its own
+   file, count for next to nothing where another height has them (a spot on the detector: a ring there in every height). */
 #include "recon.h"
 #include "ultra/zarr.h"
 #include <math.h>
@@ -14,7 +15,7 @@
 
 enum { JMAX = 64 };
 typedef struct { char p[1024], mp[1024]; int64_t first, sh[3], ms[3]; zarr *z; uint8_t *mask, *b; double um; } jin;
-typedef struct { jin *J; int n, turn; int64_t z, nz, ny, nx; uint8_t *o; int64_t kept[128]; } jjob;
+typedef struct { jin *J; int n, turn; const int64_t *weak; int64_t z, nz, ny, nx, y0, y1, x0, x1; uint8_t *o; int64_t kept[128]; } jjob;   /* [y0, y1) x [x0, x1): what the heights' slices were read of, in their own frame */
 
 static double jweight(const jin *J, int64_t z)   /* 0 outside, else the distance to the height's nearer end */
 {
@@ -22,40 +23,85 @@ static double jweight(const jin *J, int64_t z)   /* 0 outside, else the distance
     return a < 0 || b < 0 ? 0 : (double)(a < b ? a : b) + 0.5;
 }
 
+static double jweak(const int64_t w[2], int64_t i)   /* own slices w[0] .. w[1] count for 1/100 where another height has them too, with a ramp of 24 slices */
+{
+    const int64_t d = i < w[0] ? w[0] - i : i > w[1] ? i - w[1] : 0;
+    return w[1] < w[0] || d >= 24 ? 1 : 0.01 + 0.99 * (double)d / 24;
+}
+
 static void join_slice(void *u, int64_t k)
 {
     jjob *Q = u;
-    const int64_t z = Q->z + k, N = Q->ny * Q->nx;
+    const int64_t z = Q->z + k, N = Q->ny * Q->nx, bx = Q->x1 - Q->x0, B = (Q->y1 - Q->y0) * bx;
     const uint8_t *s[JMAX], *m[JMAX];
     float w[JMAX];
     int n = 0, masked = 0;
     double t = 0;
     for (int j = 0; j < Q->n; j++) {
         const jin *J = &Q->J[j];
-        const double v = jweight(J, z);
+        double v = jweight(J, z);
         if (v <= 0) continue;
         const int64_t lo = Q->z > J->first ? Q->z : J->first, hi = Q->z + Q->nz < J->first + J->sh[0] ? Q->z + Q->nz : J->first + J->sh[0];   /* what of the layer this height has */
         const int64_t in = Q->turn ? J->sh[0] - 1 - (z - J->first) : z - J->first;   /* its own slice */
-        s[n] = J->b + (size_t)(Q->turn ? hi - 1 - z : z - lo) * N, m[n] = J->mask ? J->mask + (size_t)(in / 4) * J->ms[1] * J->ms[2] : nullptr;
+        v *= jweak(Q->weak, in);
+        s[n] = J->b + (size_t)(Q->turn ? hi - 1 - z : z - lo) * B, m[n] = J->mask ? J->mask + (size_t)(in / 4) * J->ms[1] * J->ms[2] : nullptr;
         masked += m[n] != nullptr, w[n++] = (float)v, t += v;
     }
     uint8_t *o = Q->o + (size_t)k * N;
     Q->kept[k] = 0;
-    if (!n) { memset(o, 0, (size_t)N); return; }
+    memset(o, 0, (size_t)N);
+    if (!n) return;
     for (int i = 0; i < n; i++) w[i] = (float)(w[i] / t);
     const int64_t mx = (Q->nx + 3) / 4;
-    for (int64_t y = 0; y < Q->ny; y++)
-        for (int64_t x = 0, r = Q->turn ? Q->ny - 1 - y : y; x < Q->nx; x++) {
-            int keep = !masked;
-            for (int i = 0; i < n && !keep; i++) keep = m[i] && m[i][(r / 4) * mx + x / 4];
-            float v = 0.5f;
-            if (keep) for (int i = 0; i < n; i++) v += w[i] * s[i][r * Q->nx + x];
-            o[y * Q->nx + x] = keep ? (uint8_t)(v < 1 ? 1 : v > 255 ? 255 : v) : 0;
-            Q->kept[k] += keep;
+    for (int64_t r = Q->y0; r < Q->y1; r++) {
+        uint8_t *d = o + (Q->turn ? Q->ny - 1 - r : r) * Q->nx + Q->x0;
+        const int64_t at = (r - Q->y0) * bx;
+        for (int64_t x = 0, e; x < bx; x = e) {   /* a run of voxels that are all kept or all not */
+            int keep = -1;
+            for (e = x; e < bx; e += 4 - (e + Q->x0) % 4) {
+                int h = !masked;
+                for (int i = 0; i < n && !h; i++) h = m[i] && m[i][(r / 4) * mx + (e + Q->x0) / 4];
+                if (keep < 0) keep = h;
+                else if (h != keep) break;
+            }
+            if (e > bx) e = bx;
+            if (!keep) continue;
+            Q->kept[k] += e - x;
+            if (n == 1) for (int64_t i = x; i < e; i++) d[i] = s[0][at + i] ? s[0][at + i] : 1;
+            else for (int64_t i = x; i < e; i++) {
+                float v = 0.5f;
+                for (int h = 0; h < n; h++) v += w[h] * s[h][at + i];
+                d[i] = (uint8_t)(v < 1 ? 1 : v > 255 ? 255 : v);
+            }
         }
+    }
+}
+/* where any mask keeps something of slices [z, z + k): rows and columns, out to whole chunks; all of it without masks */
+static void join_box(const jin *J, int n, int turn, int64_t z, int64_t k, int64_t ny, int64_t nx, int64_t b[4])
+{
+    int64_t y0 = ny, y1 = 0, x0 = nx, x1 = 0;
+    for (int j = 0; j < n; j++) {
+        const int64_t a = z > J[j].first ? z : J[j].first, e = z + k < J[j].first + J[j].sh[0] ? z + k : J[j].first + J[j].sh[0];
+        if (e <= a) continue;
+        if (!J[j].mask) { b[0] = b[2] = 0, b[1] = ny, b[3] = nx; return; }
+        const int64_t i0 = (turn ? J[j].first + J[j].sh[0] - e : a - J[j].first) / 4, i1 = (turn ? J[j].first + J[j].sh[0] - 1 - a : e - 1 - J[j].first) / 4;
+        for (int64_t i = i0; i <= i1; i++)
+            for (int64_t y = 0; y < J[j].ms[1]; y++) {
+                const uint8_t *m = J[j].mask + (size_t)(i * J[j].ms[1] + y) * J[j].ms[2];
+                int64_t l = 0, h = J[j].ms[2];
+                while (l < h && !m[l]) l++;
+                if (l == h) continue;
+                while (!m[h - 1]) h--;
+                y0 = 4 * y < y0 ? 4 * y : y0, y1 = 4 * y + 4 > y1 ? 4 * y + 4 : y1, x0 = 4 * l < x0 ? 4 * l : x0, x1 = 4 * h > x1 ? 4 * h : x1;
+            }
+    }
+    if (y1 <= y0) { b[0] = b[1] = b[2] = b[3] = 0; return; }
+    b[0] = y0 / 128 * 128, b[2] = x0 / 128 * 128, b[1] = (y1 + 127) / 128 * 128, b[3] = (x1 + 127) / 128 * 128;
+    if (b[1] > ny) b[1] = ny;
+    if (b[3] > nx) b[3] = nx;
 }
 
-static int zjoin(jin *J, int n, const char *out, int64_t nz, int64_t z0, int64_t cnt, float q, int turn, const char *attrs)
+static int zjoin(jin *J, int n, const char *out, int64_t nz, int64_t z0, int64_t cnt, float q, int turn, const int64_t weak[2], const char *attrs)
 {
     int rc = 0;
     for (int j = 0; j < n && !rc; j++) {
@@ -73,16 +119,21 @@ static int zjoin(jin *J, int n, const char *out, int64_t nz, int64_t z0, int64_t
     zarr *W = rc ? nullptr : zarr_create_c(out, 0, (int64_t[]){nz, ny, nx}, (int[]){128, 128, 128}, ZARR_VOLCOMP, q, J[0].um, attrs);
     if (!W) rc = 1;
     uint8_t *o = rc ? nullptr : xmalloc((size_t)N * 128);
-    double kept = 0, tot = 0;
+    double kept = 0, tot = 0, lim = 0;
+    recon_mem_avail(&lim);
+    zarr_cache_cap((int64_t)(lim / 12));   /* a height's chunk layer lies across two of the whole's: decoded once where it fits */
     for (int64_t z = z0; z < z0 + cnt && !rc; z += 128) {
         const int64_t k = z0 + cnt - z < 128 ? z0 + cnt - z : 128;
+        int64_t c[4];
+        join_box(J, n, turn, z, k, ny, nx, c);
+        const int64_t by = c[1] - c[0], bx = c[3] - c[2];
         for (int j = 0; j < n && !rc; j++) {
             const int64_t a = z > J[j].first ? z : J[j].first, b = z + k < J[j].first + J[j].sh[0] ? z + k : J[j].first + J[j].sh[0];
-            if (b <= a) continue;
-            J[j].b = xmalloc((size_t)N * (size_t)(b - a));
-            if (zarr_read(J[j].z, (int64_t[]){turn ? J[j].first + J[j].sh[0] - b : a - J[j].first, 0, 0}, (int64_t[]){b - a, ny, nx}, J[j].b)) fprintf(stderr, "zjoin: cannot read %s\n", J[j].p), rc = 1;
+            if (b <= a || !by) continue;
+            J[j].b = xmalloc((size_t)(by * bx) * (size_t)(b - a));
+            if (zarr_read(J[j].z, (int64_t[]){turn ? J[j].first + J[j].sh[0] - b : a - J[j].first, c[0], c[2]}, (int64_t[]){b - a, by, bx}, J[j].b)) fprintf(stderr, "zjoin: cannot read %s\n", J[j].p), rc = 1;
         }
-        jjob Q = {.J = J, .n = n, .turn = turn, .z = z, .nz = k, .ny = ny, .nx = nx, .o = o};
+        jjob Q = {.J = J, .n = n, .turn = turn, .weak = weak, .z = z, .nz = k, .ny = ny, .nx = nx, .y0 = c[0], .y1 = c[1], .x0 = c[2], .x1 = c[3], .o = o};
         if (!rc) par_for(k, join_slice, &Q), rc = zarr_write(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, o) != 0;
         for (int64_t i = 0; i < k; i++) kept += (double)Q.kept[i], tot += (double)N;
         for (int j = 0; j < n; j++) free(J[j].b), J[j].b = nullptr;
@@ -96,12 +147,15 @@ static int zjoin(jin *J, int n, const char *out, int64_t nz, int64_t z0, int64_t
 
 static int cmd_zjoin(int argc, char **argv)
 {
-    static const char *const known[] = {"list", "out", "nz", "z0", "n", "q", "turn", "attrs", nullptr};
+    static const char *const known[] = {"list", "out", "nz", "z0", "n", "q", "turn", "weak", "attrs", nullptr};
     const opts o = {argc, argv, known};
     const char *l = opt_s(&o, "list", nullptr), *out = opt_s(&o, "out", nullptr), *ap = opt_s(&o, "attrs", nullptr);
     const int64_t nz = opt_i(&o, "nz", 0), z0 = opt_i(&o, "z0", 0), cnt = opt_i(&o, "n", nz - z0);
-    if (opt_check(&o, "--list FILE (lines: ZARR FIRST [MASK.u8]) --out OUT.zarr --nz SLICES [--z0 Z --n N (whole layers of 128)] [--q 2] [--turn 1] [--attrs FILE.json]") || !l || !out || nz < 1) return 2;
+    if (opt_check(&o, "--list FILE (lines: ZARR FIRST [MASK.u8]) --out OUT.zarr --nz SLICES [--z0 Z --n N (whole layers of 128)] [--q 2] [--turn 1] [--weak A:B] [--attrs FILE.json]") || !l || !out || nz < 1) return 2;
     if (z0 < 0 || z0 % 128 || cnt < 1 || z0 + cnt > nz || (cnt % 128 && z0 + cnt != nz)) return fprintf(stderr, "zjoin: --z0 / --n: whole layers of 128 slices inside the volume\n"), 2;
+    long long wa = 0, wb = -1;
+    const char *ws = opt_s(&o, "weak", nullptr);
+    if (ws && (sscanf(ws, "%lld:%lld", &wa, &wb) != 2 || wa < 0 || wb < wa)) return fprintf(stderr, "zjoin: --weak A:B\n"), 2;
     FILE *f = fopen(l, "r");
     if (!f) return fprintf(stderr, "zjoin: cannot read %s\n", l), 1;
     jin *J = calloc(JMAX, sizeof *J);
@@ -118,7 +172,7 @@ static int cmd_zjoin(int argc, char **argv)
     size_t an = 0;
     char *at = ap ? (char *)read_all(ap, &an) : nullptr;
     if (at) at = realloc(at, an + 1), at[an] = 0;
-    const int rc = !n || (ap && !at) ? (fprintf(stderr, "zjoin: nothing to join, or no %s\n", ap ? ap : "list"), 1) : zjoin(J, n, out, nz, z0, cnt, (float)opt_f(&o, "q", 2), (int)opt_i(&o, "turn", 0), at);
+    const int rc = !n || (ap && !at) ? (fprintf(stderr, "zjoin: nothing to join, or no %s\n", ap ? ap : "list"), 1) : zjoin(J, n, out, nz, z0, cnt, (float)opt_f(&o, "q", 2), (int)opt_i(&o, "turn", 0), (int64_t[]){wa, wb}, at);
     free(at), free(J);
     return rc;
 }
@@ -144,7 +198,7 @@ int test_zjoin(void)
     for (int turn = 0; turn < 2 && !rc; turn++) {
         for (int j = 0; j < 2; j++) snprintf(J[j].p, sizeof J[j].p, "%s", p[j]), snprintf(J[j].mp, sizeof J[j].mp, "%s", m), J[j].first = 90 * j;
         snprintf(out, sizeof out, "%s/o%d", d, turn);
-        rc = zjoin(J, 2, out, 250, 0, 128, 0, turn, "{\"note\": \"t\"}") || zjoin(J, 2, out, 250, 128, 122, 0, turn, "{\"note\": \"t\"}");   /* in two goes */
+        rc = zjoin(J, 2, out, 250, 0, 128, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}") || zjoin(J, 2, out, 250, 128, 122, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}");   /* in two goes */
         zarr *z = rc ? nullptr : zarr_open(out, nullptr, 0);
         if (!z || zarr_read(z, (int64_t[]){0, 0, 0}, (int64_t[]){250, S[1], S[2]}, o)) rc = 1;
         for (int64_t i = 0; !rc && i < 250; i++)
@@ -154,7 +208,7 @@ int test_zjoin(void)
                 for (int j = 0; j < 2; j++) {
                     const int64_t q = i - 90 * j, own = turn ? S[0] - 1 - q : q, r = turn ? S[1] - 1 - y : y;
                     if (q < 0 || q >= S[0]) continue;
-                    const double w = fmin((double)q, (double)(S[0] - 1 - q)) + 0.5;
+                    const double w = (fmin((double)q, (double)(S[0] - 1 - q)) + 0.5) * fmin(1, 0.01 + 0.99 * fmax(0, fmax(118 - (double)own, (double)own - 125)) / 24);
                     keep |= own / 4 != 3, t += w, v += w * (!j && (own == 0 || own == S[0] - 1) ? 0 : 20 + 60 * j + (int)(own / 2) + (int)(r / 2));
                 }
                 const int e = keep ? (int)fmax(v / t + 0.5, 1) : 0, g = o[i * N + y * S[2] + 79], x = o[i * N + y * S[2] + 80];

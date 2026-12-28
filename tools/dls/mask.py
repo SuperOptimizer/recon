@@ -1,49 +1,82 @@
 """mask.py IN.f32 NZ NY NX OUT.u8 [--air A --mat M]: which voxels of one height are scroll, at 1/4 resolution (IN: recon zbin), for `recon zjoin`.
 In the box are the scroll, the printed case round it (a wall 0.9 to 1.8 mm thick, with a slit, now and then touching the scroll) and a thin film between
-them. Case and scroll are told apart in 3-D: what is left of the solid parts when so much is taken off all round that
-the two let go of each other; the piece that is most of the
-volume round the axis is the scroll, pieces that reach the box's sides are the case; every other voxel goes to the nearer one. Kept: the scroll and MARGIN
+them. Case and scroll are told apart by the mean over 56 voxels, the case's level taken
+at the box's sides, where its flanges run out, and by the air outside, which only the case touches: what is as even and as bright there and hangs together is the case; the rest of the solid parts is the scroll;
+every other voxel goes to the nearer one. Kept: the scroll and MARGIN
 pixels of air round it, but nothing within GAP pixels of the case, and not the film where it stands free. Loose pieces of papyrus stay. Writes also
 OUT.u8.png: the edge on some slices. Prints what is doubtful: how much of the scroll's edge lies against the case."""
-import argparse, concurrent.futures as cf, os, numpy as np, scipy.ndimage as nd
-MARGIN, GAP = 6, 3
+import argparse, concurrent.futures as cf, mmap, multiprocessing as mp, os, time, numpy as np, scipy.ndimage as nd
+DBG = int(os.environ.get("MASK_DEBUG", 0))   # one slice's parts to OUT.dbg.npz
+MARGIN, GAP, WALL = 6, 3, 26   # pixels of 4 voxels; WALL: less than the case is thick anywhere (0.9 mm = 28), so nothing so near the outside is scroll
+DISK = np.hypot(*np.mgrid[-6:7, -6:7]) <= 6
 def otsu(a):
     h, e = np.histogram(a, 256); c = (e[:-1] + e[1:]) / 2; w = np.cumsum(h); m = np.cumsum(h * c); v = (m[-1] * w / w[-1] - m) ** 2 / np.maximum(w * (w[-1] - w), 1); return c[np.argmax(v)]
 def cores():   # what a container may use, not what its host has
     try: q, p = open("/sys/fs/cgroup/cpu.max").read().split(); return max(1, min(len(os.sched_getaffinity(0)), round(int(q) / int(p))))
     except (OSError, ValueError): return len(os.sched_getaffinity(0))
+def shared(n, t): return np.frombuffer(mmap.mmap(-1, int(np.prod(n)) * np.dtype(t).itemsize), t).reshape(n)   # written by the processes a fork makes
+def each(f, n):   # f(0 .. n - 1) in processes: much of it is python's own time, which threads do not share out
+    global F_; F_ = f
+    with mp.get_context("fork").Pool(cores()) as p: p.map(call, range(n), chunksize=1)
+def call(z): F_(z)
 def main():
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument("src"); [a.add_argument(k, type=int) for k in ("nz", "ny", "nx")]; a.add_argument("out"); a.add_argument("--t", type=float, default=0); a.add_argument("--erode", type=int, default=4); a.add_argument("--shots", type=int, default=3); a = a.parse_args()
+    T0 = time.time(); tick = lambda *w: print(f"  {time.time() - T0:.0f} s", *w, flush=True)
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument("src"); [a.add_argument(k, type=int) for k in ("nz", "ny", "nx")]; a.add_argument("out"); a.add_argument("--t", type=float, default=0); a.add_argument("--erode", type=int, default=4); a.add_argument("--even", type=float, default=6.5); a.add_argument("--shots", type=int, default=3); a = a.parse_args()
     B = np.memmap(a.src, np.float32, "r", shape=(a.nz, a.ny, a.nx)); t = a.t or otsu(np.asarray(B[::8, ::3, ::3]).ravel()); ex = cf.ThreadPoolExecutor(cores())
-    mat = np.zeros(B.shape, bool); fr = np.zeros((a.nz, a.ny, a.nx), np.float32)
+    mat = shared(B.shape, bool); fr = shared(B.shape, np.float32)
     def f(z): m = nd.gaussian_filter(np.asarray(B[z]), .8) > t; mat[z] = m; fr[z] = nd.uniform_filter(m.astype(np.float32), 9)
-    list(ex.map(f, range(a.nz)))
-    # 1/8: the solid parts and their cores
-    n = [k // 2 * 2 for k in B.shape]; h = fr[:n[0], :n[1], :n[2]]; h = h.reshape(n[0] // 2, 2, n[1] // 2, 2, n[2] // 2, 2).mean((1, 3, 5)); solid = h > .5
-    for er in range(a.erode // 2, 8):   # deeper until the two let go of each other
-        def f(z): return nd.binary_erosion(solid[z], iterations=er, border_value=1)
-        core = np.array(list(ex.map(f, range(len(solid))))); lab, k = nd.label(core, np.ones((3, 3, 3))); size = np.bincount(lab.ravel(), minlength=k + 1); size[0] = 0
-        side = np.zeros(k + 1, bool); [side.__setitem__(np.unique(lab[s]), True) for s in (np.s_[:, 0], np.s_[:, -1], np.s_[:, :, 0], np.s_[:, :, -1])]; side[0] = False
-        inner = size * ~side; scroll = int(np.argmax(inner)); print(f"threshold {t:.1f}, {8 * er} voxels taken off: {k} pieces; reaching the sides {size[side].sum() / 1e6:.2f} M voxels of 1/8, the scroll {size[scroll] / 1e6:.2f} M, others {(inner.sum() - inner[scroll]) / 1e6:.3f} M")
-        if inner[scroll] > 0.2 * size.sum(): break
-    else: raise SystemExit("mask: no scroll apart from the case: they hang together")
-    a.erode = 2 * er
-    case = side[lab]; body = (lab > 0) & ~case & (size[lab] > 200); keep = np.zeros(B.shape, np.uint8); st = np.zeros((a.nz, 4)); thick = np.zeros(B.shape, np.uint8)
+    each(f, a.nz); tick("solid parts")
+    # 1/8: the wall is even plastic, the scroll sheets and gaps: a mean over 56 voxels tells them (PHerc0842: 134 +- 2 in the wall, under 131 in 99.5 % of the scroll)
+    n = [k // 2 * 2 for k in B.shape]; half = lambda v: np.array(list(ex.map(lambda z: v[2 * z:2 * z + 2, :n[1], :n[2]].reshape(2, n[1] // 2, 2, n[2] // 2, 2).mean((0, 2, 4)), range(n[0] // 2))), np.float32); solid = half(fr) > .5; mean = nd.uniform_filter(half(B), 7)
+    def f(z): return nd.binary_erosion(solid[z], iterations=3, border_value=1)
+    core = np.array(list(ex.map(f, range(len(solid))))); rim = np.ones(core.shape[1:], bool); rim[60:-60, 60:-60] = False; lev = np.array([np.median(q) if len(q := mean[z][core[z] & rim]) > 400 else np.nan for z in range(len(core))]); g = np.flatnonzero(lev == lev)
+    if len(g) < len(lev) // 4: raise SystemExit("mask: no case at the box's sides to take its level from")
+    lev = nd.median_filter(np.interp(np.arange(len(lev)), g, lev[g]), 21, mode="nearest"); level = float(np.median(lev)); mean += (level - lev)[:, None, None].astype(np.float32); tick("means")   # the case's level drifts along z
+    air = half(fr) < .15; out = shared(air.shape, bool)   # the air outside the case: it reaches the box's corners (the inside may reach a side, where the box cuts the case), its slit closed
+    def f(z): o = nd.binary_erosion(air[z], np.ones((3, 3)), iterations=4, border_value=1); L, k = nd.label(o); out[z] = np.isin(L, np.setdiff1d(L[[0, 0, -1, -1], [0, -1, 0, -1]], 0))
+    each(f, len(air)); lab, k = nd.label(core & (mean > level - 4), np.ones((3, 3, 3))); size = np.bincount(lab.ravel(), minlength=k + 1); size[0] = 0; side = np.zeros(k + 1, bool)
+    for e in (np.s_[:, :9], np.s_[:, -9:], np.s_[:, :, :9], np.s_[:, :, -9:]): side[np.unique(lab[e])] = True
+    side |= size > 20000; side[0] = False; hi = side[lab]; near = shared(hi.shape, np.float32)
+    def f(b): z = 16 * b; lo = max(z - 13, 0); near[z:z + 16] = np.minimum(nd.distance_transform_edt(~hi[lo:z + 29]) if hi[lo:z + 29].any() else np.full(hi[lo:z + 29].shape, 13.), 13)[z - lo:z - lo + 16]
+    each(f, (len(hi) + 15) // 16); pap = float(np.median(mean[core & (near > 12)])); mid = (level + pap) / 2   # rods outside the case reach no side, but are as even
+    case = hi | core & (mean > mid) & (near <= 3); lab, k = nd.label(core & ~case, np.ones((3, 3, 3))); size = np.bincount(lab.ravel(), minlength=k + 1); size[0] = 0; skin = np.bincount(lab[near <= 2], minlength=k + 1) > 0; skin &= size < .05 * size.max(); skin[0] = False; case |= skin[lab]; size[skin] = 0; body = size[lab] > 200   # the case's rough underside is one with it; papyrus and wall are never without a gap where each is 24 voxels deep
+    print(f"solid above {t:.1f}; level of the case {level:.1f}, of the scroll {pap:.1f}; case {case.sum() / 1e6:.2f} M voxels of 1/8 ({int(side.sum())} pieces), scroll {size.max() / 1e6:.2f} M, others {(size.sum() - size.max()) / 1e6:.3f} M")
+    if size.max() < 20000: raise SystemExit("mask: no scroll found")
+    q = lab == np.argmax(size); q = [np.flatnonzero(q.any(x)) for x in ((0, 2), (0, 1))]; C = tuple(np.s_[max(2 * int(v[0]) - 80, 0):2 * int(v[-1]) + 82] for v in q)   # the scroll and 320 voxels round it: nothing else is looked at
+    a.erode = 6; touch = shared(B.shape, np.uint8); keep = shared(B.shape, np.uint8); st = shared((a.nz, 4), float); thick = shared(B.shape, np.uint8); tick("case and scroll")
+    # film is even plastic too: the values in its strands' middle differ by 4 to 6 levels (standard deviation over 36 x 20 x 20 voxels), those within papyrus by 9 and more, but for specks
+    up = lambda v, z: np.pad(np.repeat(np.repeat(v[min(z // 2, len(v) - 1)], 2, 0), 2, 1), ((0, a.ny - 2 * v.shape[1]), (0, a.nx - 2 * v.shape[2])))[C]; even = shared(B.shape, bool)
+    def f(k):
+        z = 16 * k; lo = max(z - 4, 0); hi = min(z + 20, a.nz); e = np.stack([nd.distance_transform_edt(mat[i][C]) >= 1.5 for i in range(lo, hi)]).astype(np.float32); b = np.asarray(B[lo:hi])[(np.s_[:],) + C]; w = lambda v: nd.uniform_filter(v, (9, 5, 5)); n = np.maximum(w(e), 1e-6); m = w(e * b) / n
+        q = (e > 0) & (n > .03) & (w(e * b * b) / n - m * m < a.even ** 2)
+        for i in range(z, min(z + 16, a.nz)): even[i][C] = q[i - lo] & ~up(case, i)
+    each(f, (a.nz + 15) // 16); tick("even strands")
     def f(z):
-        u = lambda m: np.repeat(np.repeat(m[min(z // 2, len(m) - 1)], 2, 0), 2, 1); c, b = (np.zeros((a.ny, a.nx), bool) for _ in "ab"); q = u(case); c[:q.shape[0], :q.shape[1]] = q; q = u(body); b[:q.shape[0], :q.shape[1]] = q; m = mat[z]
-        far = np.full(m.shape, 1e6, np.float32); dc = nd.distance_transform_edt(~c).astype(np.float32) if c.any() else far; db = nd.distance_transform_edt(~b).astype(np.float32) if b.any() else far
-        wall = m & (dc < db) & (dc < a.erode + 5); mass = m & ~wall & (fr[z] > .25); L, k = nd.label(m & ~wall & ~nd.binary_dilation(mass & (db < a.erode + 8), iterations=2), np.ones((3, 3)))
-        film = np.zeros(m.shape, bool); within = np.pad(mass & (db < a.erode + 8), 16); within = nd.binary_fill_holes(nd.distance_transform_edt(~within) <= 14); within = (nd.distance_transform_edt(within) > 14)[16:-16, 16:-16]   # the scroll's outline, gaps closed: no film in there
-        if k:
-            i = np.arange(1, k + 1); area = nd.sum(np.ones(m.shape), L, i); ob = nd.find_objects(L); ext = np.array([max(s[0].stop - s[0].start, s[1].stop - s[1].start) for s in ob]); film = np.isin(L, i[(ext > 40) & (area / ext < 6) | (area < 12)]) & ~within
-        scr = m & ~wall & ~film; scr = nd.binary_fill_holes(nd.binary_closing(scr, iterations=3) | scr) & ~wall; ds = nd.distance_transform_edt(~scr) if scr.any() else far; dw = nd.distance_transform_edt(~wall) if wall.any() else far
-        kp = nd.binary_fill_holes((ds <= MARGIN) & (dw > GAP) & ~nd.binary_dilation(film, iterations=1)); keep[z] = kp; thick[z] = np.where(scr, np.minimum(nd.distance_transform_edt(scr), 255), 0); e = scr & ~nd.binary_erosion(scr); st[z] = kp.sum(), e.sum(), (e & (dw <= GAP + 1)).sum(), (kp & (B[z] > t) & (dw <= GAP + 2)).sum()
-    list(ex.map(f, range(a.nz)))
-    # a slice alone may err: the majority of five
-    keep = (nd.uniform_filter1d(keep.astype(np.float32), 5, axis=0, mode="nearest") > .5).astype(np.uint8)
-    lab, k = nd.label(keep); th = nd.maximum(thick, lab, np.arange(k + 1)) if k else np.zeros(1); vol = np.bincount(lab.ravel(), minlength=k + 1); drop = (th < 6) | (vol < 4000); drop[0] = False; keep[drop[lab]] = 0   # slivers of film and wall: nowhere 12 pixels thick
-    print(f"{k} pieces, {int(drop.sum())} slivers dropped ({vol[drop].sum()} pixels), loose pieces kept {max(k - int(drop.sum()) - 1, 0)}"); keep.tofile(a.out)
-    print(f"kept {100 * keep.mean():.2f} % of the box; of the scroll's edge {100 * st[:, 2].sum() / max(st[:, 1].sum(), 1):.2f} % lies against the case (within {4 * (GAP + 1)} voxels); by slice at most {100 * (st[:, 2] / np.maximum(st[:, 1], 1)).max():.1f} %; kept per slice {st[:, 0].min():.0f} .. {st[:, 0].max():.0f}")
+        def u(v): q = np.repeat(np.repeat(v[min(z // 2, len(v) - 1)], 2, 0), 2, 1); w = np.zeros((a.ny, a.nx), bool); w[:q.shape[0], :q.shape[1]] = q; return w[C]
+        m = mat[z][C]; edt = nd.distance_transform_edt; far = np.full(m.shape, 1e6, np.float32); to = lambda v: edt(~v).astype(np.float32) if v.any() else far; dc = to(u(case)); db = to(u(body)); wall = m & ((dc < db) & (dc < 12) | (to(u(out)) < WALL + 8))
+        near = m & ~wall & (fr[z][C] > .25) & ((db < a.erode + 12) | (nd.uniform_filter((m & ~wall).astype(np.float32), 31) > .25)); L, k = nd.label(m & ~wall & ~nd.binary_dilation(near, iterations=2), np.ones((3, 3)))
+        film = np.zeros(m.shape, bool); within = np.pad(near, 32); within = nd.binary_fill_holes(edt(~within) <= 28); within = (edt(within) > 28)[32:-32, 32:-32]   # the scroll's outline, gaps closed: no film in there
+        if k:   # film: alone within 124 voxels (loose sheets lie in bundles), long and thin, however it winds (the mean depth of a strip is a quarter of its width)
+            i = np.arange(1, k + 1); area = np.bincount(L.ravel(), minlength=k + 1)[1:]; deep = np.bincount(L.ravel(), edt(L > 0).ravel(), k + 1)[1:] / area; ext = np.array([max(s[0].stop - s[0].start, s[1].stop - s[1].start) for s in nd.find_objects(L)]); film = np.isin(L, i[(ext > 40) & (deep < 2.2) | (area < 12)]) & ~within
+        ev = even[max(z - 8, 0):z + 9][(np.s_[:],) + C].any(0) & m; ev |= nd.binary_closing(np.pad(ev, 8), DISK)[8:-8, 8:-8]; L, k = nd.label(ev, np.ones((3, 3))); ob = nd.find_objects(L); ev = np.isin(L, [i + 1 for i in range(k) if max(ob[i][0].stop - ob[i][0].start, ob[i][1].stop - ob[i][1].start) >= 12]) & (edt(np.pad(within, 1))[1:-1, 1:-1] <= 40) if k else ev
+        film |= nd.binary_dilation(ev, iterations=3)   # its strands beside the scroll too, wherever they are even there or within 32 slices; deeper than 160 voxels nothing is touched
+        scr = m & ~wall & ~film & (to(within) <= 20); scr = nd.binary_fill_holes(nd.binary_closing(scr, iterations=3) | scr) & ~wall & ~film; ds = to(scr); dw = to(wall)
+        kp = nd.binary_fill_holes((ds <= MARGIN) & (dw > GAP) & ~nd.binary_dilation(film, iterations=1)); keep[z][C] = kp; thick[z][C] = np.where(scr, np.minimum(edt(scr), 255), 0); e = scr & ~nd.binary_erosion(scr); e2 = e & (dw <= GAP + 1); touch[z][C] = e + e2.astype(np.uint8); DBG and z == DBG and np.savez_compressed(a.out + ".dbg.npz", B=np.asarray(B[z][C]).astype(np.uint8), wall=wall, film=film, within=within, scr=scr, kp=kp, near=near, ev=ev, body=u(body), case=u(case), out=u(out), C=[C[0].start, C[1].start]); st[z] = kp.sum(), e.sum(), e2.sum(), 0
+    each(lambda k: f(2 * k), (a.nz + 1) // 2); tick("the edge on every 2nd slice")
+    for v in (keep, thick, touch): v[1::2] = v[:-1:2] if a.nz % 2 else v[::2]
+    # a slice alone may err: the majority of five; and slivers of film and wall go: pieces nowhere 12 pixels thick, or under 4000 (told at every 2nd pixel)
+    def f(y): b = np.s_[:, 32 * y:32 * y + 32]; keep[b] = nd.uniform_filter1d(keep[b].astype(np.float32), 5, axis=0, mode="nearest") > .5
+    each(f, (a.ny + 31) // 32); q = np.s_[::2, ::2, ::2]; k2 = keep[q]; deep = shared(k2.shape, bool)   # pieces: what hangs together where it is over 12 pixels wide, the air round it included
+    def f(z): deep[z] = nd.distance_transform_edt(k2[z]) > 3
+    each(f, len(k2)); lab, k = nd.label(deep); vol = 8 * np.bincount(lab.ravel(), minlength=k + 1); vol[0] = 0; drop = (np.bincount(lab[thick[q] >= 6], minlength=k + 1) == 0) | (vol < 4000)
+    own = shared(k2.shape, np.int32)
+    def f(z): d, i = nd.distance_transform_edt(lab[z] == 0, return_indices=True); own[z] = np.where(d <= 5, lab[z][tuple(i)], 0)
+    each(f, len(k2)); eg = np.bincount(own[touch[q] > 0], minlength=k + 1); at = np.bincount(own[touch[q] == 2], minlength=k + 1) / np.maximum(eg, 1); drop |= (at > .35) & (vol < vol.max()); drop[0] = True   # and loose pieces that lie along the case: its own rough skin
+    good = ~drop[own]
+    def f(z): keep[z] &= np.repeat(np.repeat(good[z // 2], 2, 0), 2, 1)[:a.ny, :a.nx]
+    each(f, a.nz); tick("whole pieces")
+    print(f"{k} pieces, {int(drop[1:].sum())} dropped ({vol[drop].sum()} pixels), loose pieces kept {max(k - int(drop[1:].sum()) - 1, 0)}: {np.sort(vol[~drop])[::-1][1:9]} pixels"); keep.tofile(a.out)
+    print(f"kept {100 * keep.mean():.2f} % of the box; of the scroll's edge {100 * st[:, 2].sum() / max(st[:, 1].sum(), 1):.2f} % lies against the case (within {4 * (GAP + 1)} voxels); by slice at most {100 * (st[:, 2] / np.maximum(st[:, 1], 1)).max():.1f} %; kept per slice {st[::2, 0].min():.0f} .. {st[::2, 0].max():.0f}")
     from PIL import Image
     P = []
     for z in np.linspace(0, a.nz - 1, a.shots + 2).astype(int)[1:-1]:

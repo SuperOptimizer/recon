@@ -274,7 +274,21 @@ heights), each an NXtomo master (`NNNNNN.nxs`) and one HDF5 file of plain 16-bit
 
 Pixels that saturate in the flats are bridged along the row, and rows outside the beam repeat the nearest lit one. The lens bends the image by
 up to 13 rows at the corners (PHerc0842, March 2025): with one radial distortion for all three positions 0.08 to 0.13 px are left over
-between the views. `make GPU=860` builds for a card older than the default (sm_86).
+between the views. `make GPU=860` builds for a card older than the default (sm_86), `GPU=890` for an RTX 40.
+
+A whole scroll:
+
+    python3 tools/dls/quick.py URL_DIR SCAN.json OUT                             # a coarse slice of every height, from 0.2 GB each: the box to take, the axis
+    python3 tools/dls/grid.py URL_DIR SCAN.json WORK --box X0,NX,Y0,NY --axis C  # everything, height after height, into WORK/vol/0
+    python3 tools/dls/finish.py WORK OUT_DIR --scroll NAME --url URL_DIR         # the pyramid, zarr v3, the metadata, a README
+
+`grid.py` fetches and measures the next height while it reconstructs this one, and masks and joins the one before; it needs some 330 GB of disk
+and one card (`--window GB`: the memory `vol` takes, 48 of 240 GB here), takes 8 to 10 minutes a height of 1604 x 6784 x 6912 voxels on an RTX 4090 D with 15 cores, and goes on where it
+broke. Each height is laid on the one before by the slices both have (shift, turn, place along z: a z shift of 0.72 slices measured and taken
+away left 0.004). `mask.py` tells the scroll from its printed case (as bright, but even) and from the film between them (as thin as a sheet, but
+alone); its pictures, WORK/maskN.png, are worth a look. `recon zjoin` blends the heights through the masks, and turns the whole half round about
+x: z against the detector's rows and y down is the published I12 volumes' orientation and handedness (raw slices of PHerc0172 laid over its
+published volume; here `vol` without `--flipy`, which would mirror it).
 
 ### Denoising (`tools/n2i`, Noise2Inverse)
 

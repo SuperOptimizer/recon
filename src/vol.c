@@ -355,11 +355,39 @@ typedef struct {
     double air_n, air_s, air_s2, pap_n, pap_s, ring2, ringw;
     int nslab;
 } vq;
+/* the tallies' loops over threads (one thread took 1.2 s of a slab of 16 slices of 6784 x 6912, more than the device): a slice's
+   histogram, and the air pixels' sums per ring in a band of rows. Sums of whole numbers: the same whatever the split */
+enum { VQ_BAND = 32 };
+typedef struct { const uint8_t *u; int ny, nx, nr, thr; double cx, cy, rad; uint64_t (*h)[256]; double *sr, *cr; } vqjob;
+static void vq_hist(void *a, int64_t k)
+{
+    const vqjob *J = a;
+    const size_t n = (size_t)J->ny * J->nx;
+    const uint8_t *u = J->u + (size_t)k * n;
+    for (size_t i = 0; i < n; i++) J->h[k][u[i]]++;
+}
+static void vq_rings(void *a, int64_t b)
+{
+    const vqjob *J = a;
+    double *sr = J->sr + b * J->nr, *cr = J->cr + b * J->nr;
+    for (int iy = (int)(b * J->ny / VQ_BAND); iy < (int)((b + 1) * J->ny / VQ_BAND); iy++)
+        for (int ix = 0; ix < J->nx; ix++) {
+            const uint8_t v = J->u[(size_t)iy * J->nx + ix];
+            if (v == 0 || v > J->thr) continue;
+            const double rr = hypot(ix - J->cx, iy - J->cy);
+            if (rr >= J->rad) continue;
+            sr[(int)rr] += v, cr[(int)rr] += 1;
+        }
+}
 static void vq_slab(vq *q, const uint8_t *u, int nz, int ny, int nx, double cx, double cy, double rad)
 {
     uint64_t h[256] = {0};
-    const size_t nv = (size_t)nz * ny * nx;
-    for (size_t i = 0; i < nv; i++) h[u[i]]++;
+    uint64_t (*hs)[256] = calloc((size_t)nz, sizeof *hs);
+    vqjob J = {.u = u, .ny = ny, .nx = nx, .cx = cx, .cy = cy, .rad = rad, .h = hs};
+    par_for(nz, vq_hist, &J);
+    for (int z = 0; z < nz; z++)
+        for (int k = 0; k < 256; k++) h[k] += hs[z][k];
+    free(hs);
     for (int k = 0; k < 256; k++) q->h[k] += h[k];
     /* Otsu on levels 1..254 (clipped voxels left out) */
     double n = 0, m = 0;
@@ -378,16 +406,12 @@ static void vq_slab(vq *q, const uint8_t *u, int nz, int ny, int nx, double cx, 
         if (k <= thr) q->air_n += (double)h[k], q->air_s += (double)k * h[k], q->air_s2 += (double)k * k * h[k];
         else q->pap_n += (double)h[k], q->pap_s += (double)k * h[k];
     /* rings on the middle slice: air pixels' mean per radius about the axis, less its running mean */
-    const uint8_t *sl = u + (size_t)(nz / 2) * ny * nx;
     const int nr = (int)rad + 2;
-    double *sr = calloc((size_t)nr, sizeof(double)), *cr = calloc((size_t)nr, sizeof(double));
-    for (int iy = 0; iy < ny; iy++)
-        for (int ix = 0; ix < nx; ix++) {
-            const uint8_t a = sl[(size_t)iy * nx + ix];
-            const double rr = hypot(ix - cx, iy - cy);
-            if (a == 0 || a > thr || rr >= rad) continue;
-            sr[(int)rr] += a, cr[(int)rr] += 1;
-        }
+    double *sr = calloc((size_t)nr * VQ_BAND, sizeof(double)), *cr = calloc((size_t)nr * VQ_BAND, sizeof(double));
+    J.u = u + (size_t)(nz / 2) * ny * nx, J.nr = nr, J.thr = thr, J.sr = sr, J.cr = cr;
+    par_for(VQ_BAND, vq_rings, &J);
+    for (int i = 1; i < VQ_BAND; i++)
+        for (int k = 0; k < nr; k++) sr[k] += sr[(size_t)i * nr + k], cr[k] += cr[(size_t)i * nr + k];
     enum { HW = 7, MINC = 64 };
     for (int k = HW; k + HW < nr; k++) {
         if (cr[k] < MINC) continue;

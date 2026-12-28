@@ -85,6 +85,11 @@ def main():
     each(f, a.nz); tick("whole pieces")
     print(f"{k} pieces, {int(drop[1:].sum())} dropped ({vol[drop].sum()} pixels), loose pieces kept {max(k - int(drop[1:].sum()) - 1, 0)}: {np.sort(vol[~drop])[::-1][1:9]} pixels"); keep.tofile(a.out)
     print(f"kept {100 * keep.mean():.2f} % of the box; of the scroll's edge {100 * st[:, 2].sum() / max(st[:, 1].sum(), 1):.2f} % lies against the case (within {4 * (GAP + 1)} voxels); by slice at most {100 * (st[:, 2] / np.maximum(st[:, 1], 1)).max():.1f} %; kept per slice {st[::2, 0].min():.0f} .. {st[::2, 0].max():.0f}")
+    cut = shared(((a.nz + 7) // 8, 6), float)
+    def f(k):   # what bright ground is not kept, on every 8th slice: a jump from one height to the next is a fault
+        z = 8 * k; m = mat[z][C]; kp = keep[z][C] > 0; c = up(case, z); g = m & ~kp & ~c; e = g & nd.binary_dilation(even[max(z - 8, 0):z + 9][(np.s_[:],) + C].any(0), iterations=4); g &= ~e; n = g & (nd.distance_transform_edt(~c) <= 8) if c.any() else g & False; g &= ~n
+        i = g & nd.binary_closing(np.pad(kp, 24), np.hypot(*np.mgrid[-20:21, -20:21]) <= 20)[24:-24, 24:-24]; cut[k] = (m & kp).sum(), (m & c & ~kp).sum(), e.sum(), n.sum(), g.sum(), i.sum()
+    each(f, len(cut)); q = cut.sum(0); print("bright ground, percent of what is kept of it: case %.1f, film and even skin %.1f, uneven within 32 voxels of the case %.2f, uneven elsewhere %.3f, of that within the scroll's outline %.4f (at most %.3f in a slice)" % (*(100 * q[1:6] / max(q[0], 1)), 100 * (cut[:, 5] / np.maximum(cut[:, 0], 1)).max()))
     shots(B, t, keep, a)
 def shots(B, t, keep, a):
     from PIL import Image

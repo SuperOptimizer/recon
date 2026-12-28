@@ -90,6 +90,7 @@ def main():
         z = 8 * k; m = mat[z][C]; kp = keep[z][C] > 0; c = up(case, z); g = m & ~kp & ~c; e = g & nd.binary_dilation(even[max(z - 8, 0):z + 9][(np.s_[:],) + C].any(0), iterations=4); g &= ~e; n = g & (nd.distance_transform_edt(~c) <= 8) if c.any() else g & False; g &= ~n
         i = g & nd.binary_closing(np.pad(kp, 24), np.hypot(*np.mgrid[-20:21, -20:21]) <= 20)[24:-24, 24:-24]; cut[k] = (m & kp).sum(), (m & c & ~kp).sum(), e.sum(), n.sum(), g.sum(), i.sum()
     each(f, len(cut)); q = cut.sum(0); print("bright ground, percent of what is kept of it: case %.1f, film and even skin %.1f, uneven within 32 voxels of the case %.2f, uneven elsewhere %.3f, of that within the scroll's outline %.4f (at most %.3f in a slice)" % (*(100 * q[1:6] / max(q[0], 1)), 100 * (cut[:, 5] / np.maximum(cut[:, 0], 1)).max()))
+    if any(keep[e].any() for e in (np.s_[:, 0], np.s_[:, -1], np.s_[:, :, 0], np.s_[:, :, -1])): print("THE BOX CUTS what is kept: a larger --box")
     shots(B, t, keep, a)
 def shots(B, t, keep, a):
     from PIL import Image

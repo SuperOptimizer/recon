@@ -172,7 +172,7 @@ static int cmd_zpack(int argc, char **argv)
         rc = zarr_read(Z, at, k, b) || zarr_write(W, at, k, b) || zarr_read(W, at, k, c);
         if (!rc) e += u8_sqerr(b, c, k[0] * k[1] * k[2], &m);
     }
-    if (!rc) printf("zpack: %lld x %lld x %lld -> %s (%s); error over the voxels that are not 0: rms %.3f levels\n", (long long)n[0], (long long)n[1], (long long)n[2], out, zarr_codec(W), m > 0 ? sqrt(e / m) : 0);
+    if (!rc) printf("zpack: %lld x %lld x %lld -> %s (%s); error over the voxels that are not 0: rms %.3f levels over %.0f voxels\n", (long long)n[0], (long long)n[1], (long long)n[2], out, zarr_codec(W), m > 0 ? sqrt(e / m) : 0, m);
     if (W) zarr_close(W);
     zarr_close(Z), free(b), free(c);
     return rc;

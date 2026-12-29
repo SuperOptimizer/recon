@@ -294,6 +294,8 @@ never filled: a fetch waits, between two frames, while less than 40 GB are left.
 next height is joined to it, the join has read its layers back from the disk and found them as it wrote them up to the packing (WORK/check.txt),
 and 104 slices of each overlap, of both heights, are in WORK/keep without loss. Blocks far outside a mask go before that, but not before
 `letgo.py WORK --seen N` has said that somebody looked at WORK/maskN.png.
+`thin.py WORK` packs what is finished of the half level while the scroll is still being made, and deletes it: a scroll of 17 heights
+needs some 40 GB less then.
 Where a scroll's end lies as crumbs in melted film, the mask can cut papyrus: `mend.py WORK HEIGHT F0 F1` lets it grow there, through what is not
 even plastic, into a second mask; `zjoin --z0 --n` then writes the layers once more, before the height is deleted.
 

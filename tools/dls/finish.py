@@ -24,7 +24,8 @@ def main():
     cuts = []   # where the lab jack was moved between two parts of the scan: [the slice, the axis of the heights after it, the tilt between the parts in mrad]
     for k, h in zip(ks, hs):
         if "cut" in h: b = g(f"{W}/log/overlap{k}.0.log", r"slope along x (\S+), along y (\S+) ")[0]; cuts.append((h["cut"], -X0 - h["dx"], NY - 1 + Y0 + h["dy"], 1e3 * np.hypot(float(b[0]), float(b[1]))))
-    used = f", {len(hs)} of them used: the others add no slice" if len(hs) < J["shape"][0] else ""
+    K = [int(k) for k in ks]; mid = max(K) - min(K) + 1 - len(K); out = J["shape"][0] - len(K) - mid   # heights left out between others; before the first and after the last
+    used = (f", {len(K)} of them used: " + " and ".join([f"{mid} between others would add no slice"] * (mid > 0) + [f"{out} at the end{'s' * (min(K) > 0 and max(K) + 1 < J['shape'][0])} hold{'s' * (out == 1)} none of the scroll"] * (out > 0))) if len(K) < J["shape"][0] else ""
     more = "".join(f" From slice {c} on (the lab jack had been moved) the scroll sat {t:.1f} mrad differently: the two parts are laid on each other there and blended over 64 slices only, so a point 3000 voxels from the middle may jump by up to {3 * t:.0f} voxels along z." for c, _, _, t in cuts)
     at = json.load(open(o + "/zarr.json")); made = at.get("attributes", {}).get("recon", {}).get("created") or time.strftime("%Y-%m-%dT%H:%M:%SZ", t if a.have else now); sc = lambda l: dict(path=str(l), coordinateTransformations=[dict(type="scale", scale=[um * 2**l] * 3), dict(type="translation", translation=[um * (2**l - 1) / 2] * 3)])
     at["attributes"] = dict(ome=dict(version="0.5", multiscales=[dict(name="/", axes=[dict(name=c, type="space", unit="micrometer") for c in "zyx"], datasets=[sc(l) for l in range(6)], type="mean", metadata=dict(downsampling_method="mean"))]),

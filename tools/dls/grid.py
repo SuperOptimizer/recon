@@ -178,6 +178,8 @@ def mask(i):
             if (u & ~g).any(): raise SystemExit(f"height {i}: the mask keeps something in {(u & ~g).sum()} columns of chunks that region/{i}.u8 left out: take that file away and make the height again")
         os.replace(m + ".png", f"{W}/mask{i}.png"); keep_mask(i); [os.path.exists(f"{SHM}/{i}.{e}") and os.remove(f"{SHM}/{i}.{e}") for e in ("whole", "f32")]
     open(f"{W}/h/{i}.masked", "w").close()
+def goes_on(i):   # mm2 of what the mask keeps in the slices of a height that the next one would go on from (its first rows), the least of four layers; 0 when the mask is gone, the height being joined long since
+    m = f"{W}/h/{i}.mask"; return min(int((np.fromfile(m, np.uint8, NY // 4 * (NX // 4), offset=z * (NY // 4) * (NX // 4)) > 0).sum()) for z in range(4)) * (4 / a.mm)**2 if os.path.exists(m) else 0
 def probe(i):   # the middle 512 slices of one height with their mask, to look at before the whole scroll is paid for; what was measured on its frames stays
     fetch(i); m = f"{W}/h/probe"
     with card(True): vol(i, "probe", A0 + (NS - 512) // 2, 512, dict(dx=0., dy=0., turn=0., off=0., s=1.))
@@ -214,6 +216,7 @@ def main():
             p[i].result(); want(-1); [x.result() for x in e if x.done()]; height(i, e)
         if i not in S["done"]: e.append(ea.submit(after, i, em.submit(lambda i=i: os.path.exists(f"{W}/h/{i}.masked") or mask(i))))
     [x.result() for x in e + LET]
+    if n < J["shape"][0] and goes_on(L[-1]) > 50 and not os.path.exists(f"{W}/keep/{L[-1]}.end_ok"): raise SystemExit(f"height {L[-1]}: its mask still keeps {goes_on(L[-1]) / 100:.1f} cm2 in its last slices, and the scan has {J['shape'][0] - n} more: the scroll goes on there. A larger --upto (what is made stays), or keep/{L[-1]}.end_ok where it is no papyrus")
     nz = S["h"][str(L[-1])]["first"] + NS; join(nz, nz, True); say("  " + run("letgo", sys.executable, "-I", H + "/letgo.py", W, "--whole").strip().replace("\n", "\n   ")); say(f"volume {nz} x {NY} x {NX}, {(time.time() - T0) / 60:.1f} min")
 if __name__ == "__main__":
     try: main()

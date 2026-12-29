@@ -8,6 +8,7 @@
 #include <math.h>
 #include <time.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1266,12 +1267,47 @@ float *gpipe_sinograms(gpipe *g, int *nbin, int *W, const int **off)
     return g->d_sino;
 }
 
+/* The runtime zeroes and locks a block's pages in one thread, under 1 GB/s when the memory has to be won back from the page cache. A large block's are
+   touched by all threads and then registered: 4 GB took 2.5 to 5.4 s, and .8 to 2. (Large pages: 30 s, the kernel moves everything to make them.) */
+typedef struct bigpin { struct bigpin *next; void *p; size_t n; } bigpin;
+static bigpin *bigpins;
+static pthread_mutex_t bigpin_mu = PTHREAD_MUTEX_INITIALIZER;
+enum { TOUCH = 1 << 24 };
+static void touch(void *u, int64_t k)
+{
+    const bigpin *b = u;
+    for (size_t i = (size_t)k * TOUCH, e = i + TOUCH < b->n ? i + TOUCH : b->n; i < e; i += 4096) ((volatile char *)b->p)[i] = 0;
+}
 float *gpipe_host(size_t floats)
 {
     void *p = nullptr;
-    return cudaMallocHost(&p, sizeof(float) * floats) == cudaSuccess ? (float *)p : nullptr;
+    const size_t n = sizeof(float) * floats;
+    bigpin *b = n < (size_t)1 << 30 ? nullptr : malloc(sizeof *b);
+    if (b) {
+        *b = (bigpin){.p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), .n = n};
+        if (b->p != MAP_FAILED) {
+            par_for((int64_t)((n + TOUCH - 1) / TOUCH), touch, b);
+            if (cudaHostRegister(b->p, n, cudaHostRegisterDefault) == cudaSuccess) {
+                pthread_mutex_lock(&bigpin_mu), b->next = bigpins, bigpins = b, pthread_mutex_unlock(&bigpin_mu);
+                return b->p;
+            }
+            munmap(b->p, n);
+        }
+        free(b);
+    }
+    return cudaMallocHost(&p, n) == cudaSuccess ? (float *)p : nullptr;
 }
-void gpipe_host_free(float *p) { cudaFreeHost(p); }
+void gpipe_host_free(float *p)
+{
+    pthread_mutex_lock(&bigpin_mu);
+    bigpin **b = &bigpins;
+    while (*b && (*b)->p != p) b = &(*b)->next;
+    bigpin *f = p ? *b : nullptr;
+    if (f) *b = f->next;
+    pthread_mutex_unlock(&bigpin_mu);
+    if (!f) { cudaFreeHost(p); return; }
+    cudaHostUnregister(f->p), munmap(f->p, f->n), free(f);
+}
 
 void gpipe_free(gpipe *g)
 {
@@ -1381,3 +1417,33 @@ static int test_gpipe(void)
     return bad;
 }
 RECON_TEST(gpipe);
+
+/* a block large enough to be touched here and registered: what goes to the device from anywhere in it, and what comes back into it, is what was sent */
+int test_hostpin(void)
+{
+    const size_t F = ((size_t)11 << 26) / 4 + 1000, M = (size_t)16 << 20;   /* 704 MB is allocated by the runtime, 1.4 GB is registered */
+    int bad = 0;
+    for (int big = 0; big < 2; big++) {
+        const size_t n = big ? 2 * F : F;
+        uint32_t *h = (uint32_t *)gpipe_host(n), *o = (uint32_t *)xmalloc(4 * M);
+        void *d = nullptr;
+        if (!h || cudaMalloc(&d, 4 * M) != cudaSuccess) { gpipe_host_free((float *)h), free(o); return 1; }
+        for (size_t i = 0; i < n; i++) h[i] = (uint32_t)(i * 2654435761u ^ i >> 9);
+        size_t off = 0;
+        for (int k = 0; k < 12; k++) {   /* the first and the last words, and places that lie on no page's border between them */
+            const size_t a = k == 11 ? n - M : (n - M) / 11 * (size_t)k + (size_t)k * 37;
+            bad |= cudaMemcpy(d, h + a, 4 * M, cudaMemcpyHostToDevice) != cudaSuccess || cudaMemcpy(o, d, 4 * M, cudaMemcpyDeviceToHost) != cudaSuccess;
+            for (size_t i = 0; i < M; i++) off += o[i] != (uint32_t)((a + i) * 2654435761u ^ (a + i) >> 9);
+            for (size_t i = 0; i < M; i++) h[a + i] = 0;
+            bad |= cudaMemcpy(h + a, d, 4 * M, cudaMemcpyDeviceToHost) != cudaSuccess;
+        }
+        for (size_t i = 0; i < n; i++) off += h[i] != (uint32_t)(i * 2654435761u ^ i >> 9);
+        const int reg = bigpins != nullptr;
+        gpipe_host_free((float *)h);
+        printf("hostpin: %zu MB, %s: %zu words wrong\n", 4 * n >> 20, reg ? "registered" : "from the runtime", off);
+        bad |= off > 0 || reg != big || bigpins;
+        cudaFree(d), free(o);
+    }
+    return bad;
+}
+RECON_TEST(hostpin);

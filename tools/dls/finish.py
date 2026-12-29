@@ -6,7 +6,7 @@ import numpy as np
 H = os.path.dirname(os.path.abspath(__file__)); R = os.environ.get("RECON_BIN", H + "/../../build/recon")
 def run(*a, **e): s = subprocess.run([str(x) for x in a], check=True, env={**os.environ, **e}, stdout=subprocess.PIPE, text=True).stdout; print(s, end="", flush=True); return s
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("work"); p.add_argument("out"); p.add_argument("--scroll", required=True); p.add_argument("--url", required=True); p.add_argument("--commit", default=""); p.add_argument("--db", default="125"); p.add_argument("--lo", type=float, default=-.15); p.add_argument("--hi", type=float, default=.45); p.add_argument("--rings", default="", help="what was found when looking for rings in the finished volume; without it the README says nothing of them"); p.add_argument("--note", nargs="*", default=[]); a = p.parse_args()
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("work"); p.add_argument("out"); p.add_argument("--scroll", required=True); p.add_argument("--url", required=True); p.add_argument("--commit", default=""); p.add_argument("--gap", type=int, default=0, help="voxels cut off before the case, where mask.py had a --gap"); p.add_argument("--db", default="125"); p.add_argument("--lo", type=float, default=-.15); p.add_argument("--hi", type=float, default=.45); p.add_argument("--rings", default="", help="what was found when looking for rings in the finished volume; without it the README says nothing of them"); p.add_argument("--note", nargs="*", default=[]); a = p.parse_args()
     W = a.work; S = json.load(open(W + "/state.json")); J = json.load(open(W + "/scan.json")); um = float(J["pixel size (um)"]); kev = J["energy (keV)"]; t = time.gmtime(); nz = S["nz"]; X0, NX, Y0, NY = S["box"]; ks = sorted(S["h"], key=int); hs = [S["h"][k] for k in ks]
     if S["joined"] != nz: raise SystemExit("the volume is not whole yet")
     name = f"{time.strftime('%Y%m%d%H%M%S', t)}-{um:.3f}um-{kev}keV-dls-i12-recon-pag{a.db}-masked.zarr"; o = f"{a.out}/{name}"; os.makedirs(a.out, exist_ok=True)
@@ -41,7 +41,7 @@ https://github.com/SuperOptimizer/recon{', commit ' + a.commit if a.commit else 
 4. Phase: Paganin's filter, delta/beta {a.db}, no unsharp mask. 60, 125, 250 and 500 were compared on PHerc0842: 125 keeps the sheets apart, 250 and more blur them.
 5. Filtered backprojection along the diverging rays.
 6. The heights laid on one grid: shift, turn and place along z measured by 3-D correlation in the slices that both have; left over at most {d(0):.2f}, {d(1):.2f}, {d(2):.2f} voxels in x, y, z (robust standard deviation over patches). Where two heights have a slice they are blended, each by its distance to its own end; 57 slices of each height that a spot on the detector disturbs are taken from the height beside it.
-7. Mask: the scroll is kept with at most 24 voxels of air round it. The printed case and the film between case and scroll are 0, nothing nearer than 12 voxels to the case is kept. Case and film are told from papyrus by their evenness. Kept voxels are at least 1 (before volcomp).
+7. Mask: the scroll is kept with at most 24 voxels of air round it. The printed case and the film between case and scroll are 0{f', nothing nearer than {a.gap} voxels to the case is kept' if a.gap else '; where the scroll leans on the case it is kept up to it'}. Case and film are told from papyrus by their evenness. Kept voxels are at least 1 (before volcomp).
 
 Levels: 0 is {a.lo} and 255 is {a.hi} 1/cm.
 
@@ -51,7 +51,7 @@ z runs against the detector's rows, y down, x to the right: the same handedness 
 
 ## What to know before using it
 
-- The outermost layer: where the scroll leans on its case, up to 12 voxels ({12 * um:.0f} um) of papyrus are cut off with the wall. That is {', '.join(m[0] if m else '-' for m in M)} % of the scroll's edge in the heights from first to last (at most {max(float(m[1]) for m in M if m):.0f} % in one slice). Treat the outer 24 voxels as uncertain there.
+- The outermost layer: where the scroll leans on its case, {f'up to {a.gap} voxels ({a.gap * um:.0f} um) of papyrus are cut off with the wall' if a.gap else 'some of the plastic wall may have stayed with it: rather that than papyrus cut away'}. That is {', '.join(m[0] if m else '-' for m in M)} % of the scroll's edge in the heights from first to last (at most {max(float(m[1]) for m in M if m):.0f} % in one slice). Treat the outer 24 voxels as uncertain there.
 - Film: short strands that lie close against the scroll are still there in places, as a thin even line at the edge. Single thin pieces of papyrus that stand free may have gone with the film.
 {"- Rings: " + a.rings + chr(10) if a.rings else ""}- volcomp is lossy. Inside the mask levels 0 to 5 differ from the uncompressed voxels by {', '.join(f'{e:.1f}' for e in err)} grey levels (rms, all voxels). Next to the mask's edge, voxels that should be 0 can be a few levels above it.
 - The voxel's size is the scan's nominal {um} um. The height stage gives {s} slices a millimetre ({1000 / np.mean(step) if step else um:.3f} um), the lateral stage about 7.88 um: the size is known to about 0.4 %.

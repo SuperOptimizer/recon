@@ -4,7 +4,7 @@ them. Case and scroll are told apart by how even they are: within 30 voxels the 
 it is (PHerc1542 is as bright as its case and touches it). The case's level and noise are taken at the box's sides, where its flanges run out, for each
 slice, as the noise grows towards a height's ends. What is even, about as bright as the case and more than a crumb is the case; the rest of the solid parts is the scroll;
 every other voxel goes to the nearer one. Kept: the scroll and MARGIN
-pixels of air round it, but nothing within GAP pixels of the case, and not the film where it stands free. Loose pieces of papyrus stay. Writes also
+pixels of air round it, up to the case (--gap: nothing within so many pixels of it), and not the film where it stands free. Loose pieces of papyrus stay. Writes also
 OUT.u8.png: the edge on some slices. Prints what is doubtful: how much of the scroll's edge lies against the case; DOUBT, when
 that is so much that papyrus was taken for the case."""
 import os, sys
@@ -22,7 +22,7 @@ def mean2(v, w): return cv2.blur(np.asarray(v, np.float32), (w, w), borderType=c
 def parts(m): k, L, s, _ = cv2.connectedComponentsWithStats(u8(m), connectivity=8, ltype=cv2.CV_32S); return L, k - 1, s[1:, 4], np.maximum(s[1:, 2], s[1:, 3])   # labels, how many, their pixels, their longer sides
 def fill(m): L = cv2.connectedComponents(u8(np.pad(~m, 1, constant_values=True)), connectivity=4)[1]; return L[1:-1, 1:-1] != L[0, 0]   # holes filled
 DBG = int(os.environ.get("MASK_DEBUG", 0))   # one slice's parts to OUT.dbg.npz
-ROUGH = 30; MARGIN, GAP, WALL = 6, 3, 26   # pixels of 4 voxels; WALL: less than the case is thick anywhere (0.9 mm = 28), so nothing so near the outside is scroll
+ROUGH = 30; MARGIN, LEAN, WALL = 6, 4, 26   # LEAN: so near the case the scroll leans on it; pixels of 4 voxels; WALL: less than the case is thick anywhere (0.9 mm = 28), so nothing so near the outside is scroll
 DISK = (np.hypot(*np.mgrid[-6:7, -6:7]) <= 6).astype(np.uint8)
 def otsu(a):
     h, e = np.histogram(a, 256); c = (e[:-1] + e[1:]) / 2; w = np.cumsum(h); m = np.cumsum(h * c); v = (m[-1] * w / w[-1] - m) ** 2 / np.maximum(w * (w[-1] - w), 1); return c[np.argmax(v)]
@@ -36,7 +36,7 @@ def each(f, n):   # f(0 .. n - 1) in processes: much of it is python's own time,
 def call(z): F_(z)
 def main():
     T0 = time.time(); tick = lambda *w: print(f"  {time.time() - T0:.0f} s", *w, flush=True)
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument("src"); [a.add_argument(k, type=int) for k in ("nz", "ny", "nx")]; a.add_argument("out"); a.add_argument("--t", type=float, default=0); a.add_argument("--erode", type=int, default=4); a.add_argument("--even", type=float, default=6.5); a.add_argument("--shots", type=int, default=3); a = a.parse_args()
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument("src"); [a.add_argument(k, type=int) for k in ("nz", "ny", "nx")]; a.add_argument("out"); a.add_argument("--t", type=float, default=0); a.add_argument("--erode", type=int, default=4); a.add_argument("--even", type=float, default=6.5); a.add_argument("--gap", type=int, default=0); a.add_argument("--shots", type=int, default=3); a = a.parse_args()
     B = np.memmap(a.src, np.float32, "r", shape=(a.nz, a.ny, a.nx)); t = a.t or otsu(np.asarray(B[::8, ::3, ::3]).ravel()); ex = cf.ThreadPoolExecutor(cores())
     mat = shared(B.shape, bool); fr = shared(B.shape, np.float32)
     def f(z): m = cv2.GaussianBlur(np.asarray(B[z]), (7, 7), .8, borderType=cv2.BORDER_REFLECT) > t; mat[z] = m; fr[z] = mean2(m, 9)
@@ -96,7 +96,7 @@ def main():
         ev = even[max(z - 8, 0):z + 9][(np.s_[:],) + C].any(0) & m; ev |= close(np.pad(ev, 8), 1, DISK)[8:-8, 8:-8]; L, k, _, long = parts(ev); ev = np.isin(L, 1 + np.flatnonzero(long >= 12)) & (edt(np.pad(within, 1))[1:-1, 1:-1] <= 40)
         film |= dilate(ev, 3)   # its strands beside the scroll too, wherever they are even there or within 32 slices; deeper than 160 voxels nothing is touched
         scr = m & ~wall & ~film & (to(within) <= 20); scr = fill(close(scr, 3) | scr) & ~wall & ~film; ds = to(scr); dw = to(wall)
-        kp = fill((ds <= MARGIN) & (dw > GAP) & ~dilate(film)); keep[z][C] = kp; thick[z][C] = np.where(scr, np.minimum(edt(scr), 255), 0); e = scr & ~erode(scr); e2 = e & (dw <= GAP + 1); touch[z][C] = e + e2.astype(np.uint8); DBG and z == DBG and np.savez_compressed(a.out + ".dbg.npz", B=np.asarray(B[z][C]).astype(np.uint8), wall=wall, film=film, within=within, scr=scr, kp=kp, near=near, ev=ev, body=u(body), case=u(case), out=u(out), C=[C[0].start, C[1].start]); st[z] = kp.sum(), e.sum(), e2.sum(), 0
+        kp = fill((ds <= MARGIN) & (dw > a.gap) & ~dilate(film)); keep[z][C] = kp; thick[z][C] = np.where(scr, np.minimum(edt(scr), 255), 0); e = scr & ~erode(scr); e2 = e & (dw <= LEAN); touch[z][C] = e + e2.astype(np.uint8); DBG and z == DBG and np.savez_compressed(a.out + ".dbg.npz", B=np.asarray(B[z][C]).astype(np.uint8), wall=wall, film=film, within=within, scr=scr, kp=kp, near=near, ev=ev, body=u(body), case=u(case), out=u(out), C=[C[0].start, C[1].start]); st[z] = kp.sum(), e.sum(), e2.sum(), 0
     each(lambda k: f(2 * k), (a.nz + 1) // 2); tick("the edge on every 2nd slice")
     for v in (keep, thick, touch): v[1::2] = v[:-1:2] if a.nz % 2 else v[::2]
     # a slice alone may err: the majority of five; and slivers of film and wall go: pieces nowhere 12 pixels thick, or under 4000 (told at every 2nd pixel)
@@ -111,7 +111,7 @@ def main():
     def f(z): keep[z] &= np.repeat(np.repeat(good[z // 2], 2, 0), 2, 1)[:a.ny, :a.nx]
     each(f, a.nz); tick("whole pieces")
     print(f"{k} pieces, {int(drop[1:].sum())} dropped ({vol[drop].sum()} pixels), loose pieces kept {max(k - int(drop[1:].sum()) - 1, 0)}: {np.sort(vol[~drop])[::-1][1:9]} pixels"); keep.tofile(a.out)
-    print(f"kept {100 * keep.mean():.2f} % of the box; of the scroll's edge {100 * st[:, 2].sum() / max(st[:, 1].sum(), 1):.2f} % lies against the case (within {4 * (GAP + 1)} voxels); by slice at most {100 * (st[:, 2] / np.maximum(st[:, 1], 1)).max():.1f} %; kept per slice {st[::2, 0].min():.0f} .. {st[::2, 0].max():.0f}")
+    print(f"kept {100 * keep.mean():.2f} % of the box; of the scroll's edge {100 * st[:, 2].sum() / max(st[:, 1].sum(), 1):.2f} % lies against the case (within {4 * LEAN} voxels); by slice at most {100 * (st[:, 2] / np.maximum(st[:, 1], 1)).max():.1f} %; kept per slice {st[::2, 0].min():.0f} .. {st[::2, 0].max():.0f}")
     cut = shared(((a.nz + 7) // 8, 6), float)
     def f(k):   # what bright ground is not kept, on every 8th slice: a jump from one height to the next is a fault
         z = 8 * k; m = mat[z][C]; kp = keep[z][C] > 0; c = up(case, z); g = m & ~kp & ~c; e = g & dilate(even[max(z - 8, 0):z + 9][(np.s_[:],) + C].any(0), 4); g &= ~e; n = g & (edt(~c) <= 8) if c.any() else g & False; g &= ~n

@@ -69,6 +69,9 @@ def mask(i):
         try: os.remove(f"{W}/h/{i}/{z}/{y}/{x}")
         except FileNotFoundError: pass
     open(f"{W}/h/{i}.masked", "w").close()
+def probe(i):   # the middle 512 slices of one height with their mask, to look at before the whole scroll is paid for; what was measured on its frames stays
+    fetch(i); m = f"{W}/h/probe"; vol(i, "probe", A0 + (NS - 512) // 2, 512, dict(dx=0., dy=0., turn=0., off=0.)); shutil.rmtree(f"{W}/raw/{i}"); run("probezbin", R, "zbin", "--zarr", m, "--out", m + ".f32")
+    say("  " + run(f"probe{i}", sys.executable, "-I", H + "/mask.py", m + ".f32", 128, NY // 4, NX // 4, m + ".mask").strip().replace("\n", "\n   ")); os.replace(m + ".mask.png", f"{W}/probe{i}.png"); shutil.rmtree(m); [os.remove(m + e) for e in (".f32", ".mask")]; say(f"probe of height {i}: {(time.time() - T0) / 60:.1f} min")
 def after(i):   # the mask, and the layers that are whole: beside the next height
     h = S["h"][str(i)]
     if not os.path.exists(f"{W}/h/{i}.masked"): mask(i)
@@ -77,14 +80,16 @@ def after(i):   # the mask, and the layers that are whole: beside the next heigh
         if os.path.exists(f"{W}/h/{k}") and S["h"][str(k)]["first"] + NS <= S["joined"]: shutil.rmtree(f"{W}/h/{k}"); [os.remove(f"{W}/h/{k}.{e}") for e in ("mask", "masked")]
     S["done"].append(i); save(); say(f"height {i} done, {(time.time() - T0) / 60:.1f} min, free {shutil.disk_usage(W).free / 1e9:.0f} GB")
 def main():
-    global a, W, S, n, X0, NX, Y0, NY; a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); [a.add_argument(k) for k in ("url", "json", "work")]; a.add_argument("--box", required=True); a.add_argument("--axis", type=float, default=0); a.add_argument("--weak", default="1388:1444"); a.add_argument("--rows", type=int, default=0); a.add_argument("--start", type=int, default=0); a.add_argument("--upto", type=int, default=999); a.add_argument("--conns", type=int, default=64); a.add_argument("--window", default="8"); a.add_argument("--db", default="125"); a.add_argument("--lo", default="-0.15"); a.add_argument("--hi", default="0.45"); a.add_argument("--q", default="2"); a.add_argument("--mm", type=float, default=126.495, help="slices a mm of the height stage, a first guess"); a.add_argument("--keep-raw", action="store_true"); a = a.parse_args()
+    global a, W, S, n, X0, NX, Y0, NY; a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); [a.add_argument(k) for k in ("url", "json", "work")]; a.add_argument("--box", required=True); a.add_argument("--axis", type=float, default=0); a.add_argument("--weak", default="1388:1444"); a.add_argument("--rows", type=int, default=0); a.add_argument("--start", type=int, default=0); a.add_argument("--probe", type=int, default=-1); a.add_argument("--upto", type=int, default=999); a.add_argument("--conns", type=int, default=64); a.add_argument("--window", default="8"); a.add_argument("--db", default="125"); a.add_argument("--lo", default="-0.15"); a.add_argument("--hi", default="0.45"); a.add_argument("--q", default="2"); a.add_argument("--mm", type=float, default=126.495, help="slices a mm of the height stage, a first guess"); a.add_argument("--keep-raw", action="store_true"); a = a.parse_args()
     W = os.path.abspath(a.work); X0, NX, Y0, NY = map(int, a.box.split(",")); [os.makedirs(f"{W}/{d}", exist_ok=True) for d in ("raw", "cal", "h", "log", "vol")]; sys.path.insert(0, H); import fetch as F
     if NX % 128 or NY % 128: raise SystemExit("--box: sizes that are multiples of 128")
     J = json.loads(F.plain(f"{a.url.rstrip('/')}/{a.json}")); json.dump(J, open(W + "/scan.json", "w"), indent=1); n = min(a.rows or J["shape"][0], a.upto); S = json.load(open(W + "/state.json")) if os.path.exists(W + "/state.json") else dict(box=[X0, NX, Y0, NY], h={}, made=[], done=[], joined=0)
     w = J["shape"][1]; os.makedirs(W + "/nxs", exist_ok=True)
     for i in range(n):
         if not os.path.exists(f"{W}/nxs/{i}.nxs"): b = F.plain(f"{a.url.rstrip('/')}/{J['files'][i * w][:-4]}.nxs"); open(f"{W}/nxs/{i}.nxs", "wb").write(b)
+    [shutil.rmtree(f"{W}/raw/{i}") for i in S["made"] if not a.keep_raw and os.path.exists(f"{W}/raw/{i}")]   # half deleted when a run was stopped: it would hold up the fetching
     say("height stage, mm:", " ".join(f"{stage(i):.3f}" for i in range(n)))
+    if a.probe >= 0: return probe(a.probe)
     if S["box"] != [X0, NX, Y0, NY]: raise SystemExit("--box: another one than the run that broke had")
     say(f"{n} heights of {J['shape'][1]} positions"); ex = cf.ThreadPoolExecutor(1); ea = cf.ThreadPoolExecutor(1); q = {i: ex.submit(fetch, i) for i in range(a.start, n) if i not in S["made"]}; e = []
     for i in range(a.start, n):

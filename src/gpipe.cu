@@ -4,6 +4,7 @@
 #include "gfft.h"
 #include "hbp.h"
 #include "recon.h"
+#include "gmem.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
 #include <time.h>
@@ -644,15 +645,15 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
     g->slot = (size_t)maxin * G->Wo;
     const size_t nxy = (size_t)nymax * g->nx, nw = (size_t)maxin * g->Ws, vox = mode == 5 ? 1 : (size_t)R->nz * R->ny * R->nx;
     int bad = !g->px || !g->pf || (G->W != g->Ws && fprintf(stderr, "gpipe: filter width %d is not the stitched width %d\n", G->W, g->Ws));
-    bad = bad || ck(cudaMalloc((void **)&g->inb[0], sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->inb[1], sizeof(float) * 2 * nw), "input") || ck(cudaMalloc((void **)&g->d_x, sizeof(float2) * nxy), "Paganin") ||
-          ck(cudaMalloc((void **)&g->d_w, sizeof(float2) * (nxy > (size_t)maxin * N ? nxy : (size_t)maxin * N)), "FFT scratch") ||
-          ck(cudaMalloc((void **)&g->d_p, sizeof(float2) * nw), "phase") || ck(cudaMalloc((void **)&g->d_t, sizeof(float2) * nw), "unsharp") ||
-          ck(cudaMalloc((void **)&g->d_ph, sizeof(float2) * nw), "-log rows") || ck(cudaMalloc((void **)&g->d_z, sizeof(float2) * (size_t)maxin * N), "filter") ||
-          ck(cudaMalloc((void **)&g->d_q, sizeof(float) * g->slot * cap), "filtered bands") ||
-          ck(cudaMalloc((void **)&g->d_par, sizeof(float4) * (size_t)cap * R->nz), "slice weights") ||
-          ck(cudaMalloc((void **)&g->d_ang, sizeof(float) * 4 * cap), "angles") || ck(cudaMalloc((void **)&g->d_vol, sizeof(float) * vox), "box") ||
-          ck(cudaMemset(g->d_vol, 0, sizeof(float) * vox), "zero box") || ck(cudaMalloc((void **)&g->d_ukern, sizeof(float) * (2 * g->ur + 1)), "kernel") ||
-          ck(cudaMalloc((void **)&g->d_wh, sizeof(float) * G->W), "weights") || ck(cudaMalloc((void **)&g->d_hf, sizeof(float) * N), "ramp");
+    bad = bad || ck(gpu_malloc((void **)&g->inb[0], sizeof(float) * 2 * nw), "input") || ck(gpu_malloc((void **)&g->inb[1], sizeof(float) * 2 * nw), "input") || ck(gpu_malloc((void **)&g->d_x, sizeof(float2) * nxy), "Paganin") ||
+          ck(gpu_malloc((void **)&g->d_w, sizeof(float2) * (nxy > (size_t)maxin * N ? nxy : (size_t)maxin * N)), "FFT scratch") ||
+          ck(gpu_malloc((void **)&g->d_p, sizeof(float2) * nw), "phase") || ck(gpu_malloc((void **)&g->d_t, sizeof(float2) * nw), "unsharp") ||
+          ck(gpu_malloc((void **)&g->d_ph, sizeof(float2) * nw), "-log rows") || ck(gpu_malloc((void **)&g->d_z, sizeof(float2) * (size_t)maxin * N), "filter") ||
+          ck(gpu_malloc((void **)&g->d_q, sizeof(float) * g->slot * cap), "filtered bands") ||
+          ck(gpu_malloc((void **)&g->d_par, sizeof(float4) * (size_t)cap * R->nz), "slice weights") ||
+          ck(gpu_malloc((void **)&g->d_ang, sizeof(float) * 4 * cap), "angles") || ck(gpu_malloc((void **)&g->d_vol, sizeof(float) * vox), "box") ||
+          ck(cudaMemset(g->d_vol, 0, sizeof(float) * vox), "zero box") || ck(gpu_malloc((void **)&g->d_ukern, sizeof(float) * (2 * g->ur + 1)), "kernel") ||
+          ck(gpu_malloc((void **)&g->d_wh, sizeof(float) * G->W), "weights") || ck(gpu_malloc((void **)&g->d_hf, sizeof(float) * N), "ramp");
     if (bad) return gpipe_free(g), nullptr;
     if (g->ur) cudaMemcpy(g->d_ukern, P->ukern, sizeof(float) * (2 * g->ur + 1), cudaMemcpyHostToDevice);
     cudaMemcpy(g->d_wh, G->wh, sizeof(float) * G->W, cudaMemcpyHostToDevice);
@@ -662,7 +663,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
           host_take((void **)&g->h_ang, sizeof(float) * 2 * 4 * cap, "pinned angles");
     if (G->rowtime != 0) {
         bad = bad || host_take((void **)&g->h_fe, sizeof(float) * 2 * cap, "pinned row times");
-        bad = bad || ck(cudaMalloc((void **)&g->d_fe, sizeof(float) * cap), "row times");
+        bad = bad || ck(gpu_malloc((void **)&g->d_fe, sizeof(float) * cap), "row times");
     }
     g->mode = mode;
     if (mode == 5) {
@@ -692,9 +693,9 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
         /* tile 64 (RECON_HBP_T=32: the more accurate tile), error 0.2 px, windows sampled twice per column. Tile 32 on the disc phantom
            (P 13000) gave the direct sum's error in flat regions and +4 % on rims at 6.7x its speed (2026-12-02); tile 64 is 14 % faster
            again at u8 rms error 0.94 against the direct sum instead of 0.89 (speed first; the quality pass revisits it) */
-        bad = ck(cudaMalloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
-              ck(cudaMalloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
-              ck(cudaMalloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(cudaMalloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
+        bad = ck(gpu_malloc((void **)&g->d_sino, sizeof(float) * ns), "sinograms") || ck(cudaMemset(g->d_sino, 0, sizeof(float) * ns), "zero sinograms") ||
+              ck(gpu_malloc((void **)&g->d_off, sizeof(int) * nbin), "offsets") ||
+              ck(gpu_malloc((void **)&g->d_tmp, sizeof(float) * (size_t)nbin * g->Wsn), "angular filter") || ck(gpu_malloc((void **)&g->d_fb, sizeof(int) * cap), "bins") ||
               (mode != 3 && !(g->hb = hbp_new(&hg, th, u0, hbtile, G->hbp_err > 0 ? G->hbp_err : 0.2, hbos)));
         if (mode == 3 && !bad) {   /* unit weights in place of the half-acquisition ones: rows go to the sinograms unfiltered */
             float *one = (float *)xmalloc(sizeof(float) * G->W);
@@ -1045,17 +1046,17 @@ int gpipe_prep_init(gpipe *g, const prep *P, const float *const *stripe, int nor
             if (P->off[g->order[j]] < P->off[g->order[i]]) { const int t = g->order[i]; g->order[i] = g->order[j], g->order[j] = t; }
     for (int i = 1; norm && i < np; i++)
         if (W - 20 - ((int)lrint(P->off[g->order[i]] - P->off[g->order[i - 1]]) + 20) < 32) return 1;
-    int bad = ck(cudaMalloc((void **)&g->rawb[0], sizeof(float) * 2 * np * g->maxin * W), "raw parts") ||
-              ck(cudaMalloc((void **)&g->rawb[1], sizeof(float) * 2 * np * g->maxin * W), "raw parts") ||
-              ck(cudaMalloc((void **)&g->d_sw, sizeof(float) * 2 * np * Ws), "stitch") || ck(cudaMalloc((void **)&g->d_si, sizeof(int) * np * Ws), "stitch");
+    int bad = ck(gpu_malloc((void **)&g->rawb[0], sizeof(float) * 2 * np * g->maxin * W), "raw parts") ||
+              ck(gpu_malloc((void **)&g->rawb[1], sizeof(float) * 2 * np * g->maxin * W), "raw parts") ||
+              ck(gpu_malloc((void **)&g->d_sw, sizeof(float) * 2 * np * Ws), "stitch") || ck(gpu_malloc((void **)&g->d_si, sizeof(int) * np * Ws), "stitch");
     const size_t hw = (size_t)H * W;
     for (int p = 0; p < np && !bad; p++) {
-        bad = ck(cudaMalloc((void **)&g->d_dark[p], sizeof(float) * hw), "dark") || ck(cudaMalloc((void **)&g->d_f0[p], sizeof(float) * hw), "flat");
+        bad = ck(gpu_malloc((void **)&g->d_dark[p], sizeof(float) * hw), "dark") || ck(gpu_malloc((void **)&g->d_f0[p], sizeof(float) * hw), "flat");
         bad = bad || cudaMemcpy(g->d_dark[p], P->dark[p], sizeof(float) * hw, cudaMemcpyHostToDevice) || cudaMemcpy(g->d_f0[p], P->flat0[p], sizeof(float) * hw, cudaMemcpyHostToDevice);
         if (!bad && P->flat1[p])
-            bad = ck(cudaMalloc((void **)&g->d_f1[p], sizeof(float) * hw), "flat") || cudaMemcpy(g->d_f1[p], P->flat1[p], sizeof(float) * hw, cudaMemcpyHostToDevice);
+            bad = ck(gpu_malloc((void **)&g->d_f1[p], sizeof(float) * hw), "flat") || cudaMemcpy(g->d_f1[p], P->flat1[p], sizeof(float) * hw, cudaMemcpyHostToDevice);
         if (!bad && stripe && stripe[p])
-            bad = ck(cudaMalloc((void **)&g->d_stripe[p], sizeof(float) * W), "stripes") || cudaMemcpy(g->d_stripe[p], stripe[p], sizeof(float) * W, cudaMemcpyHostToDevice);
+            bad = ck(gpu_malloc((void **)&g->d_stripe[p], sizeof(float) * W), "stripes") || cudaMemcpy(g->d_stripe[p], stripe[p], sizeof(float) * W, cudaMemcpyHostToDevice);
     }
     if (!bad) {   /* the stitch table, as prep_stitch: weight = distance to the part's own edge + 0.5, normalised over the parts */
         float *sw = (float *)xmalloc(sizeof(float) * 2 * np * Ws);
@@ -1082,7 +1083,7 @@ int gpipe_prep_init(gpipe *g, const prep *P, const float *const *stripe, int nor
         float co[20 * ACQ_MAXPART];
         for (int p = 0; p < np; p++)
             for (int i = 0; i < 10; i++) co[20 * p + i] = (float)P->wu[p][i], co[20 * p + 10 + i] = (float)P->wv[p][i];
-        bad = ck(cudaMalloc((void **)&g->d_warp, sizeof(float) * 20 * np), "warp") || cudaMemcpy(g->d_warp, co, sizeof(float) * 20 * np, cudaMemcpyHostToDevice);
+        bad = ck(gpu_malloc((void **)&g->d_warp, sizeof(float) * 20 * np), "warp") || cudaMemcpy(g->d_warp, co, sizeof(float) * 20 * np, cudaMemcpyHostToDevice);
     }
     if (bad) return -1;
     g->P = P, g->norm = norm, g->air0 = air0, g->air1 = air1, g->gprep = 1;
@@ -1094,7 +1095,7 @@ void gpipe_dest(gpipe *g, float *(*fn)(void *u, int k, int *r0, int *nr), void *
 int gpipe_qhalf(gpipe *g, int on)
 {
     g->qhalf = on;
-    return on && !g->d_qh && ck(cudaMalloc((void **)&g->d_qh, sizeof(unsigned short) * g->slot * g->cap), "half rows");
+    return on && !g->d_qh && ck(gpu_malloc((void **)&g->d_qh, sizeof(unsigned short) * g->slot * g->cap), "half rows");
 }
 
 int gpipe_drain(gpipe *g)
@@ -1176,7 +1177,7 @@ static int read_u8(gpipe *g, uint8_t *u8, float m, float l, float s)
     const fbp_roi *R = g->R;
     const size_t n = (size_t)R->ny * R->nx;
     unsigned *d = nullptr;
-    int bad = ck(cudaMalloc((void **)&d, n + 4), "bytes");
+    int bad = ck(gpu_malloc((void **)&d, n + 4), "bytes");
     for (int z = 0; z < R->nz && !bad; z++) {
         const dim3 gr = {(unsigned)((n + 3) / 4 + 255) / 256, 1, 1};
         u8_k<<<gr, 256, 0, g->cs>>>(g->d_vol + z * n, (unsigned)n, m, l, s, d);

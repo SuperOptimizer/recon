@@ -141,7 +141,8 @@ backprojects each slice in two levels (tiles of 32 px, angle groups bounded by a
   with end flats and 0.025 interpolated); PHerc0306B: interpolated (every state within 0.0003: its flats are static)
 - phase-retrieval defaults of `roi` / `vol` are the recipe's (delta/beta 125, no unsharp mask, `--vinterp 3`)
 - a shared GPU: `RECON_GPU_LOCK=FILE` holds an flock on FILE for each reconstructed box (slab), so other users of the card queue between
-  them; `RECON_GPU_YIELD=FILE` waits before each box while FILE is younger than 10 minutes
+  them; `RECON_GPU_YIELD=FILE` waits before each box while FILE is younger than 10 minutes;
+  `RECON_GPU_WAIT=SECONDS`: device memory that is refused is asked for again for that long (give it to one of the processes only)
 - run report: `roi` and `vol` end with every stage's time against its floor (disk read bandwidth measured on the projection cache,
   the device's DRAM and host-to-device bandwidths measured by copies, FP32 peak from SMs x clock; byte or FLOP models per kernel), the
   device's idle gaps between calls, the slowest stage and a suggestion, then the same as machine-readable lines,

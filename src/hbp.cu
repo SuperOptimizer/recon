@@ -2,6 +2,7 @@
 #include "fbp.h"
 #include "fft.h"
 #include "recon.h"
+#include "gmem.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 #include <math.h>
@@ -624,8 +625,8 @@ hbp *hbp_new(const hbp_geo *g, const double *th, const double *u0, int T, double
     }
     const size_t nd = per * h->chunk;
     h->ndec = nd;
-    if (cudaMalloc((void **)&h->d_cs, sizeof(float) * 4 * g->P) || cudaMalloc((void **)&h->d_gcs, sizeof(float) * 2 * h->PG) ||
-        cudaMalloc((void **)&h->d_dec, sizeof(float) * nd)) {
+    if (gpu_malloc((void **)&h->d_cs, sizeof(float) * 4 * g->P) || gpu_malloc((void **)&h->d_gcs, sizeof(float) * 2 * h->PG) ||
+        gpu_malloc((void **)&h->d_dec, sizeof(float) * nd)) {
         fprintf(stderr, "hbp: device memory (%zu MB of group rows)\n", nd * 4 >> 20);
         free(cs), free(gcs), hbp_free(h);
         return nullptr;

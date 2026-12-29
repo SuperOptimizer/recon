@@ -1,6 +1,7 @@
 #include "gfft.h"
 #include "fft.h"
 #include "recon.h"
+#include "gmem.h"
 #include <cuda_runtime_api.h>
 #include <math.h>
 #include <stdio.h>
@@ -57,9 +58,9 @@ gfft *gfft_new(int n)
     F->s0 = ev && *ev == '1' ? -1 : 0;
     int2 hs[GF_MAXST];
     for (int s = 0; s < F->ns; s++) hs[s] = make_int2(F->rad[s], (int)F->toff[s]);
-    if (cudaMalloc((void **)&F->stg, sizeof(int2) * GF_MAXST) != cudaSuccess) return free(h), free(F), nullptr;
+    if (gpu_malloc((void **)&F->stg, sizeof(int2) * GF_MAXST) != cudaSuccess) return free(h), free(F), nullptr;
     cudaMemcpy(F->stg, hs, sizeof(int2) * GF_MAXST, cudaMemcpyHostToDevice);
-    if (cudaMalloc((void **)&F->tw, sizeof(float2) * (size_t)(tot + 1)) != cudaSuccess) return free(h), free(F), nullptr;
+    if (gpu_malloc((void **)&F->tw, sizeof(float2) * (size_t)(tot + 1)) != cudaSuccess) return free(h), free(F), nullptr;
     cudaMemcpy(F->tw, h, sizeof(float2) * (size_t)(tot + 1), cudaMemcpyHostToDevice);
     free(h);
     return F;

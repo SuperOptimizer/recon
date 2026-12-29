@@ -142,6 +142,15 @@ def height(i, e):
         if os.path.exists(f"{W}/raw/{i}/eaten"): shutil.rmtree(f"{W}/h/{i}", True); shutil.rmtree(f"{W}/raw/{i}"); want(i); get(i); want(-1)
     [say("  " + l) for l in s.split("\n") if "quality" in l and "rings" in l or "clipped" in l]; open(f"{SHM}/{i}.whole", "w").close(); S["made"].append(i); save()
     if not a.keep_raw: shutil.rmtree(f"{W}/raw/{i}")
+def end_scrap(m, g):   # what a mask keeps outside the region, if it is there in the height's first or last 4 layers of 4 slices only and hangs together with nothing inside: the case's flange, cut off by the height's end (PHerc0803, height 10), where no layer above says what it is. It goes out of the mask: True
+    k = np.memmap(m, np.uint8, "r+", shape=(NS // 4, NY // 4, NX // 4)); G = np.kron(g, np.ones((32, 32), bool)); T = []
+    for z in range(NS // 4):
+        e = (k[z] > 0) & ~G; j = (k[z] > 0) & G
+        if not e.any(): continue
+        if 4 <= z < NS // 4 - 4 or (e[1:] & j[:-1]).any() or (e[:-1] & j[1:]).any() or (e[:, 1:] & j[:, :-1]).any() or (e[:, :-1] & j[:, 1:]).any(): return False
+        T.append(z)
+    for z in T: say(f"  slices {4 * z} .. {4 * z + 3}: {16 * int(((k[z] > 0) & ~G).sum())} pixels outside the region, at the height's end only, are taken out of the mask"); k[z] *= G
+    k.flush(); return True
 def mask(i):
     m, z = f"{W}/h/{i}.mask", f"{W}/keep/{i}.mask.z"
     if os.path.exists(z):   # drawn already
@@ -155,6 +164,7 @@ def mask(i):
         if os.path.exists(f"{W}/region/{i}.u8"):   # what the volume was written of: the mask is drawn from all of the box
             g = np.fromfile(f"{W}/region/{i}.u8", np.uint8).reshape(NY // 128, NX // 128) > 0; k = np.memmap(m, np.uint8, "r", shape=(NS // 4, NY // 4, NX // 4)); u = np.zeros_like(g)
             for z in range(NS // 4): u |= k[z].reshape(NY // 128, 32, NX // 128, 32).any((1, 3))
+            if (u & ~g).any() and end_scrap(m, g): u &= g
             if (u & ~g).any(): raise SystemExit(f"height {i}: the mask keeps something in {(u & ~g).sum()} columns of chunks that region/{i}.u8 left out: take that file away and make the height again")
         os.replace(m + ".png", f"{W}/mask{i}.png"); keep_mask(i); [os.path.exists(f"{SHM}/{i}.{e}") and os.remove(f"{SHM}/{i}.{e}") for e in ("whole", "f32")]
     open(f"{W}/h/{i}.masked", "w").close()
@@ -188,7 +198,10 @@ def main():
     if S["box"] != [X0, NX, Y0, NY]: raise SystemExit("--box: another one than the run that broke had")
     say(f"{len(L)} heights of {J['shape'][1]} positions"); ex = cf.ThreadPoolExecutor(1, initializer=aside); ea = cf.ThreadPoolExecutor(1, initializer=aside); ep = cf.ThreadPoolExecutor(1, initializer=aside); em = cf.ThreadPoolExecutor(1, initializer=aside); want(-1); T = [i for i in L if i not in S["made"]]; q = {i: ex.submit(fetch, i) for i in T}; p = {i: ep.submit(place, i) for i in T}; e = []
     for i in L:
-        if i not in S["made"]: want(i); p[i].result(); want(-1); [x.result() for x in e if x.done()]; height(i, e)
+        if i not in S["made"]:
+            want(i)
+            while not p[i].done(): cf.wait([p[i]], 2); [x.result() for x in e if x.done()]   # a mask that was refused stops the run now: the fetch may be waiting for the room its join would make
+            p[i].result(); want(-1); [x.result() for x in e if x.done()]; height(i, e)
         if i not in S["done"]: e.append(ea.submit(after, i, em.submit(lambda i=i: os.path.exists(f"{W}/h/{i}.masked") or mask(i))))
     [x.result() for x in e + LET]
     nz = S["h"][str(L[-1])]["first"] + NS; join(nz, nz, True); say("  " + run("letgo", sys.executable, "-I", H + "/letgo.py", W, "--whole").strip().replace("\n", "\n   ")); say(f"volume {nz} x {NY} x {NX}, {(time.time() - T0) / 60:.1f} min")

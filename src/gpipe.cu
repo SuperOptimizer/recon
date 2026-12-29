@@ -1318,6 +1318,8 @@ float *gpipe_sinograms(gpipe *g, int *nbin, int *W, const int **off)
 typedef struct bigpin { struct bigpin *next; void *p; size_t n; } bigpin;
 static bigpin *bigpins;
 static pthread_mutex_t bigpin_mu = PTHREAD_MUTEX_INITIALIZER;
+static int pin_big = 1;
+void gpipe_pin_big(int on) { pin_big = on; }
 enum { TOUCH = 1 << 24 };
 static void touch(void *u, int64_t k)
 {
@@ -1329,7 +1331,8 @@ float *gpipe_host(size_t floats)
     void *p = nullptr;
     const size_t n = sizeof(float) * floats;
     bigpin *b = n < (size_t)1 << 30 ? nullptr : malloc(sizeof *b);
-    if (b) {
+    if (b) {   /* (refused: the caller does without. The driver maps some 30 GB for all processes on a card together, measured on an RTX 4090 D: the runtime would only take what is left) */
+        if (!pin_big) { free(b); return nullptr; }
         *b = (bigpin){.p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), .n = n};
         if (b->p != MAP_FAILED) {
             par_for((int64_t)((n + TOUCH - 1) / TOUCH), touch, b);
@@ -1340,6 +1343,7 @@ float *gpipe_host(size_t floats)
             munmap(b->p, n);
         }
         free(b);
+        return nullptr;
     }
     return cudaMallocHost(&p, n) == cudaSuccess ? (float *)p : nullptr;
 }
@@ -1493,6 +1497,11 @@ int test_hostpin(void)
         bad |= off > 0 || reg != big || bigpins;
         cudaFree(d), free(o);
     }
+    gpipe_pin_big(0);
+    float *none = gpipe_host(2 * F), *small = gpipe_host(F / 8);
+    gpipe_pin_big(1);
+    bad |= none || !small;
+    gpipe_host_free(small);
     /* a block refused twice is given all the same; given back, it is handed out again to who asks for as much, not to who asks for more */
     void *a = nullptr, *b = nullptr, *c = nullptr;
     host_refuse = 2;

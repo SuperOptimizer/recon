@@ -543,6 +543,7 @@ static int cmd_vol(int argc, char **argv)
     if (rctx_complete(&X, &G, &zlo, &zhi)) return fprintf(stderr, "vol: no slice is reached by every angle\n"), 1;
     const double Z0 = opt_f(&o, "z0", zlo);
     const long nz = opt_i(&o, "nz", (long)(zhi - Z0) + 1);
+    gpipe_pin_big(nz > 256);   /* a trial of a few slabs beside a whole volume: together they would ask for more page-locked memory than the driver maps */
     const int n = (int)(2 * X.axis / dx), slab = (int)opt_i(&o, "slab", 16);
     /* a box of the slices instead of the whole slice: --x0 --y0 --nx --ny (pixels from the axis, y up) */
     const int bnx = (int)opt_i(&o, "nx", n), bny = (int)opt_i(&o, "ny", n);

@@ -52,6 +52,7 @@ int gpipe_read(gpipe *g, float *vol, uint8_t *u8, float m, float l, float s);
 void gpipe_free(gpipe *g);
 /* pinned host memory for the rows gpipe_frames uploads (nullptr: none) */
 float *gpipe_host(size_t floats);
+void gpipe_pin_big(int on);   /* 0: blocks of 1 GB and more are refused, for a run too short to be worth locking them */
 void gpipe_host_free(float *p);
 /* mode 3: the per-slice sinograms of unfiltered -log rows (device, nz x nbin x W; column j of a row is detector column j of the
    stitched detector, every frame of a bin weighted as in mode 1 so the weights of a bin sum to 2 pi / nbin); flushes first. off: device

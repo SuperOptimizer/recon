@@ -81,6 +81,52 @@ static int ck(cudaError_t e, const char *what)
     fprintf(stderr, "gpipe: %s: %s\n", what, cudaGetErrorString(e));
     return -1;
 }
+
+/* Page-locked blocks that every window of slices takes anew are kept when they are given back, and handed out again; and a block that the driver refuses is
+   asked for again for some 20 s: on a loaded host one of 238 MB was refused in a height's tenth window, after nine in which the same block had been given */
+typedef struct { void *p; size_t n; int used; } hblock;
+static hblock hblocks[64];
+static int nhblock;
+static pthread_mutex_t hblock_mu = PTHREAD_MUTEX_INITIALIZER;
+static int host_refuse;   /* (a test: so many answers of the driver count as refusals) */
+static void host_drop(void)   /* what nobody uses goes back to the driver; under the lock */
+{
+    for (int i = 0; i < nhblock;)
+        if (hblocks[i].used) i++;
+        else cudaFreeHost(hblocks[i].p), hblocks[i] = hblocks[--nhblock];
+}
+static int host_take(void **p, size_t n, const char *what)
+{
+    int bad = 1;
+    *p = nullptr;
+    pthread_mutex_lock(&hblock_mu);
+    for (int i = 0; i < nhblock && bad; i++)
+        if (!hblocks[i].used && hblocks[i].n >= n && hblocks[i].n <= n + n / 4) hblocks[i].used = 1, *p = hblocks[i].p, bad = 0;
+    for (int t = 0; t < 8 && bad; t++) {
+        if (t) {
+            const struct timespec w = {.tv_sec = t < 4 ? 0 : 5, .tv_nsec = t < 4 ? 300000000L : 0};
+            fprintf(stderr, "gpipe: %s: %zu bytes of page-locked memory refused, asked for again\n", what, n), host_drop();
+            pthread_mutex_unlock(&hblock_mu), nanosleep(&w, nullptr), pthread_mutex_lock(&hblock_mu);   /* (others may give theirs back) */
+        }
+        bad = host_refuse > 0 ? host_refuse-- : cudaMallocHost(p, n) != cudaSuccess;
+        if (!bad && nhblock < 64) hblocks[nhblock++] = (hblock){.p = *p, .n = n, .used = 1};
+    }
+    pthread_mutex_unlock(&hblock_mu);
+    if (bad) *p = nullptr, fprintf(stderr, "gpipe: %s: out of page-locked memory\n", what);
+    return bad;
+}
+static void host_give(void *p)   /* (nothing is copying to it or from it any more) */
+{
+    if (!p) return;
+    pthread_mutex_lock(&hblock_mu);
+    size_t idle = 0;
+    int at = -1;
+    for (int i = 0; i < nhblock; i++) at = hblocks[i].p == p ? i : at, idle += hblocks[i].used ? 0 : hblocks[i].n;
+    if (at < 0) cudaFreeHost(p);
+    else if (idle + hblocks[at].n > (size_t)3 << 30) cudaFreeHost(p), hblocks[at] = hblocks[--nhblock];
+    else hblocks[at].used = 0;
+    pthread_mutex_unlock(&hblock_mu);
+}
 static unsigned nb(long n) { return (unsigned)((n + 255) / 256); }
 
 /* complex ny x nx from two real nin x Ws arrays, edge padded: (ty, tx) the offset of the data */
@@ -612,15 +658,15 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
     cudaMemcpy(g->d_wh, G->wh, sizeof(float) * G->W, cudaMemcpyHostToDevice);
     cudaMemcpy(g->d_hf, G->hf, sizeof(float) * N, cudaMemcpyHostToDevice);
     g->d_in = g->inb[0], g->d_rin = g->inb[1];
-    bad = bad || ck(cudaMallocHost((void **)&g->h_par, sizeof(float4) * 2 * (size_t)cap * R->nz), "pinned weights") ||
-          ck(cudaMallocHost((void **)&g->h_ang, sizeof(float) * 2 * 4 * cap), "pinned angles");
+    bad = bad || host_take((void **)&g->h_par, sizeof(float4) * 2 * (size_t)cap * R->nz, "pinned weights") ||
+          host_take((void **)&g->h_ang, sizeof(float) * 2 * 4 * cap, "pinned angles");
     if (G->rowtime != 0) {
-        bad = bad || ck(cudaMallocHost((void **)&g->h_fe, sizeof(float) * 2 * cap), "pinned row times");
+        bad = bad || host_take((void **)&g->h_fe, sizeof(float) * 2 * cap, "pinned row times");
         bad = bad || ck(cudaMalloc((void **)&g->d_fe, sizeof(float) * cap), "row times");
     }
     g->mode = mode;
     if (mode == 5) {
-        for (int r = 0; r < GP_RING && !bad; r++) bad = ck(cudaMallocHost((void **)&g->h_stage[r], sizeof(float) * 2 * g->slot), "pinned filtered rows");
+        for (int r = 0; r < GP_RING && !bad; r++) bad = host_take((void **)&g->h_stage[r], sizeof(float) * 2 * g->slot, "pinned filtered rows");
         if (cap < 2 * GP_RING) fprintf(stderr, "gpipe: mode 5 needs a batch of at least %d\n", 2 * GP_RING), bad = 1;
         if (bad) return gpipe_free(g), nullptr;
     } else if (mode) {
@@ -657,7 +703,7 @@ gpipe *gpipe_new(const prep *P, const fbp_geo *G, const fbp_roi *R, const float 
             free(one);
         }
         if (!bad) cudaMemcpy(g->d_off, off, sizeof(int) * nbin, cudaMemcpyHostToDevice);
-        if (!bad && ck(cudaMallocHost((void **)&g->h_fb, sizeof(int) * 2 * cap), "pinned bins")) bad = 1;
+        if (!bad && host_take((void **)&g->h_fb, sizeof(int) * 2 * cap, "pinned bins")) bad = 1;
         if (!bad) printf("gpipe: %d slices of %d x %d sinogram rows (%.2f GB), %s backprojection%s\n", R->nz, nbin, g->Wsn, ns * 4e-9,
                          mode == 2 ? "two-level" : "direct", mode == 2 ? "" : " from the sinograms");
         if (mode == 2 && !bad) printf("gpipe: two-level: tiles %d, groups of %d angles%s\n", hbtile, hbp_groups(g->hb), getenv("RECON_HBP_ONE") ? "" : ", slices in pairs");
@@ -1067,8 +1113,8 @@ int gpipe_feed(gpipe *g, const float *rows, int r0, int nr, int k, int pinned)
     const double t0 = now_s();
     int bad = 0;
     if (!g->h_qs[0] && !pinned)
-        bad = ck(cudaMallocHost((void **)&g->h_qs[0], sizeof(float) * g->slot * g->cap), "pinned rows") ||
-              ck(cudaMallocHost((void **)&g->h_qs[1], sizeof(float) * g->slot * g->cap), "pinned rows");
+        bad = host_take((void **)&g->h_qs[0], sizeof(float) * g->slot * g->cap, "pinned rows") ||
+              host_take((void **)&g->h_qs[1], sizeof(float) * g->slot * g->cap, "pinned rows");
     if (!bad) {
         if (g->n + 1 > g->cap) flush(g);   /* (the other set's copies are done: flush waits for them) */
         const size_t n = (size_t)nr * g->G->Wo;
@@ -1319,11 +1365,14 @@ void gpipe_free(gpipe *g)
     float2 *c[] = {g->d_x, g->d_w, g->d_p, g->d_t, g->d_ph, g->d_z};
     for (size_t i = 0; i < sizeof c / sizeof *c; i++) cudaFree(c[i]);
     cudaFree(g->d_par), cudaFree(g->d_sino), cudaFree(g->d_tmp), cudaFree(g->d_tmp2), cudaFree(g->d_taps), cudaFree(g->d_off), cudaFree(g->d_fb), hbp_free(g->hb);
-    cudaFreeHost(g->h_fb), cudaFreeHost(g->h_par), cudaFreeHost(g->h_ang), cudaFreeHost(g->h_fe);
-    for (int r = 0; r < GP_RING; r++) cudaFreeHost(g->h_stage[r]);
+    cudaStreamSynchronize(0);   /* the page-locked blocks live on: nothing may still be copying */
+    if (g->sup) cudaStreamSynchronize(g->sup);
+    if (g->cs) cudaStreamSynchronize(g->cs);
+    host_give(g->h_fb), host_give(g->h_par), host_give(g->h_ang), host_give(g->h_fe);
+    for (int r = 0; r < GP_RING; r++) host_give(g->h_stage[r]);
     for (int p = 0; p < ACQ_MAXPART; p++) cudaFree(g->d_dark[p]), cudaFree(g->d_f0[p]), cudaFree(g->d_f1[p]), cudaFree(g->d_stripe[p]);
     cudaFree(g->rawb[0]), cudaFree(g->rawb[1]), cudaFree(g->d_sw), cudaFree(g->d_si), cudaFree(g->d_warp);
-    cudaFreeHost(g->h_qs[0]), cudaFreeHost(g->h_qs[1]), cudaFree(g->d_qh);
+    host_give(g->h_qs[0]), host_give(g->h_qs[1]), cudaFree(g->d_qh);
     for (int r = 0; r < GP_RING; r++)
         for (int i = 0; i < 6; i++) cudaEventDestroy(g->ev[r][i]);
     for (int i = 0; i < 2; i++) cudaEventDestroy(g->evfree[i]), cudaEventDestroy(g->evh[i]);
@@ -1444,6 +1493,20 @@ int test_hostpin(void)
         bad |= off > 0 || reg != big || bigpins;
         cudaFree(d), free(o);
     }
-    return bad;
+    /* a block refused twice is given all the same; given back, it is handed out again to who asks for as much, not to who asks for more */
+    void *a = nullptr, *b = nullptr, *c = nullptr;
+    host_refuse = 2;
+    bad |= host_take(&a, 8 << 20, "test") || host_refuse || !a;
+    if (!bad) memset(a, 1, 8 << 20);
+    host_give(a);
+    bad |= host_take(&b, 7 << 20, "test") || b != a || host_take(&c, 8 << 20, "test") || c == a;
+    host_give(b), host_give(c);
+    bad |= host_take(&a, 9 << 20, "test") || a == b || a == c;
+    host_give(a);
+    pthread_mutex_lock(&hblock_mu), host_drop();
+    const int left = nhblock;
+    pthread_mutex_unlock(&hblock_mu);
+    printf("hostpin: %d blocks still handed out\n", left);
+    return bad || left;
 }
 RECON_TEST(hostpin);

@@ -129,9 +129,18 @@ def card(last):   # one volume at a time, whichever run it is of; WORK/last: the
     with open("/dev/shm/recon-card", "a") as f: fcntl.flock(f, fcntl.LOCK_EX); yield
 def height(i, e):
     room(f"the volume of height {i}", lambda: (RAW if a.keep_raw else 0) + 30e9)
-    h = S["h"][str(i)]; stop = threading.Event(); t = threading.Thread(target=eat, args=(i, stop)); a.keep_raw or t.start()
-    with card(i == L[-1]): s = vol(i, str(i), h["ga"], NS, h, "--bin4", f"{SHM}/{i}.f32")
-    stop.set(); a.keep_raw or t.join(); [say("  " + l) for l in s.split("\n") if "quality" in l and "rings" in l or "clipped" in l]; open(f"{SHM}/{i}.whole", "w").close(); S["made"].append(i); save()
+    h = S["h"][str(i)]
+    for again in (False, True):   # a volume that breaks off is made once more, of raw frames fetched once more: nobody may be looking, and the queue would go on to the next scroll
+        stop = threading.Event(); t = threading.Thread(target=eat, args=(i, stop)); a.keep_raw or t.start()
+        try:
+            with card(i == L[-1]): s = vol(i, str(i), h["ga"], NS, h, "--bin4", f"{SHM}/{i}.f32")
+            break
+        except SystemExit as x:
+            if again: raise
+            say(f"the volume of height {i} broke off and is made once more: {' '.join(str(x).split())[:300]}")
+        finally: stop.set(); a.keep_raw or t.join()
+        if os.path.exists(f"{W}/raw/{i}/eaten"): shutil.rmtree(f"{W}/h/{i}", True); shutil.rmtree(f"{W}/raw/{i}"); want(i); get(i); want(-1)
+    [say("  " + l) for l in s.split("\n") if "quality" in l and "rings" in l or "clipped" in l]; open(f"{SHM}/{i}.whole", "w").close(); S["made"].append(i); save()
     if not a.keep_raw: shutil.rmtree(f"{W}/raw/{i}")
 def mask(i):
     m, z = f"{W}/h/{i}.mask", f"{W}/keep/{i}.mask.z"

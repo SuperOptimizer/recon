@@ -292,8 +292,8 @@ box's side: then the box was too small, and what is outside is lost.
 What is measured stays: WORK/keep holds the place and the mask of every height, written once and never over (another value stops the run). The disk is
 never filled: a fetch waits, between two frames, while less than 40 GB are left. Only `letgo.py` deletes a height's volume, and only when the
 next height is joined to it, the join has read its layers back from the disk and found them as it wrote them up to the packing (WORK/check.txt),
-and 104 slices of each overlap, of both heights, are in WORK/keep without loss. Blocks far outside a mask go before that, but not before
-`letgo.py WORK --seen N` has said that somebody looked at WORK/maskN.png.
+104 slices of each overlap, of both heights, are in WORK/keep without loss, and `letgo.py WORK --seen N` has said of both that somebody looked
+at WORK/maskN.png. Blocks far outside a mask go as soon as that is said.
 `thin.py WORK` packs what is finished of the half level while the scroll is still being made, and deletes it: a scroll of 17 heights
 needs some 40 GB less then.
 Where a scroll's end lies as crumbs in melted film, the mask can cut papyrus: `mend.py WORK HEIGHT F0 F1` lets it grow there, through what is not

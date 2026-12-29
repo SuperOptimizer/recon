@@ -1,10 +1,11 @@
 """What a grid scan's heights leave behind, and the only place where they are deleted; grid.py calls it after each join.
 
   letgo.py WORK [--seen N ..]   (--seen: the pictures of these heights' masks were looked at and are right)
-  letgo.py WORK --whole         (every height is joined: the last one, which has no next one, may go as the others do)
+  letgo.py WORK --whole         (every height is joined: the last one, which has no next one, may go as the others do; WORK/keep/whole remembers it)
 
 A height's volume goes when all of this holds:
   - its mask and its place are in WORK/keep, where nothing is written over;
+  - somebody has looked at the picture of its mask and of the next height's (--seen): a mask that has to be mended needs both heights' voxels;
   - the next height is joined to it: every slice of it stands in the joined volume;
   - the join read those layers back from the disk (WORK/check.txt): no chunk is further than LIMIT levels (rms) from what it was joined from (whole ones are 3 to 4, one that is lost is 60 and more), and at most FAR voxels of a layer further than 64 (the packing does that to one or two, at single bright specks);
   - 104 slices from the middle of what it has in common with each neighbour, of it and of the neighbour, are in WORK/keep without loss, in every chunk the mask touches.
@@ -42,6 +43,7 @@ def why_not(k, t):
     for i in (k, t) if t is not None else (k,):
         for e in ("mask.z", "place.json"):
             if not os.path.exists(f"{W}/keep/{i}.{e}"): return f"keep/{i}.{e} is not there"
+        if not os.path.exists(f"{W}/keep/{i}.seen"): return f"nobody has looked at the mask of height {i} yet (--seen {i})"
     end = first[k] + NS
     if S["joined"] < end: return f"joined to slice {S['joined']}, it reaches {end}"
     z = max(first[k], since)
@@ -53,7 +55,9 @@ def why_not(k, t):
 if __name__ == "__main__":
     W = os.path.abspath(sys.argv[1]); lock = open(W + "/keep/lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)   # one at a time
     S = json.load(open(W + "/state.json")); L = sorted(int(k) for k in S["h"] if "first" in S["h"][k]); first = {k: S["h"][str(k)]["first"] for k in L}; X0, NX, Y0, NY = S["box"]
-    NS = 1604; seen = {}; WHOLE = "--whole" in sys.argv; since = int(open(W + "/since").read()) if os.path.exists(W + "/since") else 0   # slices joined before there was a check
+    NS = 1604; seen = {}; w = W + "/keep/whole"; since = int(open(W + "/since").read()) if os.path.exists(W + "/since") else 0   # slices joined before there was a check
+    if "--whole" in sys.argv: open(w, "w").write(str(S["nz"]))
+    WHOLE = os.path.exists(w) and int(open(w).read()) == S.get("nz")
     if os.path.exists(W + "/check.txt"):
         for l in open(W + "/check.txt"): v = [float(x) for x in l.split()]; seen[int(v[0])] = v[1:]
     for k in map(int, sys.argv[3:] if sys.argv[2:3] == ["--seen"] else []):

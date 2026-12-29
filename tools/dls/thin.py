@@ -1,6 +1,6 @@
 """thin.py WORK [--last]: gives back the room that a scroll in work takes for its half level (WORK/half/0, without loss: at the end a third as large again as the volume itself).
 Layers of it that the join is through with are packed as they will be published (WORK/vol/1, volcomp q 1), the level after it is made of them (WORK/half/1, without loss), and they are
-deleted. The bytes are those that finish.py's steps make at the end: each block of a level hangs on eight blocks of the one before and on nothing else. Before anything is deleted the
+deleted; not those of a height whose mask nobody has looked at (letgo.py --seen), which may have to be joined again. The bytes are those that finish.py's steps make at the end: each block of a level hangs on eight blocks of the one before and on nothing else. Before anything is deleted the
 packed blocks are counted and read back (zpack), and two slices of the new level are compared with their means. --last: the volume is whole, the last layers too; WORK/log/pack1.log then
 says what zpack would. WORK/thin.json: how far it is. One at a time; it may be stopped at any point and called again."""
 import fcntl, json, math, os, random, re, shutil, subprocess, sys
@@ -15,7 +15,9 @@ def main():
     D = json.load(open(W + "/thin.json")) if os.path.exists(W + "/thin.json") else dict(layers=0, sq=0., n=0.); a = D["layers"]; nz = S.get("nz", 0); hz = (nz + 1) // 2   # layers: of half/1, 512 slices of the volume each
     if not nz and not last: return   # the first join is not done yet
     if last and (not nz or S["joined"] != nz): raise SystemExit("the volume is not whole yet")
-    b = math.ceil(hz / 256) if last else S["joined"] // 512
+    new = {k: h["first"] for k, h in S["h"].items() if "first" in h and not os.path.exists(f"{W}/keep/{k}.seen")}   # heights whose mask nobody has looked at yet
+    if last and new: raise SystemExit(f"nobody has looked at the mask of height {', '.join(new)} yet")
+    b = math.ceil(hz / 256) if last else min([S["joined"], *new.values()]) // 512
     if b > a:
         shutil.rmtree(T, True); os.makedirs(T + "/g/0"); m = meta(H + "/0"); m["shape"][0] = min(hz, 256 * b) - 256 * a; json.dump(m, open(T + "/g/0/.zarray", "w")); shutil.copy(H + "/0/.zattrs", T + "/g/0/.zattrs")
         for i in range(2 * a, 2 * b): os.path.isdir(f"{H}/0/{i}") and os.symlink(f"{H}/0/{i}", f"{T}/g/0/{i - 2 * a}")

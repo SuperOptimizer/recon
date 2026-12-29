@@ -29,5 +29,5 @@ def main():
         U[i] = U.get(i, np.zeros_like(u)) | u
     os.makedirs(W + "/region", exist_ok=True)
     for i in U:
-        u = np.any([U[j] for j in (i - 1, i, i + 1) if j in U], 0); open(f"{W}/region/{i}.u8", "wb").write(u.astype(np.uint8).tobytes()); print(f"height {i}: {100 * u.mean():.1f} % of the box")
+        u = np.any([U[j] for j in (i - 1, i, i + 1) if j in U], 0); u |= nd.binary_closing(np.pad(u, 2, mode="edge"), np.ones((3, 3)))[2:-2, 2:-2]; open(f"{W}/region/{i}.u8", "wb").write(u.astype(np.uint8).tobytes()); print(f"height {i}: {100 * u.mean():.1f} % of the box")
 if __name__ == "__main__": main()

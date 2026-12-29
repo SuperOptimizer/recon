@@ -194,7 +194,7 @@ def main():
     for k in S["h"]: S["h"][k]["y"] = stage(int(k)); "first" in S["h"][k] and keep_place(int(k))
     [keep_mask(i) for i in L if os.path.exists(f"{W}/h/{i}.masked") and os.path.exists(f"{W}/h/{i}.mask") and not os.path.exists(f"{W}/keep/{i}.mask.z")]
     say("height, mm:", " ".join(f"{stage(i):.3f}" for i in range(n)))
-    if a.probe >= 0: return probe(a.probe)
+    if a.probe >= 0: want(-1); return probe(a.probe)   # a fetch waits until it is told how much of the disk to leave
     if S["box"] != [X0, NX, Y0, NY]: raise SystemExit("--box: another one than the run that broke had")
     say(f"{len(L)} heights of {J['shape'][1]} positions"); ex = cf.ThreadPoolExecutor(1, initializer=aside); ea = cf.ThreadPoolExecutor(1, initializer=aside); ep = cf.ThreadPoolExecutor(1, initializer=aside); em = cf.ThreadPoolExecutor(1, initializer=aside); want(-1); T = [i for i in L if i not in S["made"]]; q = {i: ex.submit(fetch, i) for i in T}; p = {i: ep.submit(place, i) for i in T}; e = []
     for i in L:

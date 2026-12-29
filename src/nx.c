@@ -3,6 +3,7 @@
 #include "h5.h"
 #include "json.h"
 #include "recon.h"
+#include "wide.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
@@ -311,14 +312,14 @@ int nx_read(const char *path, upc_frames *O, int upto, int r0, int r1, int cells
         for (int r = r0; r < r1; r++) {
             const uint16_t *x = t + (size_t)(LIT(r) - a0) * W;
             const size_t o = ((size_t)k * H + (r - r0)) * W;
-            if (cells) for (int u = 0; u < W; u++) q[o + u] = x[W - 1 - u];
+            if (cells) u16_reversed(q + o, x, (size_t)W);
             else for (int u = 0; u < W; u++) f[o + u] = x[W - 1 - u];
         }
     }
 #undef LIT
     free(t);
     if (rc) return free(q), free(f), fprintf(stderr, "nx: %s: cannot read frames %d .. %d\n", p, first, first + n - 1), -1;
-    *O = (upc_frames){.f = f, .n = n, .H = H, .W = W, .Hfull = F->H, .step = 1, .q = q};
+    *O = (upc_frames){.f = f, .n = n, .H = H, .W = W, .Hfull = F->H, .step = 1, .q = q, .plain = cells};
     if (cells) {
         O->ncell = 65536, O->cell = xmalloc(65536 * sizeof(float));
         for (int i = 0; i < 65536; i++) O->cell[i] = (float)i;

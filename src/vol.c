@@ -6,6 +6,7 @@
    needed to map back. Slabs already written (listed in DIR/recon_slabs.txt) are skipped, so a run can stop after --minutes and a later
    run with the same options continues. */
 #include "rctx.h"
+#include "wide.h"
 #include "zarr.h"
 #include <math.h>
 #include <pthread.h>
@@ -53,7 +54,7 @@ static int slab_done(const char *list, long z)
    (128), each band zstd-1 compressed into a file of its own (DIR/s<z>_y<band>.zst); when the block is complete a second thread
    reads its slabs back band by band (one band of 128 x 128 x nx at a time) and writes the band's chunks, then deletes the files it
    read. RAM: two slab buffers and the bands in flight. Both threads run behind the device; the slab loop waits only for a free slab
-   buffer. */
+   buffer. With --stage ram there are no files: two blocks are held, a band of a block in one piece, as its chunks are written from. */
 enum { ST_BAND = 128 };
 typedef struct {
     pthread_mutex_t mu;
@@ -73,7 +74,16 @@ typedef struct {
     int fh, ft;
     obs o;   /* the flush thread's write times (joined at the end) */
     double stage_s, stage_raw, stage_z;   /* the stage thread's: seconds, bytes in and out */
+    uint8_t *ram[2];   /* --stage ram: the slices of the runs of slabs that are being filled and flushed, turn about (a run: what one entry of fq holds) */
+    int depth, runs;   /* slices of a block; runs begun */
+    long rz0, rz1;     /* the last run's slices so far */
+    FILE *bin;         /* --bin4 FILE: the slices binned 4 x 4 x 4 on the way, as recon zbin does it afterwards */
+    float *binned;
 } stager;
+typedef struct { const uint8_t *b; float *f; size_t plane; int64_t by, bx, nx; } binjob;
+static void bin_slice(void *u, int64_t k);
+/* where band b of run k begins: its slices one after the other, each with the band's rows */
+static uint8_t *st_ram(const stager *S, int k, int b) { return S->ram[k & 1] + (size_t)b * ST_BAND * S->nx * S->depth; }
 
 static void st_name(const stager *S, long z, int b, char *p, size_t n) { snprintf(p, n, "%s/s%ld_y%d.zst", S->dir, z, b); }
 
@@ -84,6 +94,11 @@ static void st_cband(void *a, int64_t b)
     const stager *S = J->S;
     const int y0 = (int)b * ST_BAND, yn = S->ny - y0 < ST_BAND ? S->ny - y0 : ST_BAND;
     const size_t row = (size_t)yn * S->nx, raw = row * J->nz, cap = ZSTD_compressBound(raw);
+    if (S->ram[0]) {
+        uint8_t *t = st_ram(S, S->runs - 1, (int)b) + (size_t)(J->z - S->rz0) * row;
+        for (int k = 0; k < J->nz; k++) memcpy(t + k * row, J->u + ((size_t)k * S->ny + y0) * S->nx, row);
+        return;
+    }
     uint8_t *t = xmalloc(raw), *c = xmalloc(cap);
     for (int k = 0; k < J->nz; k++) memcpy(t + k * row, J->u + ((size_t)k * S->ny + y0) * S->nx, row);
     const size_t cn = ZSTD_compress(c, cap, t, raw, 1);
@@ -104,12 +119,25 @@ static void *st_stage(void *a)
     for (int s = 0;; s ^= 1) {
         while (!S->full[s] && !S->stop) pthread_cond_wait(&S->cv, &S->mu);
         if (!S->full[s]) break;
+        if (S->ram[0]) {   /* a new run, as the slab loop queues them: its place is free when the run before the last is written */
+            if (!S->runs || S->bz[s] != S->rz1 || S->bz[s] / S->depth != S->rz0 / S->depth) {
+                S->runs++, S->rz0 = S->bz[s];
+                while (S->fh < S->runs - 2) pthread_cond_wait(&S->cv, &S->mu);
+            }
+            S->rz1 = S->bz[s] + S->bn[s];
+        }
         pthread_mutex_unlock(&S->mu);
         const double t = now_s();
         st_cjob J = {.S = S, .u = S->buf[s], .z = S->bz[s], .nz = S->bn[s]};
         pthread_mutex_init(&J.mu, nullptr);
         par_for(S->nband, st_cband, &J);
         pthread_mutex_destroy(&J.mu);
+        if (S->bin) {
+            binjob B = {.b = S->buf[s], .f = S->binned, .plane = (size_t)S->ny * S->nx, .by = S->ny / 4, .bx = S->nx / 4, .nx = S->nx};
+            const size_t n = (size_t)B.by * B.bx * (S->bn[s] / 4);
+            par_for(S->bn[s] / 4, bin_slice, &B);
+            J.err |= S->bz[s] % 4 || fseeko(S->bin, (off_t)(S->bz[s] / 4) * B.by * B.bx * 4, SEEK_SET) || fwrite(S->binned, 4, n, S->bin) != n;
+        }
         pthread_mutex_lock(&S->mu);
         S->stage_s += now_s() - t, S->stage_raw += (double)S->bn[s] * S->ny * S->nx, S->stage_z += J.zb;
         if (J.err) S->rc = fprintf(stderr, "vol: cannot stage slab %ld in %s\n", S->bz[s], S->dir), 1;
@@ -151,9 +179,9 @@ static void st_fband(void *a, int64_t b)
     st_fjob *F = a;
     const stager *S = F->S;
     const int y0 = (int)b * ST_BAND, yn = S->ny - y0 < ST_BAND ? S->ny - y0 : ST_BAND;
-    uint8_t *t = xmalloc((size_t)(F->z1 - F->z0) * ST_BAND * S->nx);
+    uint8_t *own = S->ram[0] ? nullptr : xmalloc((size_t)(F->z1 - F->z0) * ST_BAND * S->nx), *t = own ? own : st_ram(S, S->fh, (int)b);
     st_djob J = {.S = S, .t = t, .z0 = F->z0, .nsl = F->nsl, .b = (int)b};
-    for (int i = 0; i < F->nsl && !J.err; i++) st_dslab(&J, i);
+    for (int i = 0; i < F->nsl && !J.err && own; i++) st_dslab(&J, i);
     int err = J.err;
     if (err) fprintf(stderr, "vol: cannot read back staged slices %ld .. %ld band %d from %s\n", F->z0, F->z1 - 1, (int)b, S->dir);
     double ws = 0, wb = 0;
@@ -163,7 +191,7 @@ static void st_fband(void *a, int64_t b)
         err = zarr_write(S->Z, lo, n, t) != 0;
         ws = now_s() - tw, wb = (double)n[0] * n[1] * n[2];
     }
-    free(t);
+    free(own);
     pthread_mutex_lock(&F->mu);
     F->err |= err, F->ws += ws, F->wb += wb;
     pthread_mutex_unlock(&F->mu);
@@ -179,7 +207,7 @@ static int st_flush(stager *S, long z0, long z1, obs *o)
     /* write_s: the flush's wall time (the bands' summed thread time would overstate it by the threads) */
     o->write_s += now_s() - t0, o->write_b += F.wb;
     if (F.err) return 1;
-    for (int b = 0; b < S->nband; b++)
+    for (int b = 0; b < S->nband && !S->ram[0]; b++)
         for (int i = 0; i < F.nsl; i++) {
             char p[1200];
             st_name(S, z0 + (long)i * S->slab, b, p, sizeof p);
@@ -210,11 +238,12 @@ static void *st_flushrun(void *a)
     pthread_mutex_unlock(&S->mu);
     return nullptr;
 }
-static int st_open(stager *S, const char *dir, const char *list, int ny, int nx, int slab)
+static int st_open(stager *S, const char *dir, const char *list, int ny, int nx, int slab, int depth)
 {
     *S = (stager){.list = list, .ny = ny, .nx = nx, .slab = slab, .nband = (ny + ST_BAND - 1) / ST_BAND};
-    snprintf(S->dir, sizeof S->dir, "%s", dir);
-    if (mkdir(dir, 0755) && errno != EEXIST) return fprintf(stderr, "vol: cannot make the staging directory %s\n", dir), 1;
+    snprintf(S->dir, sizeof S->dir, "%s", dir), S->depth = depth;
+    for (int k = 0; k < 2 && !strcmp(dir, "ram"); k++) S->ram[k] = xmalloc((size_t)S->nband * ST_BAND * nx * depth);
+    if (!S->ram[0] && mkdir(dir, 0755) && errno != EEXIST) return fprintf(stderr, "vol: cannot make the staging directory %s\n", dir), 1;
     pthread_mutex_init(&S->mu, nullptr), pthread_cond_init(&S->cv, nullptr);
     for (int s = 0; s < 2; s++) S->buf[s] = xmalloc((size_t)slab * ny * nx);
     S->ths = !pthread_create(&S->ts, nullptr, st_stage, S);
@@ -261,8 +290,11 @@ static int st_close(stager *S, obs *sum)
     pthread_mutex_unlock(&S->mu);
     if (S->ths) pthread_join(S->ts, nullptr);
     if (S->thf) pthread_join(S->tf, nullptr);
+    if (S->bin && fclose(S->bin)) S->rc = 1;
+    free(S->binned);
     sum->write_s += S->o.write_s, sum->write_b += S->o.write_b;
-    if (S->stage_raw > 0)
+    if (S->stage_raw > 0 && S->ram[0]) printf("vol: %.2f GB of slices held in RAM until their block was whole\n", S->stage_raw / 1e9);
+    else if (S->stage_raw > 0)
         printf("vol: staged %.2f GB of slices as %.2f GB (zstd-1, %.1fx) in %.1f s of the stage thread (%.0f MB/s)\n", S->stage_raw / 1e9, S->stage_z / 1e9,
                S->stage_raw / (S->stage_z > 0 ? S->stage_z : 1), S->stage_s, S->stage_raw / (S->stage_s > 0 ? S->stage_s : 1) / 1e6);
     if (!strncmp(S->dir, "/dev/shm/", 9)) {   /* in RAM: its slab files go whatever the outcome (a failed run's would hold the memory) */
@@ -278,8 +310,8 @@ static int st_close(stager *S, obs *sum)
         }
         if (d) closedir(d);
         rmdir(S->dir);
-    } else if (!S->rc) rmdir(S->dir);   /* only when empty: files of a failed run stay for a look */
-    free(S->buf[0]), free(S->buf[1]);
+    } else if (!S->rc && !S->ram[0]) rmdir(S->dir);   /* only when empty: files of a failed run stay for a look */
+    free(S->buf[0]), free(S->buf[1]), free(S->ram[0]), free(S->ram[1]);
     pthread_mutex_destroy(&S->mu), pthread_cond_destroy(&S->cv);
     return S->rc;
 }
@@ -364,7 +396,7 @@ static void vq_hist(void *a, int64_t k)
     const vqjob *J = a;
     const size_t n = (size_t)J->ny * J->nx;
     const uint8_t *u = J->u + (size_t)k * n;
-    for (size_t i = 0; i < n; i++) J->h[k][u[i]]++;
+    u8_count(J->h[k], u, n);
 }
 static void vq_rings(void *a, int64_t b)
 {
@@ -452,12 +484,7 @@ typedef struct { const float *v; uint8_t *u; size_t n; float s, l; } u8job;
 static void u8slice(void *a, int64_t k)
 {
     const u8job *U = a;
-    const float *v = U->v + (size_t)k * U->n;
-    uint8_t *u = U->u + (size_t)k * U->n;
-    for (size_t i = 0; i < U->n; i++) {
-        const float q = (v[i] - U->l) * U->s + 0.5f;
-        u[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
-    }
+    f32_u8(U->u + (size_t)k * U->n, U->v + (size_t)k * U->n, U->n, U->l, U->s);
 }
 /* --flipy 1: each slice's rows reversed, in place */
 typedef struct { float *v; int ny, nx; } flipjob;
@@ -475,12 +502,12 @@ static void flip_slice(void *a, int64_t z)
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
-                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "sld", "super", "prefetch", "stage", "overlap", "frame",
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "bin4", "sld", "super", "prefetch", "stage", "overlap", "frame",
                                         "prefer", "flipy", "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "turn", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
-                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--flipy 1 (the published orientation)] [--prefetch 1|0] [--stage DIR (OUT.stage)] "
+                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--flipy 1 (the published orientation)] [--prefetch 1|0] [--stage DIR (OUT.stage) or ram] [--bin4 FILE.f32 (as recon zbin)] "
                       "[--split 2 --part 0|1 (a split half)] [--f32 FILE (the attenuation too, raw f32 z-major: evaluation)] [--codec volcomp|blosc --q 1]") ||
         !out)
         return 2;
@@ -548,11 +575,17 @@ static int cmd_vol(int argc, char **argv)
         else snprintf(sdir, sizeof sdir, "%s.stage", out);
     }
     stager S;
-    if (st_open(&S, sdir, list, bny, bnx, slab)) return 1;
+    if (st_open(&S, sdir, list, bny, bnx, slab, CZ)) return 1;
+    if (opt_s(&o, "bin4", nullptr)) {
+        if (Z || slab % 4) return fprintf(stderr, "vol: --bin4 wants a whole volume (none begun before) and slabs of a multiple of 4 slices\n"), 1;
+        if (!(S.bin = fopen(opt_s(&o, "bin4", nullptr), "wb"))) return fprintf(stderr, "vol: cannot write %s\n", opt_s(&o, "bin4", nullptr)), 1;
+        S.binned = xmalloc(sizeof(float) * (size_t)(bny / 4) * (bnx / 4) * (slab / 4));
+    }
     S.oy = oy, S.ox = ox;
     S.Z = Z;
     /* the slab buffers touched now, so the memory left (recon_mem_avail) counts them before the window and the prefetch are sized */
     memset(S.buf[0], 0, (size_t)slab * plane), memset(S.buf[1], 0, (size_t)slab * plane);
+    for (int k = 0; k < 2 && S.ram[0]; k++) memset(S.ram[k], 0, (size_t)S.nband * ST_BAND * bnx * CZ);
     long pz0 = -1, pz1 = -1;   /* slices posted to the stager, their block not queued yet */
     const double t0 = now_s(), lim = opt_f(&o, "minutes", 0) * 60;
     int rc = 0, done = 0;
@@ -921,21 +954,15 @@ RECON_CMD(zmask, cmd_zmask, "a u8 zarr through a 1/4-resolution keep mask (.npy,
 
 /* recon zbin: a u8 zarr's slices [z0, z0 + nz) binned 4x4x4 (mean) into raw f32 z-major (nz/4 x ny/4 x nx/4), u8 levels: the input of
    the 1/4-resolution papyrus mask (p1756/mask1756.py) without the full attenuation */
-typedef struct { const uint8_t *b; float *f; size_t plane; int64_t by, bx, nx; } binjob;
 static void bin_slice(void *u, int64_t k)
 {
     const binjob *J = u;
     float *f = J->f + k * J->by * J->bx;
-    for (int64_t y = 0; y < J->by; y++)
-        for (int64_t x = 0; x < J->bx; x++) {
-            unsigned s = 0;
-            for (int dz = 0; dz < 4; dz++)
-                for (int dy = 0; dy < 4; dy++) {
-                    const uint8_t *r = J->b + (size_t)(4 * k + dz) * J->plane + (size_t)(4 * y + dy) * J->nx + 4 * x;
-                    s += r[0] + r[1] + r[2] + r[3];
-                }
-            f[y * J->bx + x] = s / 64.0f;
-        }
+    for (int64_t y = 0; y < J->by; y++) {
+        const uint8_t *r[16];
+        for (int i = 0; i < 16; i++) r[i] = J->b + (size_t)(4 * k + i / 4) * J->plane + (size_t)(4 * y + i % 4) * J->nx;
+        u8_bin4(f + y * J->bx, r, (size_t)J->bx);
+    }
 }
 
 static int cmd_zbin(int argc, char **argv)

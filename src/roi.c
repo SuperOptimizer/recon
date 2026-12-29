@@ -10,6 +10,7 @@
 #include "recon.h"
 #include "rctx.h"
 #include "upc.h"
+#include "wide.h"
 #include <math.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -115,23 +116,30 @@ struct fcache {
     _Atomic int64_t reused;   /* frame-rows copied from prev */
 };
 
-/* file (si, fj)'s frames 0 .. n-1, rows [a0, a1), copied from the window into F (the caller frees F[p].f, as upc_read's). 1 when the
-   window holds them */
-static int fc_get(const fcache *c, int si, int fj, int n, int a0, int a1, int np, upc_frames *F)
+/* file (si, fj)'s entry when the window holds its frames 0 .. n-1, rows [a0, a1) */
+static const fc_file *fc_find(const fcache *c, int si, int fj, int n, int a0, int a1)
 {
     const fc_file *e = c && si < c->nscan && fj < c->nfile ? c->f[(size_t)si * c->nfile + fj] : nullptr;
-    if (!e || e->n < n || e->a0 > a0 || e->a1 < a1) return 0;
+    return !e || e->n < n || e->a0 > a0 || e->a1 < a1 ? nullptr : e;
+}
+/* n cells' values: exactly what an f32 decode gives. Plain 16-bit frames (nx.c) are their own cells */
+static void cells_f32(float *d, const upc_frames *s, const uint16_t *q, size_t n)
+{
+    if (s->plain) u16_f32(d, q, n);
+    else for (size_t k = 0; k < n; k++) d[k] = s->cell[q[k]];
+}
+/* those frames copied from the window into F (the caller frees F[p].f, as upc_read's). 1 when the window holds them */
+static int fc_get(const fcache *c, int si, int fj, int n, int a0, int a1, int np, upc_frames *F)
+{
+    const fc_file *e = fc_find(c, si, fj, n, a0, a1);
+    if (!e) return 0;
     const int na = a1 - a0, nc = e->a1 - e->a0;
     for (int p = 0; p < np; p++) {
         const upc_frames *s = &e->F[p];
         const size_t W = (size_t)s->W;
         F[p] = (upc_frames){.f = xmalloc(sizeof(float) * (size_t)n * na * W), .n = n, .H = na, .W = s->W, .Hfull = s->Hfull, .step = s->step};
-        if (s->q)   /* the cells' values: exactly what an f32 decode gives */
-            for (int i = 0; i < n; i++) {
-                const uint16_t *qs = s->q + ((size_t)i * nc + (a0 - e->a0)) * W;
-                float *d = F[p].f + (size_t)i * na * W;
-                for (size_t k = 0; k < (size_t)na * W; k++) d[k] = s->cell[qs[k]];
-            }
+        if (s->q)
+            for (int i = 0; i < n; i++) cells_f32(F[p].f + (size_t)i * na * W, s, s->q + ((size_t)i * nc + (a0 - e->a0)) * W, (size_t)na * W);
         else
             for (int i = 0; i < n; i++) memcpy(F[p].f + (size_t)i * na * W, s->f + ((size_t)i * nc + (a0 - e->a0)) * W, sizeof(float) * na * W);
     }
@@ -154,7 +162,7 @@ static int fc_read_q(fcache *c, int si, int fj, int p, const char *path, upc_fra
     if (d1 > d0 && upc_read_q(path, &D, n, d0, d1)) return -1;
     if (d1 > d0 && (D.W != Q->W || D.ncell != Q->ncell)) return free(D.q), free(D.cell), upc_read_q(path, F, n, A0, A1);
     const int H = A1 - A0, W = Q->W, nd = d1 - d0, nq = Q->H;
-    *F = (upc_frames){.n = n, .H = H, .W = W, .Hfull = Q->Hfull, .step = Q->step, .ncell = Q->ncell};
+    *F = (upc_frames){.n = n, .H = H, .W = W, .Hfull = Q->Hfull, .step = Q->step, .ncell = Q->ncell, .plain = Q->plain};
     F->q = xmalloc(sizeof(uint16_t) * (size_t)n * H * W);
     F->cell = xmalloc(sizeof(float) * (size_t)Q->ncell);
     memcpy(F->cell, Q->cell, sizeof(float) * (size_t)Q->ncell);
@@ -371,9 +379,13 @@ static void do_file(void *u, int64_t ji)
     int R0, R1, A0, A1, last;
     const int sldfc = J->fc && J->fc->sldc;   /* the window holds glare-corrected bands */
     if (file_band(A, P, G, J->R, J->need, kb, si, fj, &R0, &R1, &A0, &A1, &last, !sldfc)) return;
-    upc_frames F[ACQ_MAXPART];
+    upc_frames F[ACQ_MAXPART] = {0};
     double tm = now_s();
-    int from_fc = fc_get(J->fc, si, fj, last - f0 + 1, A0, A1, A->np, F);
+    /* the window's cells go straight into the rows that are uploaded, when the device does the rest */
+    const fc_file *direct = J->gprep ? fc_find(J->fc, si, fj, last - f0 + 1, A0, A1) : nullptr;
+    for (int p = 0; direct && p < A->np; p++)
+        if (!direct->F[p].q) direct = nullptr;
+    int from_fc = direct ? 1 : fc_get(J->fc, si, fj, last - f0 + 1, A0, A1, A->np, F);
     if (from_fc) J->fc_copies++;
     else {
         if (sldfc) file_band(A, P, G, J->R, J->need, kb, si, fj, &R0, &R1, &A0, &A1, &last, 1);   /* not in the window: whole frames here */
@@ -409,7 +421,9 @@ static void do_file(void *u, int64_t ji)
     for (int f = f0; f <= last + 1; f++) {
         if (f <= last && J->need[kb + f] && J->gprep) {   /* the raw parts into the next free slot; the device does the rest */
             for (int p = 0; p < A->np; p++) {
-                memcpy(st[np_] + (size_t)p * na * P->W, F[p].f + (size_t)(f - f0) * na * P->W, sizeof(float) * (size_t)na * P->W);
+                float *d = st[np_] + (size_t)p * na * P->W;
+                if (direct) cells_f32(d, &direct->F[p], direct->F[p].q + ((size_t)(f - f0) * (direct->a1 - direct->a0) + (A0 - direct->a0)) * P->W, (size_t)na * P->W);
+                else memcpy(d, F[p].f + (size_t)(f - f0) * na * P->W, sizeof(float) * (size_t)na * P->W);
                 wf[np_][p] = prep_flat_w(P, p, acq_find(&A->p[p], ACQ_PROJ, si)->t[f]);
                 prep_move(P, p, acq_find(&A->p[p], ACQ_PROJ, si)->ang[f], &wf[np_][ACQ_MAXPART + p], &wf[np_][2 * ACQ_MAXPART + p]);
             }
@@ -628,7 +642,7 @@ int rctx_geo(const rctx *X, double dx, fbp_geo *G)
 {
     const int H = X->P.H;
     *G = (fbp_geo){.H = H, .W = X->P.Wst, .c = X->axis, .nf = (int)X->nf, .th = X->th, .zeta = X->zeta,
-                   .taper = X->taper > 0 ? X->taper : X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1 ? 0.5 / dx : 0, .tilt = X->tilt, .rowtime = X->rowtime, .vtap = X->vtap, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .mtfs = X->mtfs, .mtfn = X->mtfn, .thetaw = X->thetaw, .thetan = X->thetan,
+                   .taper = X->taper > 0 ? X->taper : X->pitch > 0 && X->pitch < H ? H - X->pitch : H / 4.0, .fcut = dx > 1.01 ? 0.5 / dx : 0, .tilt = X->tilt, .rowtime = X->rowtime, .vtap = X->vtap, .rot = X->rot, .theta = X->theta, .gpm = X->gpm, .mtfs = X->mtfs, .mtfn = X->mtfn, .thetaw = X->thetaw, .thetan = X->thetan,
                    .interp = X->interp, .hbp_err = X->hbp_err, .hbp_os = X->hbp_os, .split = X->split, .part = X->part};
     return fbp_init(G);
 }

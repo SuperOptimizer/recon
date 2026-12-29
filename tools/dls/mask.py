@@ -26,8 +26,9 @@ ROUGH = 30; MARGIN, LEAN, WALL = 6, 4, 26   # LEAN: so near the case the scroll 
 DISK = (np.hypot(*np.mgrid[-6:7, -6:7]) <= 6).astype(np.uint8)
 def otsu(a):
     h, e = np.histogram(a, 256); c = (e[:-1] + e[1:]) / 2; w = np.cumsum(h); m = np.cumsum(h * c); v = (m[-1] * w / w[-1] - m) ** 2 / np.maximum(w * (w[-1] - w), 1); return c[np.argmax(v)]
-def cores():   # what a container may use, not what its host has
-    try: q, p = open("/sys/fs/cgroup/cpu.max").read().split(); return max(1, min(len(os.sched_getaffinity(0)), round(int(q) / int(p))))
+def cores():   # RECON_THREADS, or half of what a container may use: the other half is for the height that is computed beside it
+    if os.environ.get("RECON_THREADS"): return int(os.environ["RECON_THREADS"])
+    try: q, p = open("/sys/fs/cgroup/cpu.max").read().split(); return max(1, min(len(os.sched_getaffinity(0)), round(int(q) / int(p) / 2)))
     except (OSError, ValueError): return len(os.sched_getaffinity(0))
 def shared(n, t): return np.frombuffer(mmap.mmap(-1, int(np.prod(n)) * np.dtype(t).itemsize), t).reshape(n)   # written by the processes a fork makes
 def each(f, n):   # f(0 .. n - 1) in processes: much of it is python's own time, which threads do not share out

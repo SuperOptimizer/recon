@@ -1,27 +1,34 @@
 /* recon zjoin: the heights of a grid scan, each a u8 zarr of its own on one common grid, into one volume. A list file names them, a line each:
-     ZARR FIRST [MASK.u8]
+     ZARR FIRST [MASK.u8 [FROM TO]]
    FIRST: the slice of the whole that its slice 0 is; MASK: raw u8 at 1/4 resolution over the height's own box (nz/4 x ny/4 x nx/4, rounded up;
-   nonzero = keep). Where two heights have the slice, they are blended, each by its distance to its own end: no seam in level or in noise. What no
+   nonzero = keep); FROM, TO: only slices FROM .. TO - 1 of the whole are taken of this height (two parts of a scan between which the scroll was tilted
+   are blended over few slices). Where two heights have the slice, they are blended, each by its distance to its own end: no seam in level or in noise. What no
    mask of the slice keeps becomes 0, what is kept at least 1. --z0 / --n write a range of whole chunk layers, so that a height can go as soon as its
    layers are written. --turn 1: the whole turned half round about x: slice and row counted from the other end of each height (FIRST stays the slice
    of the whole that the height's first written one is); two flips, so left stays left. A voxel that is 0 in one height is not there (chunks outside
    its mask are deleted): the other height has it alone. --weak A:B: slices A .. B of each height, counted in its own
    file, count for next to nothing where another height has them (a spot on the detector: a ring there in every height). --half DIR: the whole at half
-   the size too, means of 2 x 2 x 2 of the voxels before they are packed, volcomp lossless: a pyramid that starts there holds nothing of level 0's loss. */
+   the size too, means of 2 x 2 x 2 of the voxels before they are packed, volcomp lossless: a pyramid that starts there holds nothing of level 0's loss.
+   Each layer is read back from the disk, past the page cache, and compared with what was joined. --check FILE: a line for each layer is added there,
+   FIRST END RMS WORST FAR: levels over what is kept, the worst chunk's, and the voxels, kept or not, that are more than 64 levels off. (Packed with
+   a loss, a dark voxel may well become 0 and one beyond the mask's edge a few levels.) --again 1: nothing is written, what stands is compared. */
 #include "recon.h"
 #include "ultra/zarr.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { JMAX = 64 };
-typedef struct { char p[1024], mp[1024]; int64_t first, sh[3], ms[3]; zarr *z; uint8_t *mask, *b; double um; } jin;
+typedef struct { char p[1024], mp[1024]; int64_t from, to; int64_t first, sh[3], ms[3]; zarr *z; uint8_t *mask, *b; double um; } jin;
 typedef struct { jin *J; int n, turn; const int64_t *weak; int64_t z, nz, ny, nx, y0, y1, x0, x1; uint8_t *o; int64_t kept[128]; } jjob;   /* [y0, y1) x [x0, x1): what the heights' slices were read of, in their own frame */
 
-static double jweight(const jin *J, int64_t z)   /* 0 outside, else the distance to the height's nearer end */
+static double jweight(const jin *J, int64_t z)   /* 0 outside, else the distance to the nearer end of what is taken of the height */
 {
-    const int64_t a = z - J->first, b = J->first + J->sh[0] - 1 - z;
+    const int64_t s = J->from > J->first ? J->from : J->first, e = J->to > 0 && J->to < J->first + J->sh[0] ? J->to : J->first + J->sh[0], a = z - s, b = e - 1 - z;
     return a < 0 || b < 0 ? 0 : (double)(a < b ? a : b) + 0.5;
 }
 
@@ -135,7 +142,36 @@ static void half_slice(void *u, int64_t k)   /* slice k of the half: rounded mea
     }
 }
 
-static int zjoin(jin *J, int n, const char *out, const char *half, int64_t nz, int64_t z0, int64_t cnt, float q, int turn, const int64_t weak[2], const char *attrs)
+/* a layer that was written against what it was written from, chunk by chunk */
+typedef struct { const char *out; const uint8_t *a, *b; int64_t z, nz, ny, nx, cx; double *e, *n, *far; _Atomic int bad; } cjob;
+static void chunk_out(void *u, int64_t k)   /* its file goes to the disk and out of the page cache */
+{
+    cjob *Q = u;
+    char p[1400];
+    snprintf(p, sizeof p, "%s/%lld/%lld/%lld", Q->out, (long long)(Q->z / 128), (long long)(k / Q->cx), (long long)(k % Q->cx));
+    const int fd = open(p, O_RDONLY);
+    if (fd < 0) { if (errno != ENOENT) Q->bad = 1; return; }   /* (a chunk of nothing has no file) */
+    if (fsync(fd)) Q->bad = 1;
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+}
+static void chunk_err(void *u, int64_t k)
+{
+    cjob *Q = u;
+    const int64_t y0 = k / Q->cx * 128, x0 = k % Q->cx * 128, y1 = y0 + 128 < Q->ny ? y0 + 128 : Q->ny, x1 = x0 + 128 < Q->nx ? x0 + 128 : Q->nx;
+    uint64_t e = 0, n = 0, f = 0;
+    for (int64_t z = 0; z < Q->nz; z++)
+        for (int64_t y = y0; y < y1; y++) {
+            const uint8_t *a = Q->a + (z * Q->ny + y) * Q->nx, *b = Q->b + (z * Q->ny + y) * Q->nx;
+            for (int64_t x = x0; x < x1; x++) {
+                const int d = a[x] - b[x], in = a[x] != 0;
+                e += (uint64_t)(in * d * d), n += (uint64_t)in, f += d > 64 || d < -64;
+            }
+        }
+    Q->e[k] = (double)e, Q->n[k] = (double)n, Q->far[k] = (double)f;
+}
+
+static int zjoin(jin *J, int n, const char *out, const char *check, int again, const char *half, int64_t nz, int64_t z0, int64_t cnt, float q, int turn, const int64_t weak[2], const char *attrs)
 {
     int rc = 0;
     for (int j = 0; j < n && !rc; j++) {
@@ -150,12 +186,12 @@ static int zjoin(jin *J, int n, const char *out, const char *half, int64_t nz, i
         }
     }
     const int64_t ny = J[0].sh[1], nx = J[0].sh[2], N = ny * nx;
-    zarr *W = rc ? nullptr : zarr_create_c(out, 0, (int64_t[]){nz, ny, nx}, (int[]){128, 128, 128}, ZARR_VOLCOMP, q, J[0].um, attrs);
+    zarr *W = rc ? nullptr : again ? zarr_open(out, nullptr, 0) : zarr_create_c(out, 0, (int64_t[]){nz, ny, nx}, (int[]){128, 128, 128}, ZARR_VOLCOMP, q, J[0].um, attrs);
     const int64_t hs[3] = {(nz + 1) / 2, (ny + 1) / 2, (nx + 1) / 2};
-    zarr *H = rc || !half ? nullptr : zarr_create_c(half, 0, hs, (int[]){128, 128, 128}, ZARR_VOLCOMP, 0, J[0].um * 2, attrs);
-    if (!W || (half && !H)) rc = 1;
+    zarr *H = rc || !half || again ? nullptr : zarr_create_c(half, 0, hs, (int[]){128, 128, 128}, ZARR_VOLCOMP, 0, J[0].um * 2, attrs);
+    if (!W || (half && !H && !again)) rc = 1;
     uint8_t *o = rc ? nullptr : xmalloc((size_t)N * 128), *h = rc || !half ? nullptr : xmalloc((size_t)(hs[1] * hs[2]) * 64), *back = rc ? nullptr : xmalloc((size_t)N * 128);
-    double se = 0, sn = 0;
+    double se = 0, sn = 0, all_worst = 0, all_far = 0;
     double kept = 0, tot = 0, lim = 0;
     recon_mem_avail(&lim);
     zarr_cache_cap((int64_t)(lim / 12));   /* a height's chunk layer lies across two of the whole's: decoded once where it fits */
@@ -171,13 +207,26 @@ static int zjoin(jin *J, int n, const char *out, const char *half, int64_t nz, i
             if (zarr_read(J[j].z, (int64_t[]){turn ? J[j].first + J[j].sh[0] - b : a - J[j].first, c[0], c[2]}, (int64_t[]){b - a, by, bx}, J[j].b)) fprintf(stderr, "zjoin: cannot read %s\n", J[j].p), rc = 1;
         }
         jjob Q = {.J = J, .n = n, .turn = turn, .weak = weak, .z = z, .nz = k, .ny = ny, .nx = nx, .y0 = c[0], .y1 = c[1], .x0 = c[2], .x1 = c[3], .o = o};
-        if (!rc) par_for(k, join_slice, &Q), rc = zarr_write(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, o) || zarr_read(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, back);
-        if (!rc) se += u8_sqerr(o, back, k * N, &sn);
+        if (!rc) par_for(k, join_slice, &Q), rc = !again && zarr_write(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, o);
+        const int64_t cx = (nx + 127) / 128, nc = (ny + 127) / 128 * cx;
+        double *ce = xcalloc((size_t)(3 * nc), sizeof *ce), le = 0, ln = 0, worst = 0, far = 0;
+        cjob C = {.out = out, .a = o, .b = back, .z = z, .nz = k, .ny = ny, .nx = nx, .cx = cx, .e = ce, .n = ce + nc, .far = ce + 2 * nc};
+        if (!rc) par_for(nc, chunk_out, &C), rc = C.bad || zarr_read(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, back);
+        if (!rc) par_for(nc, chunk_err, &C);
+        for (int64_t i = 0; i < nc && !rc; i++) {
+            const double r = C.n[i] > 0 ? sqrt(C.e[i] / C.n[i]) : 0;
+            le += C.e[i], ln += C.n[i], far += C.far[i], worst = r > worst ? r : worst;
+        }
+        free(ce);
+        se += le, sn += ln, all_far += far, all_worst = worst > all_worst ? worst : all_worst;
+        FILE *cf = rc || !check ? nullptr : fopen(check, "a");
+        if (check && !rc && (!cf || fprintf(cf, "%lld %lld %.4f %.4f %.0f\n", (long long)z, (long long)(z + k), sqrt(le / (ln > 0 ? ln : 1)), worst, far) < 0)) fprintf(stderr, "zjoin: cannot write %s\n", check), rc = 1;
+        if (cf && fclose(cf)) rc = 1;
         if (!rc && H) par_for((k + 1) / 2, half_slice, &(hjob){o, h, k, ny, nx}), rc = zarr_write(H, (int64_t[]){z / 2, 0, 0}, (int64_t[]){(k + 1) / 2, hs[1], hs[2]}, h) != 0;
         for (int64_t i = 0; i < k; i++) kept += (double)Q.kept[i], tot += (double)N;
         for (int j = 0; j < n; j++) free(J[j].b), J[j].b = nullptr;
     }
-    if (!rc) printf("zjoin: slices %lld .. %lld of %lld, kept %.2f %% of the box -> %s (%s); packing error rms %.3f levels over %.0f voxels\n", (long long)z0, (long long)(z0 + cnt - 1), (long long)nz, 100 * kept / (tot > 0 ? tot : 1), out, zarr_codec(W), sn > 0 ? sqrt(se / sn) : 0, sn);
+    if (!rc) printf("zjoin: slices %lld .. %lld of %lld, kept %.2f %% of the box -> %s (%s); packing error rms %.3f levels over %.0f voxels, read back from the disk; worst chunk %.3f, %.0f voxels more than 64 off\n", (long long)z0, (long long)(z0 + cnt - 1), (long long)nz, 100 * kept / (tot > 0 ? tot : 1), out, zarr_codec(W), sn > 0 ? sqrt(se / sn) : 0, sn, all_worst, all_far);
     if (W) zarr_close(W);
     if (H) zarr_close(H);
     free(o), free(h), free(back);
@@ -187,11 +236,11 @@ static int zjoin(jin *J, int n, const char *out, const char *half, int64_t nz, i
 
 static int cmd_zjoin(int argc, char **argv)
 {
-    static const char *const known[] = {"list", "out", "nz", "z0", "n", "q", "turn", "weak", "attrs", "half", nullptr};
+    static const char *const known[] = {"list", "out", "nz", "z0", "n", "q", "turn", "weak", "attrs", "half", "check", "again", nullptr};
     const opts o = {argc, argv, known};
     const char *l = opt_s(&o, "list", nullptr), *out = opt_s(&o, "out", nullptr), *ap = opt_s(&o, "attrs", nullptr);
     const int64_t nz = opt_i(&o, "nz", 0), z0 = opt_i(&o, "z0", 0), cnt = opt_i(&o, "n", nz - z0);
-    if (opt_check(&o, "--list FILE (lines: ZARR FIRST [MASK.u8]) --out OUT.zarr --nz SLICES [--z0 Z --n N (whole layers of 128)] [--q 2] [--turn 1] [--weak A:B] [--attrs FILE.json] [--half HALF.zarr]") || !l || !out || nz < 1) return 2;
+    if (opt_check(&o, "--list FILE (lines: ZARR FIRST [MASK.u8 [FROM TO]]) --out OUT.zarr --nz SLICES [--z0 Z --n N (whole layers of 128)] [--q 2] [--turn 1] [--weak A:B] [--attrs FILE.json] [--half HALF.zarr] [--check FILE] [--again 1]") || !l || !out || nz < 1) return 2;
     if (z0 < 0 || z0 % 128 || cnt < 1 || z0 + cnt > nz || (cnt % 128 && z0 + cnt != nz)) return fprintf(stderr, "zjoin: --z0 / --n: whole layers of 128 slices inside the volume\n"), 2;
     long long wa = 0, wb = -1;
     const char *ws = opt_s(&o, "weak", nullptr);
@@ -202,17 +251,17 @@ static int cmd_zjoin(int argc, char **argv)
     int n = 0;
     char b[2200];
     while (n < JMAX && fgets(b, sizeof b, f)) {
-        long long a;
-        const int k = sscanf(b, "%1023s %lld %1023s", J[n].p, &a, J[n].mp);
+        long long a, from = 0, to = 0;
+        const int k = sscanf(b, "%1023s %lld %1023s %lld %lld", J[n].p, &a, J[n].mp, &from, &to);
         if (k < 1 || J[n].p[0] == '#') { memset(&J[n], 0, sizeof J[n]); continue; }
-        if (k < 2) { fclose(f), free(J); return fprintf(stderr, "zjoin: %s: a line without FIRST\n", l), 1; }
-        J[n++].first = a;
+        if (k < 2 || k == 4 || (k == 5 && (from < 0 || to <= from))) { fclose(f), free(J); return fprintf(stderr, "zjoin: %s: a line without FIRST, or with a wrong FROM TO\n", l), 1; }
+        J[n].from = from, J[n].to = to, J[n++].first = a;
     }
     fclose(f);
     size_t an = 0;
     char *at = ap ? (char *)read_all(ap, &an) : nullptr;
     if (at) at = realloc(at, an + 1), at[an] = 0;
-    const int rc = !n || (ap && !at) ? (fprintf(stderr, "zjoin: nothing to join, or no %s\n", ap ? ap : "list"), 1) : zjoin(J, n, out, opt_s(&o, "half", nullptr), nz, z0, cnt, (float)opt_f(&o, "q", 2), (int)opt_i(&o, "turn", 0), (int64_t[]){wa, wb}, at);
+    const int rc = !n || (ap && !at) ? (fprintf(stderr, "zjoin: nothing to join, or no %s\n", ap ? ap : "list"), 1) : zjoin(J, n, out, opt_s(&o, "check", nullptr), (int)opt_i(&o, "again", 0), opt_s(&o, "half", nullptr), nz, z0, cnt, (float)opt_f(&o, "q", 2), (int)opt_i(&o, "turn", 0), (int64_t[]){wa, wb}, at);
     free(at), free(J);
     return rc;
 }
@@ -220,7 +269,7 @@ RECON_CMD(zjoin, cmd_zjoin, "the heights of a grid scan, blended where two have 
 
 int test_zjoin(void)
 {
-    char d[] = "/tmp/recon-zjoin-XXXXXX", p[2][64], m[64], out[64], hp[64], cmd[96];
+    char d[] = "/tmp/recon-zjoin-XXXXXX", p[2][64], m[64], out[64], hp[64], chk[64], cmd[96];
     if (!mkdtemp(d)) return 1;
     const int64_t S[3] = {160, 128, 140}, N = S[1] * S[2];   /* the second begins at slice 96: 64 slices in common */
     uint8_t *b = xmalloc((size_t)(S[0] * N)), *k = xmalloc((size_t)(40 * 32 * 35)), *o = xmalloc((size_t)(250 * N)), *hb = xmalloc((size_t)(125 * 64 * 70));
@@ -235,22 +284,53 @@ int test_zjoin(void)
         rc = !z || zarr_write(z, (int64_t[]){0, 0, 0}, S, b);
         if (z) zarr_close(z);
     }
-    for (int turn = 0; turn < 2 && !rc; turn++) {
+    for (int round = 0; round < 3 && !rc; round++) {   /* the third: the first height is taken to slice 129, the second from 110 on */
+        const int turn = round == 1;
+        const int64_t F[2] = {0, round == 2 ? 110 : 90}, T[2] = {round == 2 ? 130 : 160, 250};
+        for (int j = 0; j < 2; j++) J[j].from = round == 2 ? F[j] : 0, J[j].to = round == 2 ? T[j] : 0;
         for (int j = 0; j < 2; j++) snprintf(J[j].p, sizeof J[j].p, "%s", p[j]), snprintf(J[j].mp, sizeof J[j].mp, "%s", m), J[j].first = 90 * j;
-        snprintf(out, sizeof out, "%s/o%d", d, turn);
-        snprintf(hp, sizeof hp, "%s/h%d", d, turn);
-        rc = zjoin(J, 2, out, hp, 250, 0, 128, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}") || zjoin(J, 2, out, hp, 250, 128, 122, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}");   /* in two goes */
+        snprintf(out, sizeof out, "%s/o%d", d, round);
+        snprintf(hp, sizeof hp, "%s/h%d", d, round);
+        snprintf(chk, sizeof chk, "%s/c%d", d, round);
+        rc = zjoin(J, 2, out, chk, 0, hp, 250, 0, 128, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}") || zjoin(J, 2, out, chk, 0, hp, 250, 128, 122, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}");   /* in two goes */
+        size_t cn = 0;
+        char *ct = rc ? nullptr : (char *)read_all(chk, &cn), c0[80], c1[80];
+        static const char want[] = "0 128 0.0000 0.0000 0\n128 250 0.0000 0.0000 0\n";   /* lossless, and every layer looked at */
+        if (!ct || cn != sizeof want - 1 || memcmp(ct, want, cn)) fprintf(stderr, "zjoin: --check says something else\n"), rc = 1;
+        free(ct);
+        rc = rc || zjoin(J, 2, out, chk, 1, hp, 250, 0, 128, 0, turn, (int64_t[]){118, 125}, nullptr);
+        snprintf(c0, sizeof c0, "%s/1/0/0", out), snprintf(c1, sizeof c1, "%s/gone", d);
+        rc = rc || rename(c0, c1) || zjoin(J, 2, out, chk, 1, hp, 250, 128, 122, 0, turn, (int64_t[]){118, 125}, nullptr) || rename(c1, c0);
+        ct = rc ? nullptr : (char *)read_all(chk, &cn);
+        double g[5] = {0};
+        if (!ct || cn < 2 * sizeof want || memcmp(ct + sizeof want - 1, want, 24)) fprintf(stderr, "zjoin: --again says something else\n"), rc = 1;
+        else {
+            ct[cn - 1] = 0;
+            if (sscanf(strrchr(ct, '\n') + 1, "%lf %lf %lf %lf %lf", g, g + 1, g + 2, g + 3, g + 4) != 5 || g[0] != 128 || g[3] < 60 || g[4] < 1e5) fprintf(stderr, "zjoin: --again: a chunk that is gone is not told: %s\n", strrchr(ct, '\n') + 1), rc = 1;
+        }
+        free(ct);
+        snprintf(c0, sizeof c0, "%s/0/0/0", out);   /* the names under which chunk_out looks for the chunks */
+        if (access(c0, R_OK)) fprintf(stderr, "zjoin: no chunk %s\n", c0), rc = 1;
         zarr *z = rc ? nullptr : zarr_open(out, nullptr, 0);
         if (!z || zarr_read(z, (int64_t[]){0, 0, 0}, (int64_t[]){250, S[1], S[2]}, o)) rc = 1;
+        double ce[12] = {0};   /* one voxel lost, one there that should not be, one off by 100: told, each in its chunk */
+        uint8_t *hurt = xmalloc((size_t)(128 * N));
+        memcpy(hurt, o, (size_t)(128 * N));
+        hurt[5 * N + 3 * S[2] + 7] = 0, hurt[9 * N + 3 * S[2] + 139] = 90, hurt[9 * N + 3 * S[2] + 138] = 9, hurt[7 * N + 2] = (uint8_t)(o[7 * N + 2] + (o[7 * N + 2] > 120 ? -100 : 100));
+        cjob C = {.a = o, .b = hurt, .nz = 128, .ny = S[1], .nx = S[2], .cx = 2, .e = ce, .n = ce + 4, .far = ce + 8};
+        for (int i = 0; i < 2 && !rc; i++) chunk_err(&C, i);
+        const double v0 = o[5 * N + 3 * S[2] + 7];
+        if (!rc && (ce[8] != 1 + (v0 > 64) || ce[9] != 1 || ce[0] != v0 * v0 + 1e4 || ce[1] != 0)) fprintf(stderr, "zjoin: a hurt chunk is not told: %g %g %g %g\n", ce[8], ce[9], ce[0], ce[1]), rc = 1;
+        free(hurt);
         for (int64_t i = 0; !rc && i < 250; i++)
             for (int64_t y = 0; !rc && y < S[1]; y += 9) {
                 double v = 0, t = 0;
                 int keep = 0;
                 for (int j = 0; j < 2; j++) {
                     const int64_t q = i - 90 * j, own = turn ? S[0] - 1 - q : q, r = turn ? S[1] - 1 - y : y;
-                    if (q < 0 || q >= S[0]) continue;
+                    if (i < F[j] || i >= T[j]) continue;
                     const int u = !j && (own == 0 || own == S[0] - 1) ? 0 : 20 + 60 * j + (int)(own / 2) + (int)(r / 2);
-                    const double w = (fmin((double)q, (double)(S[0] - 1 - q)) + 0.5) * fmin(1, 0.01 + 0.99 * fmax(0, fmax(118 - (double)own, (double)own - 125)) / 24);
+                    const double w = (fmin((double)(i - F[j]), (double)(T[j] - 1 - i)) + 0.5) * fmin(1, 0.01 + 0.99 * fmax(0, fmax(118 - (double)own, (double)own - 125)) / 24);
                     keep |= own / 4 != 3, t += u ? w : 0, v += w * u;
                 }
                 const int e = keep ? (int)fmax(v / fmax(t, 1e-9) + 0.5, 1) : 0, g = o[i * N + y * S[2] + 79], x = o[i * N + y * S[2] + 80];

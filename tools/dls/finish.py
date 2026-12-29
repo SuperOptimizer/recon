@@ -13,13 +13,18 @@ def main():
     run(R, "zpyr", "--group", W + "/half", "--levels", 5, RECON_PYR_Q="0"); E = [run(R, "zpack", "--zarr", f"{W}/half/{l}", "--out", f"{W}/vol/{l + 1}", "--q", 1) for l in range(5)]   # each level a mean of the one before, all of voxels that were never packed
     e0 = [(float(x), float(m)) for f in glob.glob(W + "/log/join*.log") for x, m in re.findall(r"packing error rms ([\d.]+) levels over (\d+) voxels", open(f, errors="replace").read())]; err = [(sum(x * x * m for x, m in e0) / max(sum(m for _, m in e0), 1))**.5] + [float(re.search(r"rms ([\d.]+)", e)[1]) for e in E]; run(R, "zv3", "--group", W + "/vol", "--out", o, "--name", "/", "--source", a.url)
     size = [sum(os.path.getsize(os.path.join(d, f)) for d, _, l in os.walk(f"{o}/{k}") for f in l) / 1e6 for k in range(6)]; mb = lambda v: f"{v / 1e3:.1f} GB" if v > 999 else f"{v:.0f} MB" if v > 9.5 else f"{v:.1f} MB"; q0 = json.load(open(W + "/vol/0/.zarray"))["compressor"]["q"]
-    step = [(hs[i]["off"] - hs[i + 1]["off"]) / (hs[i]["y"] - hs[i + 1]["y"]) for i in range(len(hs) - 1)]; g = lambda f, e: (re.findall(e, open(f, errors="replace").read()) if os.path.exists(f) else [])[-1:] or [None]
+    step = [(hs[i]["off"] - hs[i + 1]["off"]) / (hs[i]["y"] - hs[i + 1]["y"]) for i in range(len(hs) - 1) if "cut" not in hs[i + 1]]; g = lambda f, e: (re.findall(e, open(f, errors="replace").read()) if os.path.exists(f) else [])[-1:] or [None]
     M = [g(f"{W}/log/mask{k}.log", r"scroll's edge ([\d.]+) % lies against the case .*?by slice at most ([\d.]+) %")[0] for k in ks]; C = [open(f"{W}/cal/{k}/calib.txt").read() for k in ks]; left = [re.findall(r"[xyz] ([\d.]+)", h["left"]) for h in hs[1:]]
+    cuts = []   # where the lab jack was moved between two parts of the scan: [the slice, the axis of the heights after it, the tilt between the parts in mrad]
+    for k, h in zip(ks, hs):
+        if "cut" in h: b = g(f"{W}/log/overlap{k}.0.log", r"slope along x (\S+), along y (\S+) ")[0]; cuts.append((h["cut"], -X0 - h["dx"], NY - 1 + Y0 + h["dy"], 1e3 * np.hypot(float(b[0]), float(b[1]))))
+    used = f", {len(hs)} of them used: the others add no slice" if len(hs) < J["shape"][0] else ""
+    more = "".join(f" From slice {c} on (the lab jack had been moved) the scroll sat {t:.1f} mrad differently: the two parts are laid on each other there and blended over 64 slices only, so a point 3000 voxels from the middle may jump by up to {3 * t:.0f} voxels along z." for c, _, _, t in cuts)
     at = json.load(open(o + "/zarr.json")); sc = lambda l: dict(path=str(l), coordinateTransformations=[dict(type="scale", scale=[um * 2**l] * 3), dict(type="translation", translation=[um * (2**l - 1) / 2] * 3)])
     at["attributes"] = dict(ome=dict(version="0.5", multiscales=[dict(name="/", axes=[dict(name=c, type="space", unit="micrometer") for c in "zyx"], datasets=[sc(l) for l in range(6)], type="mean", metadata=dict(downsampling_method="mean"))]),
-        recon=dict(created=time.strftime("%Y-%m-%dT%H:%M:%SZ", t), program="https://github.com/SuperOptimizer/recon", commit=a.commit, projections=a.url, facility="Diamond Light Source, beamline I12", energy_keV=kev, voxel_um=um, detector_distance_mm=round(J["detector_z"], 3), heights=J["shape"][0], lateral_positions=J["shape"][1], views_per_turn=3600, half_acquisition=True,
+        recon=dict(created=time.strftime("%Y-%m-%dT%H:%M:%SZ", t), program="https://github.com/SuperOptimizer/recon", commit=a.commit, projections=a.url, facility="Diamond Light Source, beamline I12", energy_keV=kev, voxel_um=um, detector_distance_mm=round(J["detector_z"], 3), heights=J["shape"][0], heights_used=[int(k) for k in ks], lateral_positions=J["shape"][1], views_per_turn=3600, half_acquisition=True,
             phase=dict(filter="paganin", delta_beta=float(a.db)), backprojection="two-level filtered backprojection along the diverging rays", box_from_axis_xy=[X0, NX, Y0, NY], box_rows="counted before the turn: row r of this volume is row NY - 1 - r of the box", axis_xy=[-X0, NY - 1 + Y0], z_runs="against the detector's rows", handedness="right, as in the published I12 volumes",
-            height_places=[dict(first_slice=h["first"], stage_mm=round(h["y"], 4), shift_xy=[round(h["dx"], 3), round(h["dy"], 3)], turn_deg=round(h["turn"], 5), row0=round(h["off"], 3)) for h in hs], edge_against_case_percent=[float(m[0]) if m else None for m in M]),
+            height_places=[dict(first_slice=h["first"], stage_mm=round(h["y"], 4), shift_xy=[round(h["dx"], 3), round(h["dy"], 3)], turn_deg=round(h["turn"], 5), magnified=round(h.get("s", 1), 7), row0=round(h["off"], 3)) for h in hs], parts_joined_at=[dict(slice=c, axis_xy_after=[round(x, 1), round(y, 1)], tilt_mrad=round(t, 2)) for c, x, y, t in cuts], edge_against_case_percent=[float(m[0]) if m else None for m in M]),
         recon_uint8_window_per_cm=[a.lo, a.hi], recon_uint8_kept_min=1, volcomp=dict(q_by_level={str(l): float(q0 if l == 0 else 1) for l in range(6)}, rms_error_by_level={str(l): round(err[l], 3) for l in range(6)}))
     json.dump(at, open(o + "/zarr.json", "w"), indent=1); d = lambda i: max(float(x[i]) for x in left) if left else 0; s = f"{np.mean(step):.3f}" if step else "-"
     open(o + "/README.md", "w").write(f"""# {a.scroll}: {um} um, {kev} keV, Diamond I12, reconstructed with recon
@@ -29,7 +34,7 @@ def main():
 ## Source
 
 {a.url}
-Made at Diamond Light Source, beamline I12, {J['ts_start'].strip()[:10]}: {J['shape'][0]} heights of {J['shape'][1]} lateral positions, {J['shape'][0] * J['shape'][1]} scans of 3600 views over a whole turn, {kev} keV, detector {J['detector_z']:.0f} mm behind the scroll by the scan's own record. The raw data is the Vesuvius Challenge's open data.
+Made at Diamond Light Source, beamline I12, {J['ts_start'].strip()[:10]}: {J['shape'][0]} heights of {J['shape'][1]} lateral positions{used}, {J['shape'][0] * J['shape'][1]} scans of 3600 views over a whole turn, {kev} keV, detector {J['detector_z']:.0f} mm behind the scroll by the scan's own record. The raw data is the Vesuvius Challenge's open data.
 
 ## How it was made
 
@@ -40,14 +45,14 @@ https://github.com/SuperOptimizer/recon{', commit ' + a.commit if a.commit else 
 3. Rings: each detector pixel's own offset, from the mean over all views of a turn.
 4. Phase: Paganin's filter, delta/beta {a.db}, no unsharp mask. 60, 125, 250 and 500 were compared on PHerc0842: 125 keeps the sheets apart, 250 and more blur them.
 5. Filtered backprojection along the diverging rays.
-6. The heights laid on one grid: shift, turn and place along z measured by 3-D correlation in the slices that both have; left over at most {d(0):.2f}, {d(1):.2f}, {d(2):.2f} voxels in x, y, z (robust standard deviation over patches). Where two heights have a slice they are blended, each by its distance to its own end; 57 slices of each height that a spot on the detector disturbs are taken from the height beside it.
+6. The heights laid on one grid: shift, turn and place along z measured by 3-D correlation in the slices that both have; left over at most {d(0):.2f}, {d(1):.2f}, {d(2):.2f} voxels in x, y, z (robust standard deviation over patches). Where two heights have a slice they are blended, each by its distance to its own end; 57 slices of each height that a spot on the detector disturbs are taken from the height beside it.{more}
 7. Mask: the scroll is kept with at most 24 voxels of air round it. The printed case and the film between case and scroll are 0{f', nothing nearer than {a.gap} voxels to the case is kept' if a.gap else '; where the scroll leans on the case it is kept up to it'}. Case and film are told from papyrus by their evenness. Kept voxels are at least 1 (before volcomp).
 
 Levels: 0 is {a.lo} and 255 is {a.hi} 1/cm.
 
 ## Axes
 
-z runs against the detector's rows, y down, x to the right: the same handedness as the published volumes of I12. This was checked by reconstructing raw slices of PHerc0172 and laying them over its published volume (20241024131838): only this orientation agrees. The scan turned about x {-X0}, y {NY - 1 + Y0}. Which end of the scroll is its top is not known from the scan.
+z runs against the detector's rows, y down, x to the right: the same handedness as the published volumes of I12. This was checked by reconstructing raw slices of PHerc0172 and laying them over its published volume (20241024131838): only this orientation agrees. The scan turned about x {-X0}, y {NY - 1 + Y0}{"".join(f"; from slice {c} on about x {x:.0f}, y {y:.0f}" for c, x, y, _ in cuts)}. Which end of the scroll is its top is not known from the scan.
 
 ## What to know before using it
 

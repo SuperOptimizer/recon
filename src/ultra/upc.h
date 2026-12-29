@@ -9,6 +9,7 @@ typedef struct {
     uint16_t *q;          /* upc_read_q of a pband container: the cells instead of f (f nullptr), value = cell[q]; free q and cell */
     float *cell;
     int ncell;
+    int plain;            /* cell[i] = i: the cells are the values */
 } upc_frames;
 /* decode frames 0 .. upto-1 (upto <= 0: all) of a container in memory / on disk, all rows (r1 <= r0) or rows [r0, r1).
    0 ok, -1 corrupt or unreadable. Caller frees F->f. */

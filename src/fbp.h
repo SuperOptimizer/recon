@@ -49,7 +49,7 @@ typedef struct {
                              between its two nearest bins, the direct mode moves U exactly) */
     int vtap;             /* row interpolation in v: 0 / 1 linear (two rows), a = 2 or 3: Lanczos-a over 2 a rows (the sinogram
                              device paths; bands widen by a - 1 rows each side) */
-    double fcut;          /* > 0: Hann apodisation of the ramp to 0 at fcut cycles per pixel (for a coarse output grid) */
+    double fcut;          /* > 0: Hann apodisation of the ramp to 0 at fcut cycles per pixel (for a coarse output grid; not for one that only takes up a difference in magnification) */
     /* derived by fbp_init */
     int *bin;
     double ph;            /* bin b is centred on angle ph + b 2 pi / nbin */

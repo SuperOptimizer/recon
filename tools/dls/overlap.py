@@ -18,8 +18,11 @@ def main():
             l, r = list(i), list(i); l[ax] -= 1; r[ax] += 1; u, v, w = c[tuple(l)], c[i], c[tuple(r)]; d.append(i[ax] - c.shape[ax] // 2 + .5 * (u - w) / (u - 2 * v + w))
         return z + PZ / 2, a.y0 + y + PX / 2, a.x0 + x + PX / 2, *d, s
     J = [(z, y, x) for z in range(0, a.nz - PZ + 1, PZ) for y in range(0, a.ny - PX + 1, 320) for x in range(0, a.nx - PX + 1, 320)]
-    with cf.ThreadPoolExecutor(16) as ex: M = np.array([m for m in ex.map(one, J) if m])
-    print(f"{len(M)} of {len(J)} patches usable, peaks {np.median(M[:, 6]):.0f} times the noise")
+    H = [[p for p in J if (p[0] // PZ + p[1] // 320 + p[2] // 320) % 2 == k] for k in (0, 1)]   # every other one, and the rest where these are few
+    with cf.ThreadPoolExecutor(16) as ex:
+        M = [m for m in ex.map(one, H[0]) if m]; J = H[0]
+        if len(M) < 400: M += [m for m in ex.map(one, H[1]) if m]; J = H[0] + H[1]
+    M = np.array(M); print(f"{len(M)} of {len(J)} patches usable, peaks {np.median(M[:, 6]):.0f} times the noise")
     if a.save: np.save(a.save, M)
     z, y, x, dz, dy, dx, _ = M.T; R = np.hypot(x, y).max(); fit = lambda f, q: least_squares(f, q, loss="soft_l1", f_scale=.3).x; rob = lambda v: 1.4826 * np.median(np.abs(v - np.median(v)))
     xy = lambda q: np.r_[q[0] - q[2] * y / R + q[3] * x / R - dx, q[1] + q[2] * x / R + q[3] * y / R - dy]; q = fit(xy, np.r_[np.median(dx), np.median(dy), 0, 0]); n = len(M); e = xy(q)

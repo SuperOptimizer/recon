@@ -8,7 +8,9 @@
 #include "calib.h"
 #include "prep.h"
 #include "recon.h"
+#include "nx.h"
 #include "upc.h"
+#include "wide.h"
 #include <math.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -325,8 +327,9 @@ RECON_CMD(stripes, cmd_stripes, "fixed-pattern column offsets (rings) of each pa
 /* recon rings: a static scan keeps every detector pixel at one radius of one slice, so a pixel whose response is off draws a ring there. The
    mean of a pixel's -log transmission over the whole turn changes smoothly along the row (what turns is smeared over all columns), so what
    it stands out by from the running median of its row (--width columns) is the pixel's own. Written per part to <cache>/rings_PART.zarr
-   (H x W, -log units); prep_open then divides the flats by it, for every command. Within 8 to 24 columns of the axis it fades out: there a
-   small thing of the object turns within a few columns and stands out too. */
+   (H x W, -log units); prep_open then divides the flats by it, for every command. Close to the axis a small thing of the object turns within
+   a few columns and stands out too: there (fading in from 24 to 8 columns) the median over --rows rows of the column is taken, which most of
+   the detector's offsets share and the object, that changes from row to row, does not. */
 typedef struct { const prep *P; const acq *A; int p; const acq_scan *S; double *sum; int64_t n; pthread_mutex_t mu; int bad; } ringjob;
 static void ring_file(void *u, int64_t j)
 {
@@ -334,10 +337,24 @@ static void ring_file(void *u, int64_t j)
     const int H = J->P->H, W = J->P->W;
     char path[1200];
     acq_file(&J->A->p[J->p], J->S, (int)j, path, sizeof path);
-    upc_frames F;
-    if (upc_read(path, &F, 0, 0, 0)) { J->bad = 1; return; }
+    upc_frames F = {0};
     float *s = xcalloc((size_t)H * W, sizeof *s);
-    for (int k = 0; k < F.n; k++) {
+    /* plain 16-bit frames: some rows of all the block's frames at a time, which stay in the cache from the reading to the sum */
+    enum { BAND = 32 };
+    const int raw = nx_is(path);
+    for (int r0 = 0; raw && r0 < H; r0 += BAND) {
+        const int r1 = r0 + BAND < H ? r0 + BAND : H;
+        const size_t o = (size_t)r0 * W, m = (size_t)(r1 - r0) * W;
+        const float *d = J->P->dark[J->p] + o, *f0 = J->P->flat0[J->p] + o, *f1 = J->P->flat1[J->p] ? J->P->flat1[J->p] + o : f0;
+        if (upc_read_q(path, &F, 0, r0, r1) || !F.q) { J->bad = 1, free(s); return; }
+        for (int k = 0; k < F.n; k++) {
+            const double w = prep_flat_w(J->P, J->p, J->S->t[(size_t)j * J->A->p[J->p].fpf + k]);
+            sub_log_flat(s + o, F.q + (size_t)k * m, d, f0, f1, (float)(1 - w), (float)w, m);
+        }
+        free(F.q), free(F.cell), F.q = nullptr, F.cell = nullptr;
+    }
+    if (!raw && upc_read(path, &F, 0, 0, 0)) { J->bad = 1, free(s); return; }
+    for (int k = 0; k < F.n && !raw; k++) {
         float *x = F.f + (size_t)k * H * W;
         prep_flat(J->P, J->p, J->S->t[(size_t)j * J->A->p[J->p].fpf + k], 0, H, x);
         for (size_t i = 0; i < (size_t)H * W; i++) s[i] -= logf(x[i] > 1e-4f ? x[i] : 1e-4f);
@@ -349,7 +366,7 @@ static void ring_file(void *u, int64_t j)
     free(s), free(F.f);
 }
 static int cmpfl(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
-typedef struct { const double *m; float *o; int W, half; double n, axis; } ringrow;
+typedef struct { const double *m; float *o, *e; int H, W, half, rows; double n, axis; } ringrow;
 static void ring_row(void *u, int64_t r)
 {
     const ringrow *R = u;
@@ -360,17 +377,29 @@ static void ring_row(void *u, int64_t r)
         const int k = i < h ? i : W - 1 - i < h ? W - 1 - i : h;   /* (the same number of columns on both sides) */
         for (int j = -k; j <= k; j++) w[j + k] = (float)(m[i + j] / R->n);
         qsort(w, (size_t)(2 * k + 1), sizeof *w, cmpfl);
+        o[i] = (float)(m[i] / R->n - w[k]);
+    }
+    free(w);
+}
+static void ring_axis(void *u, int64_t r)   /* after ring_row, from its copy R->e */
+{
+    const ringrow *R = u;
+    const int k = r < R->rows ? (int)r : R->H - 1 - r < R->rows ? (int)(R->H - 1 - r) : R->rows, a = (int)ceil(R->axis - 24), b = (int)floor(R->axis + 24);
+    float *w = xmalloc(sizeof(float) * (size_t)(2 * R->rows + 1));
+    for (int i = a < 0 ? 0 : a; i <= b && i < R->W; i++) {
         const double d = fabs(i - R->axis), f = d < 8 ? 0 : d < 24 ? (d - 8) / 16 : 1;
-        o[i] = (float)(f * (m[i] / R->n - w[k]));
+        for (int j = -k; j <= k; j++) w[j + k] = R->e[(size_t)(r + j) * R->W + i];
+        qsort(w, (size_t)(2 * k + 1), sizeof *w, cmpfl);
+        R->o[(size_t)r * R->W + i] = (float)(f * R->e[(size_t)r * R->W + i] + (1 - f) * (k < 8 ? 0 : w[k]));
     }
     free(w);
 }
 static int cmd_rings(int argc, char **argv)
 {
-    static const char *const known[] = {"scroll", "cache", "calib", "width", nullptr};
+    static const char *const known[] = {"scroll", "cache", "calib", "width", "rows", nullptr};
     const opts o = {argc, argv, known};
     const char *dir = opt_s(&o, "scroll", nullptr), *cal = opt_s(&o, "calib", nullptr), *cache = opt_s(&o, "cache", nullptr);
-    if (opt_check(&o, "--scroll DIR --calib FILE --cache DIR [--width 61]") || !dir || !cal || !cache) return 2;
+    if (opt_check(&o, "--scroll DIR --calib FILE --cache DIR [--width 61] [--rows 101]") || !dir || !cal || !cache) return 2;
     acq A;
     prep P;
     calib C;
@@ -381,28 +410,63 @@ static int cmd_rings(int argc, char **argv)
         if (!access(f, F_OK)) return fprintf(stderr, "rings: %s is there already: remove it to measure anew\n", f), 1;
     }
     if (prep_open(&P, &A, cache) || calib_read(cal, &A, &C)) return 1;
-    const int H = P.H, W = P.W, half = (int)opt_i(&o, "width", 61) / 2;
+    const int H = P.H, W = P.W, half = (int)opt_i(&o, "width", 61) / 2, rows = (int)opt_i(&o, "rows", 101) / 2;
     int rc = 0;
     for (int p = 0; p < A.np && !rc; p++) {
         const acq_scan *S = acq_find(&A.p[p], ACQ_PROJ, 0);
         if (!S || S->helical) { fprintf(stderr, "rings: part %s: no static scan (a helix: recon stripes)\n", A.p[p].name), rc = 1; break; }
         ringjob J = {&P, &A, p, S, xcalloc((size_t)H * W, sizeof(double)), 0, PTHREAD_MUTEX_INITIALIZER, 0};
         par_for((S->n + A.p[p].fpf - 1) / A.p[p].fpf, ring_file, &J);
-        float *g = xmalloc(sizeof(float) * (size_t)H * W);
-        ringrow R = {J.sum, g, W, half, (double)J.n, C.axis - C.off[p]};
-        if (!J.bad) par_for(H, ring_row, &R);
+        float *g = xmalloc(sizeof(float) * (size_t)H * W), *e = xmalloc(sizeof(float) * (size_t)H * W);
+        ringrow R = {J.sum, g, e, H, W, half, rows, (double)J.n, C.axis - C.off[p]};
+        if (!J.bad) par_for(H, ring_row, &R), memcpy(e, g, sizeof(float) * (size_t)H * W), par_for(H, ring_axis, &R);
+        free(e);
         double s = 0, mx = 0;
         for (size_t i = 0; i < (size_t)H * W && !J.bad; i++) s += (double)g[i] * g[i], mx = fmax(mx, fabs(g[i]));
         char f[1200];
         snprintf(f, sizeof f, "%s/rings_%s.zarr", cache, A.p[p].name);
         rc = J.bad || zf_write(f, "<f4", 2, (const int64_t[]){H, W}, nullptr, g, nullptr);
         printf("rings: part %s, %lld frames: rms %.3g (-log units), largest %.3g -> %s\n", A.p[p].name, (long long)J.n, sqrt(s / ((double)H * W)), mx, f);
+        for (size_t i = 0; i < (size_t)H * W && !rc; i++) g[i] = (float)(J.sum[i] / (double)J.n);
+        snprintf(f, sizeof f, "%s/mean_%s.zarr", cache, A.p[p].name);   /* the means themselves: to look into rings without the frames */
+        rc = rc || zf_write(f, "<f4", 2, (const int64_t[]){H, W}, nullptr, g, nullptr);
         free(g), free(J.sum);
     }
     prep_free(&P), acq_free(&A);
     return rc;
 }
-RECON_CMD(rings, cmd_rings, "each detector pixel's own offset (rings) of static scans: rings --scroll DIR --calib FILE --cache DIR [--width 61]");
+RECON_CMD(rings, cmd_rings, "each detector pixel's own offset (rings) of static scans: rings --scroll DIR --calib FILE --cache DIR [--width 61] [--rows 101]");
+
+/* wide.h's loops against plain ones, at lengths with and without a rest */
+static int test_wide(void)
+{
+    enum { N = 1003 };
+    static uint16_t x[N], r[N];
+    static float y[N], d[N], f0[N], f1[N], s[N];
+    static uint8_t u[N];
+    uint32_t g = 1;
+    for (int i = 0; i < N; i++) {
+        g = g * 1664525u + 1013904223u;
+        x[i] = i < 3 ? 65535 : (uint16_t)(g >> 16), y[i] = (float)(int32_t)g * 1e-7f, d[i] = 90 + i % 13;
+        f0[i] = i % 97 ? 20000 + 31 * (i % 501) : 0, f1[i] = i % 97 ? 21000 + 17 * (i % 303) : 0.5f, s[i] = (float)(i % 5);
+    }
+    int bad = 0;
+    for (int n = N - 40; n <= N; n++) {
+        static float z[N], l[N];
+        static uint64_t h[256], k[256];
+        u16_f32(z, x, (size_t)n), u16_reversed(r, x, (size_t)n), f32_u8(u, y, (size_t)n, -100, 0.9f);
+        memcpy(l, s, sizeof l), sub_log_flat(l, x, d, f0, f1, 0.3f, 0.7f, (size_t)n);
+        memset(h, 0, sizeof h), memset(k, 0, sizeof k), u8_count(h, u, (size_t)n);
+        for (int i = 0; i < n; i++) {
+            const double q = floor((y[i] + 100.0) * 0.9 + 0.5), fl = 0.3 * f0[i] + 0.7 * f1[i], t = fl > 1 ? fmax((x[i] - d[i]) / fl, 1e-4) : 1;
+            bad += z[i] != (float)x[i], bad += r[i] != x[n - 1 - i], bad += fabs(u[i] - fmin(fmax(q, 0), 255)) > (fabs((y[i] + 100.0) * 0.9 + 0.5 - rint((y[i] + 100.0) * 0.9 + 0.5)) < 1e-3);
+            bad += fabs(l[i] - (s[i] - log(t))) > 2e-6, k[u[i]]++;
+        }
+        bad += memcmp(h, k, sizeof h) != 0;
+    }
+    return bad;
+}
+RECON_TEST(wide);
 
 /* recon survey: measurements for the defect survey.
    beam: per sampled helix file (frame 0), TA's air level (columns 20..200) and the HA / TA ratio over their overlap (each row's

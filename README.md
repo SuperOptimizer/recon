@@ -282,10 +282,19 @@ A whole scroll:
     python3 tools/dls/grid.py URL_DIR SCAN.json WORK --box X0,NX,Y0,NY --axis C  # everything, height after height, into WORK/vol/0
     python3 tools/dls/finish.py WORK OUT_DIR --scroll NAME --url URL_DIR         # the pyramid, zarr v3, the metadata, a README
 
-`grid.py` fetches and measures the next height while it reconstructs this one, and masks and joins the one before; it needs some 330 GB of disk
-and one card (`--window GB`: the memory `vol` takes, 48 of 240 GB here), takes 8 to 10 minutes a height of 1604 x 6784 x 6912 voxels on an RTX 4090 D with 15 cores, and goes on where it
-broke. Each height is laid on the one before by the slices both have (shift, turn, place along z: a z shift of 0.72 slices measured and taken
-away left 0.004). `mask.py` tells the scroll from its printed case (as bright, but even) and from the film between them (as thin as a sheet, but
+`grid.py` fetches and measures the next height while it reconstructs this one, and masks and joins the one before; it needs some 400 GB of disk
+and one card (`--window GB`: the memory `vol` takes, 48 of 240 GB here), and goes on where it broke. Where the lab jack was moved between two
+parts of a scan (SCAN.json's subscans), the height after it is looked for with `coarse.py` first; `--skip N` leaves out a height that adds nothing.
+
+What is measured stays: WORK/keep holds the place and the mask of every height, written once and never over (another value stops the run). The disk is
+never filled: a fetch waits, between two frames, while less than 40 GB are left. Only `letgo.py` deletes a height's volume, and only when the
+next height is joined to it, the join has read its layers back from the disk and found them as it wrote them up to the packing (WORK/check.txt),
+and 104 slices of each overlap, of both heights, are in WORK/keep without loss. Blocks far outside a mask go before that, but not before
+`letgo.py WORK --seen N` has said that somebody looked at WORK/maskN.png.
+
+Each height is laid on the one before by the slices both have (shift, turn, magnification, place along z: a z shift of 0.72 slices measured and
+taken away left 0.004). A tilt is measured too but not taken away: in PHerc1455 it is under 0.03 mrad between the heights of one part and 1.4 mrad
+where the lab jack was moved, 4 slices at the scroll's edge; there the two are blended over 64 slices instead of all they have in common. `mask.py` tells the scroll from its printed case (as bright, but even) and from the film between them (as thin as a sheet, but
 alone); its pictures, WORK/maskN.png, are worth a look. `recon zjoin` blends the heights through the masks, and turns the whole half round about
 x: z against the detector's rows and y down is the published I12 volumes' orientation and handedness (raw slices of PHerc0172 laid over its
 published volume; here `vol` without `--flipy`, which would mirror it).

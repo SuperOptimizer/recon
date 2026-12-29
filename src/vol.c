@@ -79,6 +79,8 @@ typedef struct {
     long rz0, rz1;     /* the last run's slices so far */
     FILE *bin;         /* --bin4 FILE: the slices binned 4 x 4 x 4 on the way, as recon zbin does it afterwards */
     float *binned;
+    void (*tally)(void *u, const uint8_t *b, int nz);   /* called with each slab, on the stage thread */
+    void *tu;
     uint8_t *region;   /* --region FILE: a byte for each column of chunks (ny / 128 x nx / 128); where it is 0 the chunks stay absent (0). --bin4 has all */
 } stager;
 typedef struct { const uint8_t *b; float *f; size_t plane; int64_t by, bx, nx; } binjob;
@@ -133,6 +135,7 @@ static void *st_stage(void *a)
         pthread_mutex_init(&J.mu, nullptr);
         par_for(S->nband, st_cband, &J);
         pthread_mutex_destroy(&J.mu);
+        if (S->tally) S->tally(S->tu, S->buf[s], S->bn[s]);
         if (S->bin) {
             binjob B = {.b = S->buf[s], .f = S->binned, .plane = (size_t)S->ny * S->nx, .by = S->ny / 4, .bx = S->nx / 4, .nx = S->nx};
             const size_t n = (size_t)B.by * B.bx * (S->bn[s] / 4);
@@ -490,6 +493,13 @@ static void u8slice(void *a, int64_t k)
     const u8job *U = a;
     f32_u8(U->u + (size_t)k * U->n, U->v + (size_t)k * U->n, U->n, U->l, U->s);
 }
+typedef struct { vq *q; int ny, nx; double cx, cy, rad, *t; } tallyjob;
+static void tally(void *a, const uint8_t *b, int nz)
+{
+    const tallyjob *T = a;
+    const double t = now_s();
+    vq_slab(T->q, b, nz, T->ny, T->nx, T->cx, T->cy, T->rad), *T->t += now_s() - t;
+}
 /* --flipy 1: each slice's rows reversed, in place */
 typedef struct { float *v; int ny, nx; } flipjob;
 static void flip_slice(void *a, int64_t z)
@@ -636,7 +646,10 @@ static int cmd_vol(int argc, char **argv)
     FILE *f32 = opt_s(&o, "f32", nullptr) ? fopen(opt_s(&o, "f32", nullptr), "wb") : nullptr;
     if (opt_s(&o, "f32", nullptr) && !f32) return fprintf(stderr, "vol: cannot write %s\n", opt_s(&o, "f32", nullptr)), 1;
     vq Q = {0};
-    double host_slot = 0, host_u8 = 0, host_vq = 0;   /* the slab loop's host work: waiting for a stager slot, the u8 window, tallies */
+    double host_vq = 0;
+    tallyjob TJ = {.q = &Q, .ny = bny, .nx = bnx, .cx = -R0.x0 / dx, .cy = -wy0 / dx, .rad = X.axis / dx, .t = &host_vq};
+    S.tally = tally, S.tu = &TJ;
+    double host_slot = 0, host_u8 = 0;   /* the slab loop's host work: waiting for a stager slot, the u8 window, tallies */
     for (long z = 0; z < nz && !rc; z += slab) {
         if (slab_done(list, z)) continue;
         if (lim > 0 && done && (now_s() - t0) * (done + 1) / done > lim) {
@@ -741,7 +754,11 @@ static int cmd_vol(int argc, char **argv)
         R.Z0 = Z0 + z, R.nz = (int)(nz - z < slab ? nz - z : slab);
         if (pz0 >= 0 && (z != pz1 || z / CZ != pz0 / CZ) && (rc = st_block(&S, &pz0, &pz1))) break;
         rbox_stat st;
-        if ((rc = rctx_box(&X, &G, &R, &bo, v, &st))) break;
+        const int dev8 = lo < hi && !f32 && !flipy && X.fine >= 1;   /* the bytes made on the device */
+        const double t8 = now_s();
+        if (dev8) bo.u8 = st_slot(&S), bo.u8l = (float)lo, bo.u8s = (float)(255 / (hi - lo)), host_slot += now_s() - t8;
+        rc = rctx_box(&X, &G, &R, &bo, v, &st), bo.u8 = nullptr;
+        if (rc) break;
         if (flipy) par_for(R.nz, flip_slice, &(flipjob){.v = v, .ny = bny, .nx = bnx});
         if (!Z) {   /* the first slab: the window, then the array */
             if (!(lo < hi)) window_of(v, R.nz, bny, bnx, -R0.x0 / dx, -wy0 / dx, X.axis / dx, 0.0005, 0.9995, &lo, &hi);
@@ -765,16 +782,14 @@ static int cmd_vol(int argc, char **argv)
             S.Z = Z;
             printf("vol: window %.5g .. %.5g 1/cm\n", lo, hi);
         }
-        /* the host's share of a slab, between two of the device's: the u8 window (par_for over slices: one thread took ~0.4 s of a
-           16-slice slab) and the quality tallies; host_s sums them (the device waits) */
+        /* the host's share of a slab, between two of the device's: the u8 window where the device does not make the bytes (par_for over slices:
+           one thread took ~0.4 s of a 16-slice slab); the quality tallies are the stage thread's */
         const double th = now_s();
         uint8_t *ub = st_slot(&S);
         const double tslot = now_s();
         u8job U = {.v = v, .u = ub, .n = plane, .s = (float)(255 / (hi - lo)), .l = (float)lo};
-        par_for(R.nz, u8slice, &U);
-        const double tu8 = now_s();
-        vq_slab(&Q, ub, R.nz, bny, bnx, -R0.x0 / dx, -wy0 / dx, X.axis / dx);
-        host_slot += tslot - th, host_u8 += tu8 - tslot, host_vq += now_s() - tu8;
+        if (!dev8) par_for(R.nz, u8slice, &U);
+        host_slot += tslot - th, host_u8 += now_s() - tslot;
         if (f32 && (fseeko(f32, (off_t)z * plane * 4, SEEK_SET) || fwrite(v, sizeof(float), (size_t)R.nz * plane, f32) != (size_t)R.nz * plane)) {
             fprintf(stderr, "vol: cannot write the f32 box\n"), rc = 1;
             break;
@@ -797,7 +812,7 @@ static int cmd_vol(int argc, char **argv)
     if (Z) zarr_close(Z);
     rctx_fcache_free(fc);
     rctx_qwin_free(qw), rctx_qwin_free(qs), rctx_qwin_free(qn);
-    printf("vol: host work between slabs: %.1f s waiting for a stager slot, %.1f s the u8 window, %.1f s quality tallies\n", host_slot, host_u8, host_vq);
+    printf("vol: host work between slabs: %.1f s waiting for a stager slot, %.1f s the u8 window; %.1f s quality tallies beside them\n", host_slot, host_u8, host_vq);
     obs_report(&sum, "vol");
     vq_report(&Q, lo, hi);
     if (f32 && fclose(f32)) rc = 1;

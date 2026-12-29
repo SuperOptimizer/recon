@@ -891,7 +891,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
             const int *off;
             float *s = gpipe_sinograms(J.gpu, &nb, &W, &off);
             bo->sino(bo->u, s, nb, W, G, R);
-        } else if (J.gpu && !bo->qout) rc |= gpipe_read(J.gpu, vol);
+        } else if (J.gpu && !bo->qout) rc |= gpipe_read(J.gpu, vol, bo->u8, bo->u8l, bo->u8s);
     }
     const double el = now_s() - J.t0;
     if (bo->verbose) {

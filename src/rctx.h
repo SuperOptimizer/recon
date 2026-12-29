@@ -57,6 +57,8 @@ typedef struct {
     /* bp 3 (raw sinograms): called with the device sinograms (nz x nbin x W) before the pipeline is freed */
     void (*sino)(void *u, float *d_sino, int nbin, int W, const fbp_geo *G, const fbp_roi *R);
     void *u;
+    uint8_t *u8;        /* the device sends the box here as bytes, (v - u8l) u8s, and not to vol (not with --fine) */
+    float u8l, u8s;
 } rbox_opt;
 typedef struct { int64_t frames; double seconds, decode_s; obs o; } rbox_stat;
 

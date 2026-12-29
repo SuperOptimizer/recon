@@ -42,7 +42,7 @@ def keep_mask(i):   # a slice at a time: the memory of the whole at once took a 
         for z in range(NS // 4): b.append(c.compress(np.packbits(np.frombuffer(f.read(n), np.uint8) > 0).tobytes()))   # n is a multiple of 8
     once(f"{i}.mask.z", b"".join(b) + c.flush())
 def get(i):
-    if not os.path.exists(f"{W}/raw/{i}"): room(f"the fetch of height {i}", SPARE + 20e9, lambda: sum(d.isdigit() and int(d) < i for d in os.listdir(W + "/raw")) > 1)   # one height ahead; what a stopped run left of a later one does not count
+    if not os.path.exists(f"{W}/raw/{i}"): room(f"the fetch of height {i}", SPARE + 20e9, lambda: sum(d.isdigit() and int(d) < i and written(d) < .35 * NS for d in os.listdir(W + "/raw")) > 1)   # one height ahead, and one more once the volume in work is a third through: it gives its rows back
     for k in range(200):
         t = time.time()
         if subprocess.run([sys.executable, "-I", H + "/fetch.py", a.url, a.json, str(i), f"{W}/raw/{i}", "256:1900", str(a.conns)], stdout=open(f"{W}/log/fetch{i}.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, LEAVE=str(SPARE))).returncode == 0: say(f"height {i} here:", open(f"{W}/log/fetch{i}.log").read().strip().split("\n")[-1]); return

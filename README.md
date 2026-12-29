@@ -223,7 +223,7 @@ plain Python / POSIX sh and take their locations from the environment:
 | `PROJ_ROOT` | the projection containers (`ultra proj` output), one directory per scroll | `proj` |
 | `RECON_TOOLS` | this repository's `tools/ink` (shell scripts) | the script's directory |
 | `RECON_BIN` | the recon binary | `recon` |
-| `PY` | Python with numpy (and torch, scipy, Pillow where a script needs them) | `python3` |
+| `PY` | Python with numpy (and torch, scipy, Pillow, opencv-python-headless where a script needs them) | `python3` |
 
 The shell scripts that run GPU jobs take a lock file (`/tmp/ultra-train.0.lock`) and wait while `/tmp/ultra-card0.hold` exists,
 the convention of the machine they were written on; change or remove that if you run elsewhere.

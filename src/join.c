@@ -4,7 +4,8 @@
    nonzero = keep). Where two heights have the slice, they are blended, each by its distance to its own end: no seam in level or in noise. What no
    mask of the slice keeps becomes 0, what is kept at least 1. --z0 / --n write a range of whole chunk layers, so that a height can go as soon as its
    layers are written. --turn 1: the whole turned half round about x: slice and row counted from the other end of each height (FIRST stays the slice
-   of the whole that the height's first written one is); two flips, so left stays left. --weak A:B: slices A .. B of each height, counted in its own
+   of the whole that the height's first written one is); two flips, so left stays left. A voxel that is 0 in one height is not there (chunks outside
+   its mask are deleted): the other height has it alone. --weak A:B: slices A .. B of each height, counted in its own
    file, count for next to nothing where another height has them (a spot on the detector: a ring there in every height). --half DIR: the whole at half
    the size too, means of 2 x 2 x 2 of the voxels before they are packed, volcomp lossless: a pyramid that starts there holds nothing of level 0's loss. */
 #include "recon.h"
@@ -70,8 +71,9 @@ static void join_slice(void *u, int64_t k)
             Q->kept[k] += e - x;
             if (n == 1) for (int64_t i = x; i < e; i++) d[i] = s[0][at + i] ? s[0][at + i] : 1;
             else for (int64_t i = x; i < e; i++) {
-                float v = 0.5f;
-                for (int h = 0; h < n; h++) v += w[h] * s[h][at + i];
+                float v = 0.5f, no = 0;
+                for (int h = 0; h < n; h++) v += w[h] * s[h][at + i], no += s[h][at + i] ? 0 : w[h];
+                if (no > 0 && no < 0.9999f) v = (v - 0.5f) / (1 - no) + 0.5f;
                 d[i] = (uint8_t)(v < 1 ? 1 : v > 255 ? 255 : v);
             }
         }
@@ -247,10 +249,11 @@ int test_zjoin(void)
                 for (int j = 0; j < 2; j++) {
                     const int64_t q = i - 90 * j, own = turn ? S[0] - 1 - q : q, r = turn ? S[1] - 1 - y : y;
                     if (q < 0 || q >= S[0]) continue;
+                    const int u = !j && (own == 0 || own == S[0] - 1) ? 0 : 20 + 60 * j + (int)(own / 2) + (int)(r / 2);
                     const double w = (fmin((double)q, (double)(S[0] - 1 - q)) + 0.5) * fmin(1, 0.01 + 0.99 * fmax(0, fmax(118 - (double)own, (double)own - 125)) / 24);
-                    keep |= own / 4 != 3, t += w, v += w * (!j && (own == 0 || own == S[0] - 1) ? 0 : 20 + 60 * j + (int)(own / 2) + (int)(r / 2));
+                    keep |= own / 4 != 3, t += u ? w : 0, v += w * u;
                 }
-                const int e = keep ? (int)fmax(v / t + 0.5, 1) : 0, g = o[i * N + y * S[2] + 79], x = o[i * N + y * S[2] + 80];
+                const int e = keep ? (int)fmax(v / fmax(t, 1e-9) + 0.5, 1) : 0, g = o[i * N + y * S[2] + 79], x = o[i * N + y * S[2] + 80];
                 if (abs(g - e) > 1 || x || (keep && !g)) fprintf(stderr, "zjoin: turn %d slice %lld row %lld: %d, not %d; outside the mask %d\n", turn, (long long)i, (long long)y, g, e, x), rc = 1;
             }
         if (z) zarr_close(z);

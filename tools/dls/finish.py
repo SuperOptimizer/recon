@@ -18,7 +18,7 @@ def main():
     at = json.load(open(o + "/zarr.json")); sc = lambda l: dict(path=str(l), coordinateTransformations=[dict(type="scale", scale=[um * 2**l] * 3), dict(type="translation", translation=[um * (2**l - 1) / 2] * 3)])
     at["attributes"] = dict(ome=dict(version="0.5", multiscales=[dict(name="/", axes=[dict(name=c, type="space", unit="micrometer") for c in "zyx"], datasets=[sc(l) for l in range(6)], type="mean", metadata=dict(downsampling_method="mean"))]),
         recon=dict(created=time.strftime("%Y-%m-%dT%H:%M:%SZ", t), program="https://github.com/SuperOptimizer/recon", commit=a.commit, projections=a.url, facility="Diamond Light Source, beamline I12", energy_keV=kev, voxel_um=um, detector_distance_mm=round(J["detector_z"], 3), heights=J["shape"][0], lateral_positions=J["shape"][1], views_per_turn=3600, half_acquisition=True,
-            phase=dict(filter="paganin", delta_beta=float(a.db)), backprojection="two-level filtered backprojection along the diverging rays", box_from_axis_xy=[X0, NX, Y0, NY], z_runs="against the detector's rows", handedness="right, as in the published I12 volumes",
+            phase=dict(filter="paganin", delta_beta=float(a.db)), backprojection="two-level filtered backprojection along the diverging rays", box_from_axis_xy=[X0, NX, Y0, NY], box_rows="counted before the turn: row r of this volume is row NY - 1 - r of the box", axis_xy=[-X0, NY - 1 + Y0], z_runs="against the detector's rows", handedness="right, as in the published I12 volumes",
             height_places=[dict(first_slice=h["first"], stage_mm=round(h["y"], 4), shift_xy=[round(h["dx"], 3), round(h["dy"], 3)], turn_deg=round(h["turn"], 5), row0=round(h["off"], 3)) for h in hs], edge_against_case_percent=[float(m[0]) if m else None for m in M]),
         recon_uint8_window_per_cm=[a.lo, a.hi], recon_uint8_kept_min=1, volcomp=dict(q_by_level={str(l): float(q0 if l == 0 else 1) for l in range(6)}, rms_error_by_level={str(l): round(err[l], 3) for l in range(6)}))
     json.dump(at, open(o + "/zarr.json", "w"), indent=1); d = lambda i: max(float(x[i]) for x in left) if left else 0; s = f"{np.mean(step):.3f}" if step else "-"
@@ -47,7 +47,7 @@ Levels: 0 is {a.lo} and 255 is {a.hi} 1/cm.
 
 ## Axes
 
-z runs against the detector's rows, y down, x to the right: the same handedness as the published volumes of I12. This was checked by reconstructing raw slices of PHerc0172 and laying them over its published volume (20241024131838): only this orientation agrees. Which end of the scroll is its top is not known from the scan.
+z runs against the detector's rows, y down, x to the right: the same handedness as the published volumes of I12. This was checked by reconstructing raw slices of PHerc0172 and laying them over its published volume (20241024131838): only this orientation agrees. The scan turned about x {-X0}, y {NY - 1 + Y0}. Which end of the scroll is its top is not known from the scan.
 
 ## What to know before using it
 

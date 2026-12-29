@@ -34,10 +34,13 @@ LOCK = threading.Lock()
 def save():
     with LOCK: json.dump(S, open(W + "/state.t", "w"), indent=1); os.replace(W + "/state.t", W + "/state.json")
 def join(upto, nz, last=False):   # layers that are whole
-    e = nz if last else upto // 128 * 128
+    e = nz if last else upto // 128 * 128; g = S.get("good")   # [Z, N], when heights are made again (taken out of made and done): the layers from slice Z to N stand already
+    if g: e, nz = min(e, g[0]), max(nz, g[1])
     if e <= S["joined"]: return
     with open(W + "/list.txt", "w") as g: g.write("".join(f"{W}/h/{i} {S['h'][str(i)]['first']} {W}/h/{i}.mask\n" for i in range(a.start, n) if os.path.exists(f"{W}/h/{i}.mask")))
-    say(run(f"join{S['joined']}", R, "zjoin", "--list", W + "/list.txt", "--out", W + "/vol/0", "--half", W + "/half/0", "--nz", nz, "--z0", S["joined"], "--n", e - S["joined"], "--q", a.q, "--turn", 1, *(["--weak", a.weak] if a.weak else [])).strip().split("\n")[-1]); S["joined"] = e; S["nz"] = nz; save()
+    say(run(f"join{S['joined']}", R, "zjoin", "--list", W + "/list.txt", "--out", W + "/vol/0", "--half", W + "/half/0", "--nz", nz, "--z0", S["joined"], "--n", e - S["joined"], "--q", a.q, "--turn", 1, *(["--weak", a.weak] if a.weak else [])).strip().split("\n")[-1]); S["joined"] = e; S["nz"] = nz
+    if g and e == g[0]: S["joined"] = g[1]; del S["good"]
+    save()
 def height(i, e):
     while shutil.disk_usage(W).free < 1.1 * .8 * NS * NY * NX and any(not x.done() for x in e): time.sleep(5)   # room for this height: the joins make it
     h = S["h"].get(str(i)) or dict(dx=0., dy=0., turn=0., off=0.); h["y"] = stage(i); known = "first" in h   # its place, if measured, stays: later heights hang on it
@@ -58,7 +61,9 @@ def height(i, e):
     if not a.keep_raw: shutil.rmtree(f"{W}/raw/{i}")
 def mask(i):
     run(f"zbin{i}", R, "zbin", "--zarr", f"{W}/h/{i}", "--out", f"{W}/h/{i}.f32")
-    say("  " + run(f"mask{i}", sys.executable, "-I", H + "/mask.py", f"{W}/h/{i}.f32", NS // 4, NY // 4, NX // 4, f"{W}/h/{i}.mask").strip().replace("\n", "\n   ")); os.remove(f"{W}/h/{i}.f32"); os.replace(f"{W}/h/{i}.mask.png", f"{W}/mask{i}.png")
+    s = run(f"mask{i}", sys.executable, "-I", H + "/mask.py", f"{W}/h/{i}.f32", NS // 4, NY // 4, NX // 4, f"{W}/h/{i}.mask"); say("  " + s.strip().replace("\n", "\n   "))
+    if "DOUBT" in s: raise SystemExit(f"height {i}: the mask is in doubt; nothing of the height is deleted: look at h/{i}.mask.png")
+    os.remove(f"{W}/h/{i}.f32"); os.replace(f"{W}/h/{i}.mask.png", f"{W}/mask{i}.png")
     k = np.fromfile(f"{W}/h/{i}.mask", np.uint8).reshape(NS // 4, NY // 4, NX // 4); k = np.pad(k, ((0, -len(k) % 32), (0, 0), (0, 0))); k = k.reshape(len(k) // 32, 32, NY // 128, 32, NX // 128, 32).any((1, 3, 5))
     for z, y, x in np.argwhere(~k):   # chunks outside the scroll: half the disk
         try: os.remove(f"{W}/h/{i}/{z}/{y}/{x}")
@@ -67,7 +72,7 @@ def mask(i):
 def after(i):   # the mask, and the layers that are whole: beside the next height
     h = S["h"][str(i)]
     if not os.path.exists(f"{W}/h/{i}.masked"): mask(i)
-    if i + 1 < n: join(int(h["first"] + (h["y"] - stage(i + 1)) * a.mm - 24), h["first"] + NS)   # the layers that the next height does not reach
+    if i + 1 < n: join(10**9 if S.get("good") and i + 1 in S["done"] else int(h["first"] + (h["y"] - stage(i + 1)) * a.mm - 24), h["first"] + NS)   # the layers that the next height does not reach
     for k in range(a.start, i):   # heights that no layer to come reaches
         if os.path.exists(f"{W}/h/{k}") and S["h"][str(k)]["first"] + NS <= S["joined"]: shutil.rmtree(f"{W}/h/{k}"); [os.remove(f"{W}/h/{k}.{e}") for e in ("mask", "masked")]
     S["done"].append(i); save(); say(f"height {i} done, {(time.time() - T0) / 60:.1f} min, free {shutil.disk_usage(W).free / 1e9:.0f} GB")

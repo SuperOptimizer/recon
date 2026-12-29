@@ -98,9 +98,19 @@ def place(i):   # where a height lies: against the one before, as soon as that o
         if hi - lo < m + 20: raise SystemExit(f"height {i}: only {hi - lo} slices in common with the one before")
         far = jack(i) != jack(b); f = z - p["ga"]   # the slices of the height before
         if far: f = min(max(f, 128), NS // 128 * 128 - 256); z = p["ga"] + f
-        while b not in S["made"] and written(b) < f + m + (128 if far else 0): time.sleep(3)
+        def slices():   # of the height before: on the disk already
+            while b not in S["made"] and written(b) < f + m + (128 if far else 0): time.sleep(3)
+        def cut(*x):   # of the height before, which may break off meanwhile and be made again: then of the new one
+            while True:
+                slices(); whole = b in S["made"]
+                try: return run(f"cutA{i}", R, *x)
+                except SystemExit as e:
+                    if whole: raise
+                    say(f"height {b} is not there to lay height {i} on; once it is made ({str(e).strip()[-120:]})")
+                    while b not in S["made"]: time.sleep(3)
+        slices()
         if far:   # the lab jack was moved: a shift too large for the fine measurement is looked for first
-            vol(i, f"{i}.try", z, m, h); run(f"cutA{i}", R, "zbin", "--zarr", f"{W}/h/{b}", "--z0", f - 128, "--nz", m + 256, "--out", f"{SHM}/A.f32"); run(f"cutB{i}", R, "zbin", "--zarr", f"{W}/h/{i}.try", "--out", f"{SHM}/B.f32")
+            vol(i, f"{i}.try", z, m, h); cut("zbin", "--zarr", f"{W}/h/{b}", "--z0", f - 128, "--nz", m + 256, "--out", f"{SHM}/A.f32"); run(f"cutB{i}", R, "zbin", "--zarr", f"{W}/h/{i}.try", "--out", f"{SHM}/B.f32")
             s = run(f"coarse{i}", sys.executable, H + "/coarse.py", f"{SHM}/A.f32", f"{SHM}/B.f32", m // 4 + 64, m // 4, NY // 4, NX // 4); say("  the jack moved: " + s.strip().replace("\n", "; ")); g = lambda e: float(re.search(e + r" (-?[\d.]+)", s)[1])
             if int(re.search(r"(\d+) of", s)[1]) < 8: raise SystemExit(f"height {i}: its place after the jack moved is not found")
             h["dx"] += g("dx"); h["dy"] += g("dy"); h["off"] -= g("dz"); [os.remove(f"{SHM}/{x}.f32") for x in "AB"]
@@ -111,7 +121,7 @@ def place(i):   # where a height lies: against the one before, as soon as that o
                 say(f"height {i}: no trial beside the height before ({str(x).strip()[-200:]}); after it")
                 while b not in S["made"]: time.sleep(3)
                 vol(i, f"{i}.try", z, m, h)
-            run(f"cutA{i}", R, "zraw", "--zarr", f"{W}/h/{b}", "--z0", f, "--nz", m, "--out", f"{SHM}/A.u8"); run(f"cutB{i}", R, "zraw", "--zarr", f"{W}/h/{i}.try", "--out", f"{SHM}/B.u8")
+            cut("zraw", "--zarr", f"{W}/h/{b}", "--z0", f, "--nz", m, "--out", f"{SHM}/A.u8"); run(f"cutB{i}", R, "zraw", "--zarr", f"{W}/h/{i}.try", "--out", f"{SHM}/B.u8")
             s = run(f"overlap{i}.{t}", sys.executable, H + "/overlap.py", f"{SHM}/A.u8", f"{SHM}/B.u8", m, NY, NX, X0, Y0); [say("  " + l) for l in s.split("\n")[:4]]; g = lambda e: float(re.search(e + r" (-?[\d.]+)", s)[1]); k = int(re.search(r"(\d+) of", s)[1])
             if k < 60: raise SystemExit(f"height {i}: only {k} patches agree with the height before")
             e = float(re.search(r"scale (\S+)", s)[1])   # each height's calibration has its own magnification, up to 3e-4 from the next one's (PHerc1455): a voxel at the scroll's edge

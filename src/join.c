@@ -5,7 +5,8 @@
    mask of the slice keeps becomes 0, what is kept at least 1. --z0 / --n write a range of whole chunk layers, so that a height can go as soon as its
    layers are written. --turn 1: the whole turned half round about x: slice and row counted from the other end of each height (FIRST stays the slice
    of the whole that the height's first written one is); two flips, so left stays left. --weak A:B: slices A .. B of each height, counted in its own
-   file, count for next to nothing where another height has them (a spot on the detector: a ring there in every height). */
+   file, count for next to nothing where another height has them (a spot on the detector: a ring there in every height). --half DIR: the whole at half
+   the size too, means of 2 x 2 x 2 of the voxels before they are packed, volcomp lossless: a pyramid that starts there holds nothing of level 0's loss. */
 #include "recon.h"
 #include "ultra/zarr.h"
 #include <math.h>
@@ -101,7 +102,38 @@ static void join_box(const jin *J, int n, int turn, int64_t z, int64_t k, int64_
     if (b[3] > nx) b[3] = nx;
 }
 
-static int zjoin(jin *J, int n, const char *out, int64_t nz, int64_t z0, int64_t cnt, float q, int turn, const int64_t weak[2], const char *attrs)
+typedef struct { const uint8_t *a, *b; int64_t n; double e[256], m[256]; } ejob;
+static void err_part(void *u, int64_t k)
+{
+    ejob *Q = u;
+    uint64_t e = 0, m = 0;
+    for (int64_t i = Q->n * k / 256; i < Q->n * (k + 1) / 256; i++) { const int d = Q->a[i] ? Q->a[i] - Q->b[i] : 0; e += (uint64_t)(d * d), m += Q->a[i] != 0; }
+    Q->e[k] = (double)e, Q->m[k] = (double)m;
+}
+double u8_sqerr(const uint8_t *a, const uint8_t *b, int64_t n, double *count)
+{
+    ejob Q = {.a = a, .b = b, .n = n};
+    double e = 0;
+    par_for(256, err_part, &Q);
+    for (int k = 0; k < 256; k++) e += Q.e[k], *count += Q.m[k];
+    return e;
+}
+
+typedef struct { const uint8_t *o; uint8_t *h; int64_t nz, ny, nx; } hjob;
+static void half_slice(void *u, int64_t k)   /* slice k of the half: rounded means, of fewer voxels at an odd end */
+{
+    const hjob *Q = u;
+    const int64_t hy = (Q->ny + 1) / 2, hx = (Q->nx + 1) / 2, N = Q->ny * Q->nx, dz = 2 * k + 1 < Q->nz ? N : 0;
+    for (int64_t y = 0; y < hy; y++) {
+        const uint8_t *a = Q->o + 2 * k * N + 2 * y * Q->nx, *b = 2 * y + 1 < Q->ny ? a + Q->nx : a;   /* a voxel that is not there: the one beside it again, which leaves the mean as it is */
+        uint8_t *d = Q->h + (k * hy + y) * hx;
+        for (int64_t x = 0; x < Q->nx / 2; x++)
+            d[x] = (uint8_t)((a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1] + a[dz + 2 * x] + a[dz + 2 * x + 1] + b[dz + 2 * x] + b[dz + 2 * x + 1] + 4) / 8);
+        if (Q->nx % 2) d[hx - 1] = (uint8_t)((a[Q->nx - 1] + b[Q->nx - 1] + a[dz + Q->nx - 1] + b[dz + Q->nx - 1] + 2) / 4);
+    }
+}
+
+static int zjoin(jin *J, int n, const char *out, const char *half, int64_t nz, int64_t z0, int64_t cnt, float q, int turn, const int64_t weak[2], const char *attrs)
 {
     int rc = 0;
     for (int j = 0; j < n && !rc; j++) {
@@ -117,8 +149,11 @@ static int zjoin(jin *J, int n, const char *out, int64_t nz, int64_t z0, int64_t
     }
     const int64_t ny = J[0].sh[1], nx = J[0].sh[2], N = ny * nx;
     zarr *W = rc ? nullptr : zarr_create_c(out, 0, (int64_t[]){nz, ny, nx}, (int[]){128, 128, 128}, ZARR_VOLCOMP, q, J[0].um, attrs);
-    if (!W) rc = 1;
-    uint8_t *o = rc ? nullptr : xmalloc((size_t)N * 128);
+    const int64_t hs[3] = {(nz + 1) / 2, (ny + 1) / 2, (nx + 1) / 2};
+    zarr *H = rc || !half ? nullptr : zarr_create_c(half, 0, hs, (int[]){128, 128, 128}, ZARR_VOLCOMP, 0, J[0].um * 2, attrs);
+    if (!W || (half && !H)) rc = 1;
+    uint8_t *o = rc ? nullptr : xmalloc((size_t)N * 128), *h = rc || !half ? nullptr : xmalloc((size_t)(hs[1] * hs[2]) * 64), *back = rc ? nullptr : xmalloc((size_t)N * 128);
+    double se = 0, sn = 0;
     double kept = 0, tot = 0, lim = 0;
     recon_mem_avail(&lim);
     zarr_cache_cap((int64_t)(lim / 12));   /* a height's chunk layer lies across two of the whole's: decoded once where it fits */
@@ -134,24 +169,27 @@ static int zjoin(jin *J, int n, const char *out, int64_t nz, int64_t z0, int64_t
             if (zarr_read(J[j].z, (int64_t[]){turn ? J[j].first + J[j].sh[0] - b : a - J[j].first, c[0], c[2]}, (int64_t[]){b - a, by, bx}, J[j].b)) fprintf(stderr, "zjoin: cannot read %s\n", J[j].p), rc = 1;
         }
         jjob Q = {.J = J, .n = n, .turn = turn, .weak = weak, .z = z, .nz = k, .ny = ny, .nx = nx, .y0 = c[0], .y1 = c[1], .x0 = c[2], .x1 = c[3], .o = o};
-        if (!rc) par_for(k, join_slice, &Q), rc = zarr_write(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, o) != 0;
+        if (!rc) par_for(k, join_slice, &Q), rc = zarr_write(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, o) || zarr_read(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, back);
+        if (!rc) se += u8_sqerr(o, back, k * N, &sn);
+        if (!rc && H) par_for((k + 1) / 2, half_slice, &(hjob){o, h, k, ny, nx}), rc = zarr_write(H, (int64_t[]){z / 2, 0, 0}, (int64_t[]){(k + 1) / 2, hs[1], hs[2]}, h) != 0;
         for (int64_t i = 0; i < k; i++) kept += (double)Q.kept[i], tot += (double)N;
         for (int j = 0; j < n; j++) free(J[j].b), J[j].b = nullptr;
     }
-    if (!rc) printf("zjoin: slices %lld .. %lld of %lld, kept %.2f %% of the box -> %s (%s)\n", (long long)z0, (long long)(z0 + cnt - 1), (long long)nz, 100 * kept / (tot > 0 ? tot : 1), out, zarr_codec(W));
+    if (!rc) printf("zjoin: slices %lld .. %lld of %lld, kept %.2f %% of the box -> %s (%s); packing error rms %.3f levels over %.0f voxels\n", (long long)z0, (long long)(z0 + cnt - 1), (long long)nz, 100 * kept / (tot > 0 ? tot : 1), out, zarr_codec(W), sn > 0 ? sqrt(se / sn) : 0, sn);
     if (W) zarr_close(W);
-    free(o);
+    if (H) zarr_close(H);
+    free(o), free(h), free(back);
     for (int j = 0; j < n; j++) { if (J[j].z) zarr_close(J[j].z); free(J[j].mask), J[j].z = nullptr, J[j].mask = nullptr; }
     return rc;
 }
 
 static int cmd_zjoin(int argc, char **argv)
 {
-    static const char *const known[] = {"list", "out", "nz", "z0", "n", "q", "turn", "weak", "attrs", nullptr};
+    static const char *const known[] = {"list", "out", "nz", "z0", "n", "q", "turn", "weak", "attrs", "half", nullptr};
     const opts o = {argc, argv, known};
     const char *l = opt_s(&o, "list", nullptr), *out = opt_s(&o, "out", nullptr), *ap = opt_s(&o, "attrs", nullptr);
     const int64_t nz = opt_i(&o, "nz", 0), z0 = opt_i(&o, "z0", 0), cnt = opt_i(&o, "n", nz - z0);
-    if (opt_check(&o, "--list FILE (lines: ZARR FIRST [MASK.u8]) --out OUT.zarr --nz SLICES [--z0 Z --n N (whole layers of 128)] [--q 2] [--turn 1] [--weak A:B] [--attrs FILE.json]") || !l || !out || nz < 1) return 2;
+    if (opt_check(&o, "--list FILE (lines: ZARR FIRST [MASK.u8]) --out OUT.zarr --nz SLICES [--z0 Z --n N (whole layers of 128)] [--q 2] [--turn 1] [--weak A:B] [--attrs FILE.json] [--half HALF.zarr]") || !l || !out || nz < 1) return 2;
     if (z0 < 0 || z0 % 128 || cnt < 1 || z0 + cnt > nz || (cnt % 128 && z0 + cnt != nz)) return fprintf(stderr, "zjoin: --z0 / --n: whole layers of 128 slices inside the volume\n"), 2;
     long long wa = 0, wb = -1;
     const char *ws = opt_s(&o, "weak", nullptr);
@@ -172,7 +210,7 @@ static int cmd_zjoin(int argc, char **argv)
     size_t an = 0;
     char *at = ap ? (char *)read_all(ap, &an) : nullptr;
     if (at) at = realloc(at, an + 1), at[an] = 0;
-    const int rc = !n || (ap && !at) ? (fprintf(stderr, "zjoin: nothing to join, or no %s\n", ap ? ap : "list"), 1) : zjoin(J, n, out, nz, z0, cnt, (float)opt_f(&o, "q", 2), (int)opt_i(&o, "turn", 0), (int64_t[]){wa, wb}, at);
+    const int rc = !n || (ap && !at) ? (fprintf(stderr, "zjoin: nothing to join, or no %s\n", ap ? ap : "list"), 1) : zjoin(J, n, out, opt_s(&o, "half", nullptr), nz, z0, cnt, (float)opt_f(&o, "q", 2), (int)opt_i(&o, "turn", 0), (int64_t[]){wa, wb}, at);
     free(at), free(J);
     return rc;
 }
@@ -180,10 +218,10 @@ RECON_CMD(zjoin, cmd_zjoin, "the heights of a grid scan, blended where two have 
 
 int test_zjoin(void)
 {
-    char d[] = "/tmp/recon-zjoin-XXXXXX", p[2][64], m[64], out[64], cmd[96];
+    char d[] = "/tmp/recon-zjoin-XXXXXX", p[2][64], m[64], out[64], hp[64], cmd[96];
     if (!mkdtemp(d)) return 1;
     const int64_t S[3] = {160, 128, 140}, N = S[1] * S[2];   /* the second begins at slice 96: 64 slices in common */
-    uint8_t *b = xmalloc((size_t)(S[0] * N)), *k = xmalloc((size_t)(40 * 32 * 35)), *o = xmalloc((size_t)(250 * N));
+    uint8_t *b = xmalloc((size_t)(S[0] * N)), *k = xmalloc((size_t)(40 * 32 * 35)), *o = xmalloc((size_t)(250 * N)), *hb = xmalloc((size_t)(125 * 64 * 70));
     snprintf(m, sizeof m, "%s/m.u8", d);
     for (int64_t i = 0; i < 40 * 32 * 35; i++) k[i] = i % 35 < 20 && i / (32 * 35) != 3;   /* keeps the columns below 80, not a height's slices 12 .. 15 */
     int rc = write_all(m, k, 40 * 32 * 35);
@@ -198,7 +236,8 @@ int test_zjoin(void)
     for (int turn = 0; turn < 2 && !rc; turn++) {
         for (int j = 0; j < 2; j++) snprintf(J[j].p, sizeof J[j].p, "%s", p[j]), snprintf(J[j].mp, sizeof J[j].mp, "%s", m), J[j].first = 90 * j;
         snprintf(out, sizeof out, "%s/o%d", d, turn);
-        rc = zjoin(J, 2, out, 250, 0, 128, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}") || zjoin(J, 2, out, 250, 128, 122, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}");   /* in two goes */
+        snprintf(hp, sizeof hp, "%s/h%d", d, turn);
+        rc = zjoin(J, 2, out, hp, 250, 0, 128, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}") || zjoin(J, 2, out, hp, 250, 128, 122, 0, turn, (int64_t[]){118, 125}, "{\"note\": \"t\"}");   /* in two goes */
         zarr *z = rc ? nullptr : zarr_open(out, nullptr, 0);
         if (!z || zarr_read(z, (int64_t[]){0, 0, 0}, (int64_t[]){250, S[1], S[2]}, o)) rc = 1;
         for (int64_t i = 0; !rc && i < 250; i++)
@@ -215,8 +254,17 @@ int test_zjoin(void)
                 if (abs(g - e) > 1 || x || (keep && !g)) fprintf(stderr, "zjoin: turn %d slice %lld row %lld: %d, not %d; outside the mask %d\n", turn, (long long)i, (long long)y, g, e, x), rc = 1;
             }
         if (z) zarr_close(z);
+        z = rc ? nullptr : zarr_open(hp, nullptr, 0);   /* the half: rounded means of the whole, which is lossless here */
+        if (!z || zarr_read(z, (int64_t[]){0, 0, 0}, (int64_t[]){125, 64, 70}, hb)) rc = 1;
+        for (int64_t i = 0; !rc && i < 125 * 64 * 70; i++) {
+            const int64_t c = i / (64 * 70) * 2 * N + i / 70 % 64 * 2 * S[2] + i % 70 * 2;
+            int v = 4;
+            for (int k2 = 0; k2 < 8; k2++) v += o[c + (k2 >> 2) * N + (k2 >> 1 & 1) * S[2] + (k2 & 1)];
+            if (hb[i] != v / 8) fprintf(stderr, "zjoin: the half at %lld: %d, not %d\n", (long long)i, hb[i], v / 8), rc = 1;
+        }
+        if (z) zarr_close(z);
     }
-    free(o), free(b), free(k), free(J);
+    free(hb), free(o), free(b), free(k), free(J);
     snprintf(cmd, sizeof cmd, "rm -r %s", d);
     if (system(cmd)) rc = 1;
     return rc;

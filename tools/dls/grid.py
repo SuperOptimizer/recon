@@ -37,7 +37,7 @@ def join(upto, nz, last=False):   # layers that are whole
     e = nz if last else upto // 128 * 128
     if e <= S["joined"]: return
     with open(W + "/list.txt", "w") as g: g.write("".join(f"{W}/h/{i} {S['h'][str(i)]['first']} {W}/h/{i}.mask\n" for i in range(a.start, n) if os.path.exists(f"{W}/h/{i}.mask")))
-    say(run(f"join{S['joined']}", R, "zjoin", "--list", W + "/list.txt", "--out", W + "/vol/0", "--nz", nz, "--z0", S["joined"], "--n", e - S["joined"], "--q", a.q, "--turn", 1, *(["--weak", a.weak] if a.weak else [])).strip().split("\n")[-1]); S["joined"] = e; S["nz"] = nz; save()
+    say(run(f"join{S['joined']}", R, "zjoin", "--list", W + "/list.txt", "--out", W + "/vol/0", "--half", W + "/half/0", "--nz", nz, "--z0", S["joined"], "--n", e - S["joined"], "--q", a.q, "--turn", 1, *(["--weak", a.weak] if a.weak else [])).strip().split("\n")[-1]); S["joined"] = e; S["nz"] = nz; save()
 def height(i, e):
     while shutil.disk_usage(W).free < 1.1 * .8 * NS * NY * NX and any(not x.done() for x in e): time.sleep(5)   # room for this height: the joins make it
     h = S["h"].get(str(i)) or dict(dx=0., dy=0., turn=0., off=0.); h["y"] = stage(i); known = "first" in h   # its place, if measured, stays: later heights hang on it

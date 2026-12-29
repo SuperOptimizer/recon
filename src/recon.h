@@ -21,6 +21,7 @@ typedef struct { const char *name; int (*fn)(int, char **); const char *help; } 
 int recon_threads(void);
 /* run fn(u, i) for i in [0, n) on recon_threads() threads, dynamic schedule; returns when all are done */
 void par_for(int64_t n, void (*fn)(void *, int64_t), void *u);
+double u8_sqerr(const uint8_t *a, const uint8_t *b, int64_t n, double *count);   /* sum of (a - b)^2 where a is not 0, *count += how many: join.c */
 double now_s(void);   /* monotonic seconds */
 void *xmalloc(size_t n);   /* aborts on failure */
 void *xcalloc(size_t n, size_t k);

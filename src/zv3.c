@@ -4,6 +4,7 @@
 #include "recon.h"
 #include "ultra/zarr.h"
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -150,3 +151,30 @@ static int cmd_zpyr(int argc, char **argv)
     return zarr_pyramid(g, (int)opt_i(&o, "levels", 6)) != 0;
 }
 RECON_CMD(zpyr, cmd_zpyr, "levels 1.. of a v2 pyramid by 2x mean (volcomp keeps its codec): zpyr --group G [--levels 6]");
+
+/* recon zpack: a u8 zarr's voxels into a v2 volcomp array at another q, layer by layer (a lossless level into the one that is kept) */
+static int cmd_zpack(int argc, char **argv)
+{
+    static const char *const known[] = {"zarr", "out", "q", nullptr};
+    const opts o = {argc, argv, known};
+    const char *p = opt_s(&o, "zarr", nullptr), *out = opt_s(&o, "out", nullptr);
+    if (opt_check(&o, "--zarr IN --out OUT.zarr [--q 1]") || !p || !out) return 2;
+    zarr *Z = zarr_open(p, nullptr, 0);
+    if (!Z) return 1;
+    const int64_t *s = zarr_shape(Z), n[3] = {s[0], s[1], s[2]};
+    zarr *W = zarr_create_c(out, 0, n, (int[]){128, 128, 128}, ZARR_VOLCOMP, (float)opt_f(&o, "q", 1), zarr_voxel_um(Z), nullptr);
+    uint8_t *b = xmalloc((size_t)(n[1] * n[2]) * 128);
+    int rc = !W;
+    double e = 0, m = 0;
+    uint8_t *c = xmalloc((size_t)(n[1] * n[2]) * 128);
+    for (int64_t z = 0; z < n[0] && !rc; z += 128) {
+        const int64_t k[3] = {n[0] - z < 128 ? n[0] - z : 128, n[1], n[2]}, at[3] = {z, 0, 0};
+        rc = zarr_read(Z, at, k, b) || zarr_write(W, at, k, b) || zarr_read(W, at, k, c);
+        if (!rc) e += u8_sqerr(b, c, k[0] * k[1] * k[2], &m);
+    }
+    if (!rc) printf("zpack: %lld x %lld x %lld -> %s (%s); error over the voxels that are not 0: rms %.3f levels\n", (long long)n[0], (long long)n[1], (long long)n[2], out, zarr_codec(W), m > 0 ? sqrt(e / m) : 0);
+    if (W) zarr_close(W);
+    zarr_close(Z), free(b), free(c);
+    return rc;
+}
+RECON_CMD(zpack, cmd_zpack, "a u8 zarr into a v2 volcomp array at another q, with the error it makes: zpack --zarr IN --out OUT.zarr [--q 1]");

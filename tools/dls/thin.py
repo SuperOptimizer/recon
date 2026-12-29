@@ -12,8 +12,9 @@ def meta(d): return json.load(open(d + "/.zarray"))
 def slices(v, z, n, t): run("zraw", "--zarr", v, "--z0", z, "--nz", n, "--out", t); a = np.fromfile(t, np.uint8).reshape(n, *meta(v)["shape"][1:]); os.remove(t); return a
 def main():
     W = os.path.abspath(sys.argv[1]); last = "--last" in sys.argv; lock = open(W + "/thin.lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX); S = json.load(open(W + "/state.json")); H, V, T = W + "/half", W + "/vol", W + "/thin.tmp"
-    D = json.load(open(W + "/thin.json")) if os.path.exists(W + "/thin.json") else dict(layers=0, sq=0., n=0.); a = D["layers"]; nz = S["nz"]; hz = (nz + 1) // 2   # layers: of half/1, 512 slices of the volume each
-    if last and S["joined"] != nz: raise SystemExit("the volume is not whole yet")
+    D = json.load(open(W + "/thin.json")) if os.path.exists(W + "/thin.json") else dict(layers=0, sq=0., n=0.); a = D["layers"]; nz = S.get("nz", 0); hz = (nz + 1) // 2   # layers: of half/1, 512 slices of the volume each
+    if not nz and not last: return   # the first join is not done yet
+    if last and (not nz or S["joined"] != nz): raise SystemExit("the volume is not whole yet")
     b = math.ceil(hz / 256) if last else S["joined"] // 512
     if b > a:
         shutil.rmtree(T, True); os.makedirs(T + "/g/0"); m = meta(H + "/0"); m["shape"][0] = min(hz, 256 * b) - 256 * a; json.dump(m, open(T + "/g/0/.zarray", "w")); shutil.copy(H + "/0/.zattrs", T + "/g/0/.zattrs")

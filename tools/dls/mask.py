@@ -118,7 +118,11 @@ def main():
         z = 8 * k; m = mat[z][C]; kp = keep[z][C] > 0; c = up(case, z); g = m & ~kp & ~c; e = g & dilate(even[max(z - 8, 0):z + 9][(np.s_[:],) + C].any(0), 4); g &= ~e; n = g & (edt(~c) <= 8) if c.any() else g & False; g &= ~n
         i = g & (edt(edt(~np.pad(kp, 24)) <= 20) > 20)[24:-24, 24:-24]; cut[k] = (m & kp).sum(), (m & c & ~kp).sum(), e.sum(), n.sum(), g.sum(), i.sum()
     each(f, len(cut)); q = cut.sum(0); print("bright ground, percent of what is kept of it: case %.1f, film and even skin %.1f, uneven within 32 voxels of the case %.2f, uneven elsewhere %.3f, of that within the scroll's outline %.4f (at most %.3f in a slice)" % (*(100 * q[1:6] / max(q[0], 1)), 100 * (cut[:, 5] / np.maximum(cut[:, 0], 1)).max()))
-    if any(keep[e].any() for e in (np.s_[:, 0], np.s_[:, -1], np.s_[:, :, 0], np.s_[:, :, -1])): print("THE BOX CUTS what is kept: a larger --box")
+    side = np.flatnonzero(keep[:, 0].any(1) | keep[:, -1].any(1) | keep[:, :, 0].any(1) | keep[:, :, -1].any(1)); big = 0   # the largest piece, in a slice, that reaches the box's side
+    for z in side[np.unique(np.linspace(0, len(side) - 1, 24).astype(int))] if len(side) else []:
+        l = nd.label(keep[z])[0]; n = np.bincount(l.ravel()); e = np.unique(np.concatenate([l[0], l[-1], l[:, 0], l[:, -1]])); big = max(big, n[e[e > 0]].max(initial=0))
+    if big > 10000: print(f"THE BOX CUTS what is kept, slices {4 * side[0]} .. {4 * side[-1]}, a piece of {16 * big} pixels: a larger --box")   # 10000 of 4 x 4 voxels: .1 cm2
+    elif len(side): print(f"a scrap of at most {16 * big} pixels reaches the box's side in slices {4 * side[0]} .. {4 * side[-1]}")
     if st[:, 2].sum() > .15 * st[:, 1].sum(): print("DOUBT: so much of the edge lies against the case that some of the scroll was taken for it")
     shots(B, t, keep, a)
 def shots(B, t, keep, a):

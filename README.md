@@ -279,12 +279,15 @@ between the views. `make GPU=860` builds for a card older than the default (sm_8
 A whole scroll:
 
     python3 tools/dls/quick.py URL_DIR SCAN.json OUT                             # a coarse slice of every height, from 0.2 GB each: the box to take, the axis
+    ROW=1400 AXIS2=495,530 python3 tools/dls/quick.py URL_DIR SCAN.json OUT.1400 # the same at another detector row, and at 1800: a scroll can bulge between slices
+    python3 tools/dls/region.py WORK X0,NX,Y0,NY OUT OUT.1400 OUT.1800           # how near the case comes to the box; which blocks of each height are worth writing
     python3 tools/dls/grid.py URL_DIR SCAN.json WORK --box X0,NX,Y0,NY --axis C  # everything, height after height, into WORK/vol/0
     python3 tools/dls/finish.py WORK OUT_DIR --scroll NAME --url URL_DIR         # the pyramid, zarr v3, the metadata, a README
 
 `grid.py` fetches and measures the next height while it reconstructs this one, and masks and joins the one before; it needs some 400 GB of disk
 and one card (`--window GB`: the memory `vol` takes, 48 of 240 GB here), and goes on where it broke. Where the lab jack was moved between two
-parts of a scan (SCAN.json's subscans), the height after it is looked for with `coarse.py` first; `--skip N` leaves out a height that adds nothing.
+parts of a scan (SCAN.json's subscans), the height after it is looked for with `coarse.py` first; `--skip N` leaves out a height that adds nothing. It stops when papyrus reaches the
+box's side: then the box was too small, and what is outside is lost.
 
 What is measured stays: WORK/keep holds the place and the mask of every height, written once and never over (another value stops the run). The disk is
 never filled: a fetch waits, between two frames, while less than 40 GB are left. Only `letgo.py` deletes a height's volume, and only when the

@@ -1,6 +1,7 @@
 """What a grid scan's heights leave behind, and the only place where they are deleted; grid.py calls it after each join.
 
   letgo.py WORK [--seen N ..]   (--seen: the pictures of these heights' masks were looked at and are right)
+  letgo.py WORK --whole         (every height is joined: the last one, which has no next one, may go as the others do)
 
 A height's volume goes when all of this holds:
   - its mask and its place are in WORK/keep, where nothing is written over;
@@ -37,8 +38,8 @@ def trim(k):   # a block that is gone reads as 0: there the join takes the other
         if os.path.exists(p): b += os.stat(p).st_blocks * 512; os.remove(p); n += 1
     open(f"{W}/h/{k}.trimmed", "w").close(); print(f"height {k}: {n} blocks further than {RIM} from its mask are deleted, {b / 1e9:.0f} GB; {near.mean() * 100:.0f} % of its blocks stay")
 def why_not(k, t):
-    if t is None: return "it is the last"
-    for i in (k, t):
+    if t is None and not (WHOLE and S["joined"] == S["nz"]): return "it is the last"
+    for i in (k, t) if t is not None else (k,):
         for e in ("mask.z", "place.json"):
             if not os.path.exists(f"{W}/keep/{i}.{e}"): return f"keep/{i}.{e} is not there"
     end = first[k] + NS
@@ -52,7 +53,7 @@ def why_not(k, t):
 if __name__ == "__main__":
     W = os.path.abspath(sys.argv[1]); lock = open(W + "/keep/lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)   # one at a time
     S = json.load(open(W + "/state.json")); L = sorted(int(k) for k in S["h"] if "first" in S["h"][k]); first = {k: S["h"][str(k)]["first"] for k in L}; X0, NX, Y0, NY = S["box"]
-    NS = 1604; seen = {}; since = int(open(W + "/since").read()) if os.path.exists(W + "/since") else 0   # slices joined before there was a check
+    NS = 1604; seen = {}; WHOLE = "--whole" in sys.argv; since = int(open(W + "/since").read()) if os.path.exists(W + "/since") else 0   # slices joined before there was a check
     if os.path.exists(W + "/check.txt"):
         for l in open(W + "/check.txt"): v = [float(x) for x in l.split()]; seen[int(v[0])] = v[1:]
     for k in map(int, sys.argv[3:] if sys.argv[2:3] == ["--seen"] else []):
@@ -62,5 +63,5 @@ if __name__ == "__main__":
         if not os.path.exists(f"{W}/h/{k}/recon_slabs.txt") or k not in S["made"]: continue
         t = L[a + 1] if a + 1 < len(L) else None; w = why_not(k, t)
         if w: print(f"height {k} stays: {w}"); trim(k); continue
-        z = (first[t] + first[k] + NS) // 2 - CUT // 2; cut(k, f"{k}-{t}.of{k}", z); cut(t, f"{k}-{t}.of{t}", z)
-        shutil.rmtree(f"{W}/h/{k}"); [os.path.exists(f"{W}/h/{k}{e}") and os.remove(f"{W}/h/{k}{e}") for e in (".mask", ".masked", ".trimmed")]; print(f"height {k} is deleted: joined, read back, and slices {z} .. {z + CUT - 1} of the whole kept of it and of height {t}")
+        if t is not None: z = (first[t] + first[k] + NS) // 2 - CUT // 2; cut(k, f"{k}-{t}.of{k}", z); cut(t, f"{k}-{t}.of{t}", z)
+        shutil.rmtree(f"{W}/h/{k}"); [os.path.exists(f"{W}/h/{k}{e}") and os.remove(f"{W}/h/{k}{e}") for e in (".mask", ".masked", ".trimmed")]; print(f"height {k} is deleted: joined, read back" + (f", and slices {z} .. {z + CUT - 1} of the whole kept of it and of height {t}" if t is not None else ""))

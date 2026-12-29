@@ -42,7 +42,7 @@ def keep_mask(i):   # a slice at a time: the memory of the whole at once took a 
         for z in range(NS // 4): b.append(c.compress(np.packbits(np.frombuffer(f.read(n), np.uint8) > 0).tobytes()))   # n is a multiple of 8
     once(f"{i}.mask.z", b"".join(b) + c.flush())
 def get(i):
-    if not os.path.exists(f"{W}/raw/{i}"): room(f"the fetch of height {i}", SPARE + 20e9, lambda: len(os.listdir(W + "/raw")) > 1)   # one height ahead
+    if not os.path.exists(f"{W}/raw/{i}"): room(f"the fetch of height {i}", SPARE + 20e9, lambda: sum(d.isdigit() and int(d) < i for d in os.listdir(W + "/raw")) > 1)   # one height ahead; what a stopped run left of a later one does not count
     for k in range(200):
         t = time.time()
         if subprocess.run([sys.executable, "-I", H + "/fetch.py", a.url, a.json, str(i), f"{W}/raw/{i}", "256:1900", str(a.conns)], stdout=open(f"{W}/log/fetch{i}.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, LEAVE=str(SPARE))).returncode == 0: say(f"height {i} here:", open(f"{W}/log/fetch{i}.log").read().strip().split("\n")[-1]); return
@@ -56,7 +56,7 @@ def stage(i):   # mm; the two stages the sample stands on move in turns
     b = h5py.File(f"{W}/nxs/{i}.nxs", "r")["entry1/before_scan/ss1"]; return jack(i) + sum(float(np.ravel(b[k][()])[0]) for k in ("ss1_y1", "ss1_y3"))
 def vol(i, name, z0, nz, h, *more):
     if name == str(i) and (i in S["made"] or os.path.exists(f"{W}/keep/{i}.mask.z")): raise SystemExit(f"height {i} is made already: it is not written over")
-    shutil.rmtree(f"{W}/h/{name}", True); os.path.exists(f"{W}/h/{name}.masked") and os.remove(f"{W}/h/{name}.masked"); shutil.rmtree(f"{W}/h/{name}.stage", True); return run(name, R, "vol", "--scroll", f"{W}/raw/{i}", "--calib", f"{W}/cal/{i}/calib.txt", "--cache", f"{W}/cal/{i}", "--out", f"{W}/h/{name}", "--z0", f"{z0 - h['off']:.4f}", "--nz", nz, "--x0", f"{X0 * h.get('s', 1) + h['dx']:.4f}", "--y0", f"{Y0 * h.get('s', 1) + h['dy']:.4f}", "--dx", f"{h.get('s', 1):.7f}", "--nx", NX, "--ny", NY, "--turn", f"{h['turn']:.6f}", "--delta-beta", a.db, "--window", a.window, "--lo", a.lo, "--hi", a.hi, "--codec", "blosc", "--stage", "ram", *more, env={"RECON_QWIN_PAGEABLE": "1", **HALF} if name.endswith(".try") else None)
+    shutil.rmtree(f"{W}/h/{name}", True); os.path.exists(f"{W}/h/{name}.masked") and os.remove(f"{W}/h/{name}.masked"); shutil.rmtree(f"{W}/h/{name}.stage", True); return run(name, R, "vol", "--scroll", f"{W}/raw/{i}", "--calib", f"{W}/cal/{i}/calib.txt", "--cache", f"{W}/cal/{i}", "--out", f"{W}/h/{name}", "--z0", f"{z0 - h['off']:.4f}", "--nz", nz, "--x0", f"{X0 * h.get('s', 1) + h['dx']:.4f}", "--y0", f"{Y0 * h.get('s', 1) + h['dy']:.4f}", "--dx", f"{h.get('s', 1):.7f}", "--nx", NX, "--ny", NY, "--turn", f"{h['turn']:.6f}", "--delta-beta", a.db, "--window", a.window, "--lo", a.lo, "--hi", a.hi, "--codec", "blosc", "--stage", "ram", *(["--region", f"{W}/region/{i}.u8"] if name == str(i) and os.path.exists(f"{W}/region/{i}.u8") else []), *more, env={"RECON_QWIN_PAGEABLE": "1", **HALF} if name.endswith(".try") else None)
 def written(i):   # the slices of a height in work that are on the disk
     try: return 16 * len(open(f"{W}/h/{i}/recon_slabs.txt").read().split())
     except FileNotFoundError: return 0
@@ -134,6 +134,11 @@ def mask(i):
         if not os.path.exists(f"{SHM}/{i}.f32"): run(f"zbin{i}", R, "zbin", "--zarr", f"{W}/h/{i}", "--out", f"{SHM}/{i}.f32")   # of a run that broke
         s = run(f"mask{i}", sys.executable, "-I", H + "/mask.py", f"{SHM}/{i}.f32", NS // 4, NY // 4, NX // 4, m, env=HALF); say("  " + s.strip().replace("\n", "\n   "))
         if "DOUBT" in s: raise SystemExit(f"height {i}: the mask is in doubt and is not kept; nothing of the height is deleted: look at h/{i}.mask.png")
+        if "THE BOX CUTS" in s and not os.path.exists(f"{W}/keep/{i}.cut_ok"): raise SystemExit(f"height {i}: what the mask keeps reaches the box's side: papyrus is lost there. A larger --box, or keep/{i}.cut_ok where it is no papyrus; nothing of the height is joined or deleted")
+        if os.path.exists(f"{W}/region/{i}.u8"):   # what the volume was written of: the mask is drawn from all of the box
+            g = np.fromfile(f"{W}/region/{i}.u8", np.uint8).reshape(NY // 128, NX // 128) > 0; k = np.memmap(m, np.uint8, "r", shape=(NS // 4, NY // 4, NX // 4)); u = np.zeros_like(g)
+            for z in range(NS // 4): u |= k[z].reshape(NY // 128, 32, NX // 128, 32).any((1, 3))
+            if (u & ~g).any(): raise SystemExit(f"height {i}: the mask keeps something in {(u & ~g).sum()} columns of chunks that region/{i}.u8 left out: take that file away and make the height again")
         os.replace(m + ".png", f"{W}/mask{i}.png"); keep_mask(i); [os.path.exists(f"{SHM}/{i}.{e}") and os.remove(f"{SHM}/{i}.{e}") for e in ("whole", "f32")]
     open(f"{W}/h/{i}.masked", "w").close()
 def probe(i):   # the middle 512 slices of one height with their mask, to look at before the whole scroll is paid for; what was measured on its frames stays
@@ -155,6 +160,7 @@ def main():
     if NX % 128 or NY % 128: raise SystemExit("--box: sizes that are multiples of 128")
     J = json.loads(F.plain(f"{a.url.rstrip('/')}/{a.json}")); json.dump(J, open(W + "/scan.json", "w"), indent=1); n = min(a.rows or J["shape"][0], a.upto); S = json.load(open(W + "/state.json")) if os.path.exists(W + "/state.json") else dict(box=[X0, NX, Y0, NY], h={}, made=[], done=[], joined=0)
     S["parts"] = [(s["shape"][0], s.get("y_lab_jack") or 0) for s in J.get("subscans", [])] or [(10**9, 0)]; L = [i for i in range(a.start, n) if i not in a.skip]; w = J["shape"][1]; os.makedirs(W + "/nxs", exist_ok=True)
+    share = max([np.fromfile(f"{W}/region/{i}.u8", np.uint8).mean() if os.path.exists(f"{W}/region/{i}.u8") else 1 for i in L] or [1]); globals()["SPARE"] = 40e9 + max(0, .79 * share * NS * NX * NY - 88e9)   # a wide box writes more than the raw rows give back
     for i in range(n):
         if not os.path.exists(f"{W}/nxs/{i}.nxs"): b = F.plain(f"{a.url.rstrip('/')}/{J['files'][i * w][:-4]}.nxs"); open(f"{W}/nxs/{i}.nxs", "wb").write(b)
     [shutil.rmtree(f"{W}/raw/{i}") for i in range(n) if os.path.exists(f"{W}/raw/{i}") and (i in S["made"] and not a.keep_raw or os.path.exists(f"{W}/raw/{i}/eaten"))]   # half deleted when a run was stopped
@@ -169,7 +175,7 @@ def main():
         if i not in S["made"]: p[i].result(); [x.result() for x in e if x.done()]; height(i, e)
         if i not in S["done"]: e.append(ea.submit(after, i))
     [x.result() for x in e + LET]
-    nz = S["h"][str(L[-1])]["first"] + NS; join(nz, nz, True); say(f"volume {nz} x {NY} x {NX}, {(time.time() - T0) / 60:.1f} min")
+    nz = S["h"][str(L[-1])]["first"] + NS; join(nz, nz, True); say("  " + run("letgo", sys.executable, "-I", H + "/letgo.py", W, "--whole").strip().replace("\n", "\n   ")); say(f"volume {nz} x {NY} x {NX}, {(time.time() - T0) / 60:.1f} min")
 if __name__ == "__main__":
     try: main()
     except BaseException as e: traceback.print_exc() if not isinstance(e, SystemExit) else None; say("stopped:", e); sys.stderr.flush(); os._exit(1)   # not waiting for the threads: the machine is paid by the hour

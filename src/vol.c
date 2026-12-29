@@ -79,6 +79,7 @@ typedef struct {
     long rz0, rz1;     /* the last run's slices so far */
     FILE *bin;         /* --bin4 FILE: the slices binned 4 x 4 x 4 on the way, as recon zbin does it afterwards */
     float *binned;
+    uint8_t *region;   /* --region FILE: a byte for each column of chunks (ny / 128 x nx / 128); where it is 0 the chunks stay absent (0). --bin4 has all */
 } stager;
 typedef struct { const uint8_t *b; float *f; size_t plane; int64_t by, bx, nx; } binjob;
 static void bin_slice(void *u, int64_t k);
@@ -188,6 +189,8 @@ static void st_fband(void *a, int64_t b)
     if (!err) {   /* the band's rows are slice-major in t ((z - z0) x yn x nx): the box [z0, z1) x [y0, y0 + yn) x [0, nx) */
         const int64_t lo[3] = {F->z0, S->oy + y0, S->ox}, n[3] = {F->z1 - F->z0, yn, S->nx};
         const double tw = now_s();
+        for (int x = 0; S->region && x < S->nx / ST_BAND; x++)
+            for (long k = 0; !S->region[b * (S->nx / ST_BAND) + x] && k < n[0] * yn; k++) memset(t + k * S->nx + x * ST_BAND, 0, ST_BAND);
         err = zarr_write(S->Z, lo, n, t) != 0;
         ws = now_s() - tw, wb = (double)n[0] * n[1] * n[2];
     }
@@ -291,6 +294,7 @@ static int st_close(stager *S, obs *sum)
     if (S->ths) pthread_join(S->ts, nullptr);
     if (S->thf) pthread_join(S->tf, nullptr);
     if (S->bin && fclose(S->bin)) S->rc = 1;
+    free(S->region);
     free(S->binned);
     sum->write_s += S->o.write_s, sum->write_b += S->o.write_b;
     if (S->stage_raw > 0 && S->ram[0]) printf("vol: %.2f GB of slices held in RAM until their block was whole\n", S->stage_raw / 1e9);
@@ -502,12 +506,12 @@ static void flip_slice(void *a, int64_t z)
 static int cmd_vol(int argc, char **argv)
 {
     static const char *const known[] = {"scroll", "cache", "calib", "out", "z0", "nz", "dx", "delta-beta", "usigma", "ucoef", "axis", "slab", "lo", "hi",
-                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "bin4", "sld", "super", "prefetch", "stage", "overlap", "frame",
+                                        "minutes", "batch", "bp", "x0", "y0", "nx", "ny", "blosc", "theta", "norm", "gpm", "mtf", "destripe", "flat-w", "fine", "rows-per-mm", "row-time", "window", "vinterp", "bin4", "region", "sld", "super", "prefetch", "stage", "overlap", "frame",
                                         "prefer", "flipy", "split", "part", "hbp-err", "hbp-os", "tilt", "rot", "turn", "interp", "air0", "air1", "taper", "theta-wiener", "theta-noise", "f32", "codec", "q", nullptr};
     const opts o = {argc, argv, known};
     const char *out = opt_s(&o, "out", nullptr);
     if (opt_check(&o, "--scroll DIR --calib FILE --out DIR.zarr [--z0 Z --nz N] [--dx 1] [--slab 16] [--lo L --hi H (1/cm)] [--minutes M] [--cache DIR] "
-                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--flipy 1 (the published orientation)] [--prefetch 1|0] [--stage DIR (OUT.stage) or ram] [--bin4 FILE.f32 (as recon zbin)] "
+                      "[--bp 2] [--window GB (half the available RAM; 0 off)] [--super 1|0] [--overlap 1|0] [--flipy 1 (the published orientation)] [--prefetch 1|0] [--stage DIR (OUT.stage) or ram] [--region FILE (a byte for each column of chunks, 0: not written)] [--bin4 FILE.f32 (as recon zbin)] "
                       "[--split 2 --part 0|1 (a split half)] [--f32 FILE (the attenuation too, raw f32 z-major: evaluation)] [--codec volcomp|blosc --q 1]") ||
         !out)
         return 2;
@@ -580,6 +584,14 @@ static int cmd_vol(int argc, char **argv)
         if (Z || slab % 4) return fprintf(stderr, "vol: --bin4 wants a whole volume (none begun before) and slabs of a multiple of 4 slices\n"), 1;
         if (!(S.bin = fopen(opt_s(&o, "bin4", nullptr), "wb"))) return fprintf(stderr, "vol: cannot write %s\n", opt_s(&o, "bin4", nullptr)), 1;
         S.binned = xmalloc(sizeof(float) * (size_t)(bny / 4) * (bnx / 4) * (slab / 4));
+    }
+    if (opt_s(&o, "region", nullptr)) {
+        const size_t rn = (size_t)(bny / ST_BAND) * (bnx / ST_BAND);
+        S.region = xmalloc(rn + 1);
+        FILE *f = fopen(opt_s(&o, "region", nullptr), "rb");
+        const size_t got = f ? fread(S.region, 1, rn + 1, f) : 0;
+        if (f) fclose(f);
+        if (bny % ST_BAND || bnx % ST_BAND || got != rn) return fprintf(stderr, "vol: --region wants a box of whole chunks and a file of a byte for each column of them (%zu)\n", rn), 1;
     }
     S.oy = oy, S.ox = ox;
     S.Z = Z;

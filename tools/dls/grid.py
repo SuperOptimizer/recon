@@ -147,7 +147,7 @@ def height(i, e):
             break
         except SystemExit as x:
             if again: raise
-            say(f"the volume of height {i} broke off and is made once more: {' '.join(str(x).split())[:300]}")
+            say(f"the volume of height {i} broke off and is made once more: {' '.join(str(x).split())[:300]}"); os.replace(f"{W}/log/{i}.log", f"{W}/log/{i}.broken.log")
         finally: stop.set(); a.keep_raw or t.join()
         if os.path.exists(f"{W}/raw/{i}/eaten"): shutil.rmtree(f"{W}/h/{i}", True); shutil.rmtree(f"{W}/raw/{i}"); want(i); get(i); want(-1)
     [say("  " + l) for l in s.split("\n") if "quality" in l and "rings" in l or "clipped" in l]; open(f"{SHM}/{i}.whole", "w").close(); S["made"].append(i); save()

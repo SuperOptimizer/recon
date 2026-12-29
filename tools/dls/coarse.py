@@ -9,7 +9,9 @@ def main():
     def one(p):
         y, x = p; b = np.asarray(B[:, y:y + P, x:x + P], np.float32)
         if (b > 110).mean() < .25: return None   # mostly air
-        a = np.asarray(A[:, y:y + P, x:x + P], np.float32); q = np.zeros_like(a); q[z0:z0 + NB] = (b - b.mean()) * wb
+        a = np.asarray(A[:, y:y + P, x:x + P], np.float32)
+        if a.min() == a.max(): return None   # the height before has nothing there (its region ends)
+        q = np.zeros_like(a); q[z0:z0 + NB] = (b - b.mean()) * wb
         C = np.conj(np.fft.rfftn((a - a.mean()) * wa)) * np.fft.rfftn(q); c = np.fft.fftshift(np.fft.irfftn(C / (np.abs(C) + 1e-9) * band, a.shape)); i = np.unravel_index(np.argmax(c), c.shape); return [4 * (k - n // 2) for k, n in zip(i, c.shape)] + [c[i] / c.std()]
     J = [(y, x) for y in range(0, NY - P + 1, T) for x in range(0, NX - P + 1, T)]
     with cf.ThreadPoolExecutor(8) as ex: M = np.array([m for m in ex.map(one, J) if m])

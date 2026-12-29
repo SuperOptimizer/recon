@@ -95,9 +95,11 @@ def main():
         if k:   # film: alone within 124 voxels (loose sheets lie in bundles), long and thin, however it winds (the mean depth of a strip is a quarter of its width)
             i = np.arange(1, k + 1); deep = np.bincount(L.ravel(), edt(L > 0).ravel(), k + 1)[1:] / area; film = np.isin(L, i[(ext > 40) & (deep < 2.2) | (area < 12)]) & ~within
         ev = even[max(z - 8, 0):z + 9][(np.s_[:],) + C].any(0) & m; ev |= close(np.pad(ev, 8), 1, DISK)[8:-8, 8:-8]; L, k, _, long = parts(ev); ev = np.isin(L, 1 + np.flatnonzero(long >= 12)) & (edt(np.pad(within, 1))[1:-1, 1:-1] <= 40)
-        film |= dilate(ev, 3)   # its strands beside the scroll too, wherever they are even there or within 32 slices; deeper than 160 voxels nothing is touched
+        strand = ev; film |= dilate(ev, 3)   # its strands beside the scroll too, wherever they are even there or within 32 slices; deeper than 160 voxels nothing is touched
         scr = m & ~wall & ~film & (to(within) <= 20); scr = fill(close(scr, 3) | scr) & ~wall & ~film; ds = to(scr); dw = to(wall)
-        kp = fill((ds <= MARGIN) & (dw > a.gap) & ~dilate(film)); keep[z][C] = kp; thick[z][C] = np.where(scr, np.minimum(edt(scr), 255), 0); e = scr & ~erode(scr); e2 = e & (dw <= LEAN); touch[z][C] = e + e2.astype(np.uint8); DBG and z == DBG and np.savez_compressed(a.out + ".dbg.npz", B=np.asarray(B[z][C]).astype(np.uint8), wall=wall, film=film, within=within, scr=scr, kp=kp, near=near, ev=ev, body=u(body), case=u(case), out=u(out), C=[C[0].start, C[1].start]); st[z] = kp.sum(), e.sum(), e2.sum(), 0
+        kp = fill((ds <= MARGIN) & (dw > a.gap) & ~dilate(film)); g = kp & scr; may = m & ~wall & ~strand & (dw > a.gap)
+        for _ in range(6): g = dilate(g) & may   # the papyrus that lies closer to a strand than that was widened: up to the dark gap between them, or 24 voxels
+        kp |= g; keep[z][C] = kp; thick[z][C] = np.where(scr, np.minimum(edt(scr), 255), 0); e = scr & ~erode(scr); e2 = e & (dw <= LEAN); touch[z][C] = e + e2.astype(np.uint8); DBG and z == DBG and np.savez_compressed(a.out + ".dbg.npz", B=np.asarray(B[z][C]).astype(np.uint8), wall=wall, film=film, within=within, scr=scr, kp=kp, near=near, ev=ev, body=u(body), case=u(case), out=u(out), C=[C[0].start, C[1].start]); st[z] = kp.sum(), e.sum(), e2.sum(), 0
     each(lambda k: f(2 * k), (a.nz + 1) // 2); tick("the edge on every 2nd slice")
     for v in (keep, thick, touch): v[1::2] = v[:-1:2] if a.nz % 2 else v[::2]
     # a slice alone may err: the majority of five; and slivers of film and wall go: pieces nowhere 12 pixels thick, or under 4000 (told at every 2nd pixel)

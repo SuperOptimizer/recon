@@ -1114,17 +1114,17 @@ int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0
 }
 
 /* four voxels a word */
-__global__ void u8_k(const float *__restrict__ v, unsigned n, float l, float s, unsigned *__restrict__ u)
+__global__ void u8_k(const float *__restrict__ v, unsigned n, float m, float l, float s, unsigned *__restrict__ u)
 {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (4 * i >= n) return;
     unsigned w = 0;
 #pragma unroll
-    for (int k = 0; k < 4; k++) if (4 * i + k < n) w |= (unsigned)(int)fminf(fmaxf(fmaf(v[4 * i + k] - l, s, 0.5f), 0.0f), 255.0f) << 8 * k;
+    for (int k = 0; k < 4; k++) if (4 * i + k < n) w |= (unsigned)(int)fminf(fmaxf(fmaf(__fmul_rn(v[4 * i + k], m) - l, s, 0.5f), 0.0f), 255.0f) << 8 * k;
     u[i] = w;
 }
 /* the box as bytes, slice after slice through one slice of device memory: a 16-slice slab of 9600^2 as floats was 5.9 GB and 1 s on the way */
-static int read_u8(gpipe *g, uint8_t *u8, float l, float s)
+static int read_u8(gpipe *g, uint8_t *u8, float m, float l, float s)
 {
     const fbp_roi *R = g->R;
     const size_t n = (size_t)R->ny * R->nx;
@@ -1132,13 +1132,13 @@ static int read_u8(gpipe *g, uint8_t *u8, float l, float s)
     int bad = ck(cudaMalloc((void **)&d, n + 4), "bytes");
     for (int z = 0; z < R->nz && !bad; z++) {
         const dim3 gr = {(unsigned)((n + 3) / 4 + 255) / 256, 1, 1};
-        u8_k<<<gr, 256, 0, g->cs>>>(g->d_vol + z * n, (unsigned)n, l, s, d);
+        u8_k<<<gr, 256, 0, g->cs>>>(g->d_vol + z * n, (unsigned)n, m, l, s, d);
         bad = ck(cudaStreamSynchronize(g->cs), "bytes") || ck(cudaMemcpy(u8 + z * n, d, n, cudaMemcpyDeviceToHost), "download bytes");
     }
     if (d) cudaFree(d);
     return bad;
 }
-int gpipe_read(gpipe *g, float *vol, uint8_t *u8, float l, float s)
+int gpipe_read(gpipe *g, float *vol, uint8_t *u8, float m, float l, float s)
 {
     pthread_mutex_lock(&g->mu);
     flush(g);
@@ -1195,7 +1195,7 @@ int gpipe_read(gpipe *g, float *vol, uint8_t *u8, float l, float s)
     if (g->mode) printf("gpipe: sinogram backprojection %.2f s for %d slices%s", now_s() - t0, R->nz, g->feed_s > 0 ? "" : "\n");
     if (g->mode && g->feed_s > 0) printf(" (rows fed in %.2f s)\n", g->feed_s);
     int bad = ck(cudaStreamSynchronize(g->cs), "backprojection") ||
-              (u8 ? read_u8(g, u8, l, s) : ck(cudaMemcpy(vol, g->d_vol, sizeof(float) * R->nz * R->ny * R->nx, cudaMemcpyDeviceToHost), "download box"));
+              (u8 ? read_u8(g, u8, m, l, s) : ck(cudaMemcpy(vol, g->d_vol, sizeof(float) * R->nz * R->ny * R->nx, cudaMemcpyDeviceToHost), "download box"));
     pthread_mutex_unlock(&g->mu);
     return bad || g->err;
 }
@@ -1356,15 +1356,15 @@ static int test_gpipe(void)
             const float *fa = fr + (size_t)k * nin * W, *fb = k + 1 < nf ? fa + (size_t)nin * W : nullptr;
             bad |= gpipe_frames(g, fa, fb, a0, a1, r0, r1, k, fb ? k + 1 : -1);
         }
-        bad |= gpipe_read(g, gv, nullptr, 0, 0);
+        bad |= gpipe_read(g, gv, nullptr, 1, 0, 0);
         uint8_t *gu = (uint8_t *)xmalloc(vox);   /* and as bytes: the same as made of the floats here */
         float lo = gv[0], hi = gv[0];
         for (size_t v = 0; v < vox; v++) lo = fminf(lo, gv[v]), hi = fmaxf(hi, gv[v]);
         lo += 0.2f * (hi - lo), hi -= 0.2f * (hi - lo);   /* some of it cut off at either end */
-        bad |= read_u8(g, gu, lo, 255 / (hi - lo));
+        bad |= read_u8(g, gu, 1.7f, 1.7f * lo, 255 / (1.7f * hi - 1.7f * lo));
         size_t off = 0, cut = 0;
         for (size_t v = 0; v < vox; v++) {
-            const float x = fmaf(gv[v] - lo, 255 / (hi - lo), 0.5f);
+            const float y = 1.7f * gv[v], x = fmaf(y - 1.7f * lo, 255 / (1.7f * hi - 1.7f * lo), 0.5f);
             off += gu[v] != (uint8_t)(x > 0 ? x > 255 ? 255 : x : 0), cut += gu[v] == 0 || gu[v] == 255;
         }
         printf("gpipe: mode %d: %zu of %zu voxels differ as bytes, %zu cut off\n", mode, off, vox, cut);

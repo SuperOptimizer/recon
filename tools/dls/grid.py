@@ -8,7 +8,7 @@ import argparse, concurrent.futures as cf, contextlib, fcntl, json, os, re, shut
 import numpy as np, h5py
 H = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, H); import punch; R = os.environ.get("RECON_BIN", H + "/../../build/recon"); T0 = time.time()
 ENV = {"OPENBLAS_NUM_THREADS": "1", "MALLOC_MMAP_MAX_": "0", "MALLOC_TRIM_THRESHOLD_": "8000000000", "MALLOC_TOP_PAD_": "67108864"}   # numpy's large arrays kept for reuse: 15 processes that take and give them back spend three quarters of their time in the kernel
-RAW, SPARE = 96e9, 40e9   # bytes: a height's raw frames; what no fetch takes: the volume and the joins that run beside it write some 35 GB before they give back as much
+RAW, SPARE = 96e9, 34e9   # bytes: a height's raw frames; what no fetch takes: the volume and the joins that run beside it write some 30 GB before they give back as much
 A0, NS = 272, 1604   # the detector rows used of each height, first and number (a multiple of 4); 256 .. 1900 are fetched
 def say(*a): print(time.strftime("%H:%M:%S", time.gmtime()), *a, flush=True)
 def run(name, *a, env=None):
@@ -17,16 +17,24 @@ def run(name, *a, env=None):
     s = open(f, errors="replace").read()
     if c: raise SystemExit(f"{name}: code {c}\n{s[-1500:]}")
     say(f"{name}: {time.time() - t:.0f} s, {u.ru_utime:.0f} + {u.ru_stime:.0f} core s"); return s
+WANT = [-1]   # the height that the card stands still for: nothing else is being written but joins, and its rows may take the disk to where a volume can still begin
+def spare(i): return 31e9 if i == WANT[0] else SPARE
+def want(i):
+    WANT[0] = i
+    with open(W + "/leave.t", "w") as f: f.write(str(spare(i) if i >= 0 else SPARE))
+    os.replace(W + "/leave.t", W + "/leave")
 def fetch(i):   # the raw frames, then what is measured on them alone: beside the height before
     get(i); C = f"{W}/cal/{i}"; os.makedirs(C, exist_ok=True)
     if os.path.exists(C + "/ready"): return
     s = run(f"warp{i}", sys.executable, H + "/warp.py", f"{W}/raw/{i}", C + "/calib.txt", "--angles", 90, *(["--axis", a.axis] if a.axis else [])); [say("  " + l) for l in s.split("\n")[:6]]; run(f"rings{i}", R, "rings", "--scroll", f"{W}/raw/{i}", "--calib", C + "/calib.txt", "--cache", C); open(C + "/ready", "w").close()
-CORES = int(subprocess.run([R, "threads"], capture_output=True, text=True).stdout.split()[0]); HALF, MOST = ({"RECON_THREADS": str(max(1, int(CORES * k)))} for k in (.5, .75))   # for what runs beside a volume: more threads than the quota has cores stop all of them in turns, but a volume keeps only a third of them busy
+CORES = int(subprocess.run([R, "threads"], capture_output=True, text=True).stdout.split()[0]); HALF = {"RECON_THREADS": str(max(1, CORES // 2))}   # for what runs beside a volume: more threads than the quota has cores stop all of them in turns, but a volume keeps only a third of them busy
+def aside():   # a thread, and all that it starts, kept to 10 CPUs: with no more threads than the quota has cores in sum the volume was still stopped in 3 of 4 periods, as the others spend the quota early in each, and its card stood still
+    c = sorted(os.sched_getaffinity(0)); len(c) > 24 and os.sched_setaffinity(0, c[1::len(c) // 10][:10])
 def free(): return shutil.disk_usage(W).free
 def room(what, need, busy=lambda: False):   # the disk is never filled: it waits, and says so
     t = 0
-    while busy() or free() < need:
-        if not busy() and time.time() > t: t = time.time() + 600; say(f"{what} waits for the disk: {free() / 1e9:.0f} GB free, {need / 1e9:.0f} needed")
+    while busy() or free() < need():
+        if not busy() and time.time() > t: t = time.time() + 600; say(f"{what} waits for the disk: {free() / 1e9:.0f} GB free, {need() / 1e9:.0f} needed")
         time.sleep(5)
 def once(name, b):   # what was measured or drawn for a height is written once, kept to the end, and never over
     f = f"{W}/keep/{name}"
@@ -42,10 +50,10 @@ def keep_mask(i):   # a slice at a time: the memory of the whole at once took a 
         for z in range(NS // 4): b.append(c.compress(np.packbits(np.frombuffer(f.read(n), np.uint8) > 0).tobytes()))   # n is a multiple of 8
     once(f"{i}.mask.z", b"".join(b) + c.flush())
 def get(i):
-    if not os.path.exists(f"{W}/raw/{i}"): room(f"the fetch of height {i}", SPARE + 20e9, lambda: sum(d.isdigit() and int(d) < i and written(d) < .35 * NS for d in os.listdir(W + "/raw")) > 1)   # one height ahead, and one more once the volume in work is a third through: it gives its rows back
+    if not os.path.exists(f"{W}/raw/{i}"): room(f"the fetch of height {i}", lambda: spare(i) + 5e9, lambda: sum(d.isdigit() and int(d) < i and written(d) < .35 * NS for d in os.listdir(W + "/raw")) > 1)   # one height ahead, and one more once the volume in work is a third through: it gives its rows back
     for k in range(200):
         t = time.time()
-        if subprocess.run([sys.executable, "-I", H + "/fetch.py", a.url, a.json, str(i), f"{W}/raw/{i}", "256:1900", str(a.conns)], stdout=open(f"{W}/log/fetch{i}.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, LEAVE=str(SPARE))).returncode == 0: say(f"height {i} here:", open(f"{W}/log/fetch{i}.log").read().strip().split("\n")[-1]); return
+        if subprocess.run([sys.executable, "-I", H + "/fetch.py", a.url, a.json, str(i), f"{W}/raw/{i}", "256:1900", str(a.conns)], stdout=open(f"{W}/log/fetch{i}.log", "a"), stderr=subprocess.STDOUT, env=dict(os.environ, LEAVE=f"{W}/leave")).returncode == 0: say(f"height {i} here:", open(f"{W}/log/fetch{i}.log").read().strip().split("\n")[-1]); return
         time.sleep(20)
     raise SystemExit(f"height {i} cannot be fetched")
 def jack(i):   # mm; the lab jack under both, which moves between the parts of a scan
@@ -56,7 +64,7 @@ def stage(i):   # mm; the two stages the sample stands on move in turns
     b = h5py.File(f"{W}/nxs/{i}.nxs", "r")["entry1/before_scan/ss1"]; return jack(i) + sum(float(np.ravel(b[k][()])[0]) for k in ("ss1_y1", "ss1_y3"))
 def vol(i, name, z0, nz, h, *more):
     if name == str(i) and (i in S["made"] or os.path.exists(f"{W}/keep/{i}.mask.z")): raise SystemExit(f"height {i} is made already: it is not written over")
-    shutil.rmtree(f"{W}/h/{name}", True); os.path.exists(f"{W}/h/{name}.masked") and os.remove(f"{W}/h/{name}.masked"); shutil.rmtree(f"{W}/h/{name}.stage", True); return run(name, R, "vol", "--scroll", f"{W}/raw/{i}", "--calib", f"{W}/cal/{i}/calib.txt", "--cache", f"{W}/cal/{i}", "--out", f"{W}/h/{name}", "--z0", f"{z0 - h['off']:.4f}", "--nz", nz, "--x0", f"{X0 * h.get('s', 1) + h['dx']:.4f}", "--y0", f"{Y0 * h.get('s', 1) + h['dy']:.4f}", "--dx", f"{h.get('s', 1):.7f}", "--nx", NX, "--ny", NY, "--turn", f"{h['turn']:.6f}", "--delta-beta", a.db, "--window", a.window, "--lo", a.lo, "--hi", a.hi, "--codec", "blosc", "--stage", "ram", *(["--region", f"{W}/region/{i}.u8"] if name == str(i) and os.path.exists(f"{W}/region/{i}.u8") else []), *more, env={"RECON_QWIN_PAGEABLE": "1", **HALF} if name.endswith(".try") else None)
+    shutil.rmtree(f"{W}/h/{name}", True); os.path.exists(f"{W}/h/{name}.masked") and os.remove(f"{W}/h/{name}.masked"); shutil.rmtree(f"{W}/h/{name}.stage", True); return run(name, R, "vol", "--scroll", f"{W}/raw/{i}", "--calib", f"{W}/cal/{i}/calib.txt", "--cache", f"{W}/cal/{i}", "--out", f"{W}/h/{name}", "--z0", f"{z0 - h['off']:.4f}", "--nz", nz, "--x0", f"{X0 * h.get('s', 1) + h['dx']:.4f}", "--y0", f"{Y0 * h.get('s', 1) + h['dy']:.4f}", "--dx", f"{h.get('s', 1):.7f}", "--nx", NX, "--ny", NY, "--turn", f"{h['turn']:.6f}", "--delta-beta", a.db, "--window", a.window, "--lo", a.lo, "--hi", a.hi, "--codec", "blosc", "--stage", "ram", "--batch", "64", *(["--region", f"{W}/region/{i}.u8"] if name == str(i) and os.path.exists(f"{W}/region/{i}.u8") else []), *more, env=HALF if name.endswith(".try") else None)
 def written(i):   # the slices of a height in work that are on the disk
     try: return 16 * len(open(f"{W}/h/{i}/recon_slabs.txt").read().split())
     except FileNotFoundError: return 0
@@ -65,7 +73,7 @@ def eat(i, stop):   # the raw rows that the reconstruction is through with are g
     while not stop.wait(10):
         t = A0 + written(i) - 200   # a window of slices reads a hundred rows more on either side
         if t >= r + 128: F = F or punch.frames(f"{W}/raw/{i}"); open(f"{W}/raw/{i}/eaten", "w").close(); punch.punch(F, r, t); r = t
-LOCK = threading.Lock(); EL, LET = cf.ThreadPoolExecutor(1), []
+LOCK = threading.Lock(); EL, LET = cf.ThreadPoolExecutor(1, initializer=aside), []
 def save():
     with LOCK: json.dump(S, open(W + "/state.t", "w"), indent=1); os.replace(W + "/state.t", W + "/state.json")
 def join(upto, nz, last=False):   # layers that are whole
@@ -73,8 +81,8 @@ def join(upto, nz, last=False):   # layers that are whole
     if ok: e, nz = min(e, ok[0]), max(nz, ok[1])
     if e <= S["joined"]: return
     [x.result() for x in LET]   # nothing is deleted under a join
-    with open(W + "/list.txt", "w") as g: g.write("".join(f"{W}/h/{i} {S['h'][str(i)]['first']} {W}/h/{i}.mask {taken(i)}\n" for i in L if os.path.exists(f"{W}/h/{i}.mask")))
-    say(run(f"join{S['joined']}", R, "zjoin", "--list", W + "/list.txt", "--out", W + "/vol/0", "--half", W + "/half/0", "--check", W + "/check.txt", "--nz", nz, "--z0", S["joined"], "--n", e - S["joined"], "--q", a.q, "--turn", 1, *(["--weak", a.weak] if a.weak else []), env=MOST).strip().split("\n")[-1]); 
+    with open(W + "/list.txt", "w") as g: g.write("".join(f"{W}/h/{i} {S['h'][str(i)]['first']} {W}/h/{i}.mask {taken(i)}\n" for i in L if os.path.exists(f"{W}/h/{i}.masked")))   # .mask alone may be half written
+    say(run(f"join{S['joined']}", R, "zjoin", "--list", W + "/list.txt", "--out", W + "/vol/0", "--half", W + "/half/0", "--check", W + "/check.txt", "--nz", nz, "--z0", S["joined"], "--n", e - S["joined"], "--q", a.q, "--turn", 1, *(["--weak", a.weak] if a.weak else [])).strip().split("\n")[-1])   # one at a time: it holds 40 GB
     with LOCK: S["joined"] = e; S["nz"] = nz
     if ok and e == ok[0]: S["joined"] = ok[1]; del S["good"]
     save()
@@ -94,7 +102,7 @@ def place(i):   # where a height lies: against the one before, as soon as that o
         if far:   # the lab jack was moved: a shift too large for the fine measurement is looked for first
             vol(i, f"{i}.try", z, m, h); run(f"cutA{i}", R, "zbin", "--zarr", f"{W}/h/{b}", "--z0", f - 128, "--nz", m + 256, "--out", f"{SHM}/A.f32"); run(f"cutB{i}", R, "zbin", "--zarr", f"{W}/h/{i}.try", "--out", f"{SHM}/B.f32")
             s = run(f"coarse{i}", sys.executable, H + "/coarse.py", f"{SHM}/A.f32", f"{SHM}/B.f32", m // 4 + 64, m // 4, NY // 4, NX // 4); say("  the jack moved: " + s.strip().replace("\n", "; ")); g = lambda e: float(re.search(e + r" (-?[\d.]+)", s)[1])
-            if int(s.split()[0]) < 8: raise SystemExit(f"height {i}: its place after the jack moved is not found")
+            if int(re.search(r"(\d+) of", s)[1]) < 8: raise SystemExit(f"height {i}: its place after the jack moved is not found")
             h["dx"] += g("dx"); h["dy"] += g("dy"); h["off"] -= g("dz"); [os.remove(f"{SHM}/{x}.f32") for x in "AB"]
         for t in range(3):
             try: vol(i, f"{i}.try", z, m, h)
@@ -104,7 +112,7 @@ def place(i):   # where a height lies: against the one before, as soon as that o
                 while b not in S["made"]: time.sleep(3)
                 vol(i, f"{i}.try", z, m, h)
             run(f"cutA{i}", R, "zraw", "--zarr", f"{W}/h/{b}", "--z0", f, "--nz", m, "--out", f"{SHM}/A.u8"); run(f"cutB{i}", R, "zraw", "--zarr", f"{W}/h/{i}.try", "--out", f"{SHM}/B.u8")
-            s = run(f"overlap{i}.{t}", sys.executable, H + "/overlap.py", f"{SHM}/A.u8", f"{SHM}/B.u8", m, NY, NX, X0, Y0); [say("  " + l) for l in s.split("\n")[:4]]; g = lambda e: float(re.search(e + r" (-?[\d.]+)", s)[1]); k = int(re.match(r"(\d+) of", s)[1])
+            s = run(f"overlap{i}.{t}", sys.executable, H + "/overlap.py", f"{SHM}/A.u8", f"{SHM}/B.u8", m, NY, NX, X0, Y0); [say("  " + l) for l in s.split("\n")[:4]]; g = lambda e: float(re.search(e + r" (-?[\d.]+)", s)[1]); k = int(re.search(r"(\d+) of", s)[1])
             if k < 60: raise SystemExit(f"height {i}: only {k} patches agree with the height before")
             e = float(re.search(r"scale (\S+)", s)[1])   # each height's calibration has its own magnification, up to 3e-4 from the next one's (PHerc1455): a voxel at the scroll's edge
             h["dx"] += g("dx"); h["dy"] += g("dy"); h["turn"] -= g("turn"); h["off"] += -g("dz"); h["s"] *= 1 + e; moved = max(abs(g("dx")), abs(g("dy")), abs(g("dz")), np.deg2rad(abs(g("turn"))) * 3000, abs(e) * 3000)
@@ -120,7 +128,7 @@ def card(last):   # one volume at a time, whichever run it is of; WORK/last: the
     if last: open(W + "/last", "w").close()
     with open("/dev/shm/recon-card", "a") as f: fcntl.flock(f, fcntl.LOCK_EX); yield
 def height(i, e):
-    room(f"the volume of height {i}", (RAW if a.keep_raw else 0) + 30e9)
+    room(f"the volume of height {i}", lambda: (RAW if a.keep_raw else 0) + 30e9)
     h = S["h"][str(i)]; stop = threading.Event(); t = threading.Thread(target=eat, args=(i, stop)); a.keep_raw or t.start()
     with card(i == L[-1]): s = vol(i, str(i), h["ga"], NS, h, "--bin4", f"{SHM}/{i}.f32")
     stop.set(); a.keep_raw or t.join(); [say("  " + l) for l in s.split("\n") if "quality" in l and "rings" in l or "clipped" in l]; open(f"{SHM}/{i}.whole", "w").close(); S["made"].append(i); save()
@@ -146,9 +154,8 @@ def probe(i):   # the middle 512 slices of one height with their mask, to look a
     with card(True): vol(i, "probe", A0 + (NS - 512) // 2, 512, dict(dx=0., dy=0., turn=0., off=0., s=1.))
     shutil.rmtree(f"{W}/raw/{i}"); run("probezbin", R, "zbin", "--zarr", m, "--out", m + ".f32")
     say("  " + run(f"probe{i}", sys.executable, "-I", H + "/mask.py", m + ".f32", 128, NY // 4, NX // 4, m + ".mask").strip().replace("\n", "\n   ")); os.replace(m + ".mask.png", f"{W}/probe{i}.png"); shutil.rmtree(m); [os.remove(m + e) for e in (".f32", ".mask")]; say(f"probe of height {i}: {(time.time() - T0) / 60:.1f} min")
-def after(i):   # the mask, and the layers that are whole: beside the next height
-    h = S["h"][str(i)]
-    if not os.path.exists(f"{W}/h/{i}.masked"): mask(i)
+def after(i, m):   # the mask (beside the join of the height before), and the layers that are whole: beside the next height
+    h = S["h"][str(i)]; m.result()
     t = L[L.index(i) + 1] if i != L[-1] else None
     if t is not None: join(10**9 if S.get("good") and t in S["done"] else int(S["h"][str(t)]["first"] - 24 if str(t) in S["h"] else h["first"] + (h["y"] - stage(t)) * a.mm - (24 if jack(t) == jack(i) else 300)), h["first"] + NS)   # the layers that the next height does not reach
     LET.append(EL.submit(lambda: say("  " + run(f"letgo{i}", sys.executable, "-I", H + "/letgo.py", W, env=HALF).strip().replace("\n", "\n   "))))   # what may be deleted is decided there and nowhere else
@@ -160,7 +167,7 @@ def main():
     if NX % 128 or NY % 128: raise SystemExit("--box: sizes that are multiples of 128")
     J = json.loads(F.plain(f"{a.url.rstrip('/')}/{a.json}")); json.dump(J, open(W + "/scan.json", "w"), indent=1); n = min(a.rows or J["shape"][0], a.upto); S = json.load(open(W + "/state.json")) if os.path.exists(W + "/state.json") else dict(box=[X0, NX, Y0, NY], h={}, made=[], done=[], joined=0)
     S["parts"] = [(s["shape"][0], s.get("y_lab_jack") or 0) for s in J.get("subscans", [])] or [(10**9, 0)]; L = [i for i in range(a.start, n) if i not in a.skip]; w = J["shape"][1]; os.makedirs(W + "/nxs", exist_ok=True)
-    share = max([np.fromfile(f"{W}/region/{i}.u8", np.uint8).mean() if os.path.exists(f"{W}/region/{i}.u8") else 1 for i in L] or [1]); globals()["SPARE"] = 40e9 + max(0, .79 * share * NS * NX * NY - 88e9)   # a wide box writes more than the raw rows give back
+    share = max([np.fromfile(f"{W}/region/{i}.u8", np.uint8).mean() if os.path.exists(f"{W}/region/{i}.u8") else 1 for i in L] or [1]); globals()["SPARE"] = SPARE + max(0, .79 * share * NS * NX * NY - 88e9)   # a wide box writes more than the raw rows give back
     for i in range(n):
         if not os.path.exists(f"{W}/nxs/{i}.nxs"): b = F.plain(f"{a.url.rstrip('/')}/{J['files'][i * w][:-4]}.nxs"); open(f"{W}/nxs/{i}.nxs", "wb").write(b)
     [shutil.rmtree(f"{W}/raw/{i}") for i in range(n) if os.path.exists(f"{W}/raw/{i}") and (i in S["made"] and not a.keep_raw or os.path.exists(f"{W}/raw/{i}/eaten"))]   # half deleted when a run was stopped
@@ -170,10 +177,10 @@ def main():
     say("height, mm:", " ".join(f"{stage(i):.3f}" for i in range(n)))
     if a.probe >= 0: return probe(a.probe)
     if S["box"] != [X0, NX, Y0, NY]: raise SystemExit("--box: another one than the run that broke had")
-    say(f"{len(L)} heights of {J['shape'][1]} positions"); ex = cf.ThreadPoolExecutor(1); ea = cf.ThreadPoolExecutor(1); ep = cf.ThreadPoolExecutor(1); T = [i for i in L if i not in S["made"]]; q = {i: ex.submit(fetch, i) for i in T}; p = {i: ep.submit(place, i) for i in T}; e = []
+    say(f"{len(L)} heights of {J['shape'][1]} positions"); ex = cf.ThreadPoolExecutor(1, initializer=aside); ea = cf.ThreadPoolExecutor(1, initializer=aside); ep = cf.ThreadPoolExecutor(1, initializer=aside); em = cf.ThreadPoolExecutor(1, initializer=aside); want(-1); T = [i for i in L if i not in S["made"]]; q = {i: ex.submit(fetch, i) for i in T}; p = {i: ep.submit(place, i) for i in T}; e = []
     for i in L:
-        if i not in S["made"]: p[i].result(); [x.result() for x in e if x.done()]; height(i, e)
-        if i not in S["done"]: e.append(ea.submit(after, i))
+        if i not in S["made"]: want(i); p[i].result(); want(-1); [x.result() for x in e if x.done()]; height(i, e)
+        if i not in S["done"]: e.append(ea.submit(after, i, em.submit(lambda i=i: os.path.exists(f"{W}/h/{i}.masked") or mask(i))))
     [x.result() for x in e + LET]
     nz = S["h"][str(L[-1])]["first"] + NS; join(nz, nz, True); say("  " + run("letgo", sys.executable, "-I", H + "/letgo.py", W, "--whole").strip().replace("\n", "\n   ")); say(f"volume {nz} x {NY} x {NX}, {(time.time() - T0) / 60:.1f} min")
 if __name__ == "__main__":

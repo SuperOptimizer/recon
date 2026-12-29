@@ -744,7 +744,7 @@ sized:
         else free(q->mem);
         q->cap = q->used + q->used / 16;
         const size_t fl = (q->cap * qwin_es(q) + 3) / 4;   /* (the allocators count floats) */
-        q->pinned = getenv("RECON_QWIN_PAGEABLE") == nullptr && (q->mem = gpipe_host(fl)) != nullptr;
+        q->pinned = (q->mem = gpipe_host(fl)) != nullptr;
         if (!q->pinned) q->mem = xmalloc(sizeof(float) * fl);
     }
     return (double)qwin_es(q) * (double)q->used;
@@ -781,6 +781,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
 static int rctx_box2(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rbox_opt *bo, float *vol, rbox_stat *st)
 {
     if (X->fine < 1) return rctx_box1(X, G, R, bo, vol, st);
+    if (bo->u8) return fprintf(stderr, "recon: bytes from the device are not made with --fine\n"), 1;
     fbp_roi F = *R;
     F.dx = R->dx / 2, F.nx = 2 * R->nx, F.ny = 2 * R->ny, F.x0 = R->x0 - R->dx / 4, F.y0 = R->y0 - R->dx / 4;
     const size_t ns = (size_t)F.nx * F.ny;
@@ -860,6 +861,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
         for (int i = 0; i < T; i++) J.free_acc[i] = i;
         J.nfree = T;
     }
+    const float scale = (float)(1e4 / A->p[0].pix_um * (X->split > 1 ? X->split : 1));   /* per pixel -> per cm, as ESRF's volumes; a split has 1 / split of the angles */
     if (!rc) {
         if (bo->qin) {   /* the second pass: the window's filtered rows, frames in index order */
             const qwin *q = bo->qin;
@@ -891,7 +893,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
             const int *off;
             float *s = gpipe_sinograms(J.gpu, &nb, &W, &off);
             bo->sino(bo->u, s, nb, W, G, R);
-        } else if (J.gpu && !bo->qout) rc |= gpipe_read(J.gpu, vol, bo->u8, bo->u8l, bo->u8s);
+        } else if (J.gpu && !bo->qout) rc |= gpipe_read(J.gpu, vol, bo->u8, scale, bo->u8l, bo->u8s);
     }
     const double el = now_s() - J.t0;
     if (bo->verbose) {
@@ -899,8 +901,7 @@ static int rctx_box1(const rctx *X, const fbp_geo *G, const fbp_roi *R, const rb
                J.ns[2] * 1e-9, J.ns[3] * 1e-9, J.ns[4] * 1e-9, J.gpu ? " (device: phase, filter, backprojection)" : "");
         if (J.gpu) printf("recon: device busy %.1f s of %.1f\n", gpipe_seconds(J.gpu), el);
     }
-    if (!rc && vol && !bo->qout) {
-        const float scale = (float)(1e4 / A->p[0].pix_um * (X->split > 1 ? X->split : 1));   /* per pixel -> per cm, as ESRF's volumes; a split has 1 / split of the angles */
+    if (!rc && vol && !bo->qout && !bo->u8) {
         for (int i = 1; i < J.nacc; i++)
             for (size_t v = 0; v < nv; v++) vol[v] += J.acc[i][v];
         for (size_t v = 0; v < nv; v++) vol[v] *= scale;

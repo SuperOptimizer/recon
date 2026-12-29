@@ -6,6 +6,7 @@
    needed to map back. Slabs already written (listed in DIR/recon_slabs.txt) are skipped, so a run can stop after --minutes and a later
    run with the same options continues. */
 #include "rctx.h"
+#include "gpipe.h"
 #include "wide.h"
 #include "zarr.h"
 #include <math.h>
@@ -67,6 +68,7 @@ typedef struct {
     int ny, nx, slab, nband;
     int64_t oy, ox;   /* --frame: the box's place in the whole slice's array (rows, columns) */
     uint8_t *buf[2];
+    int pin[2];
     long bz[2];
     int bn[2], full[2], cur;   /* full: posted, not staged yet; cur: the slot the slab loop fills next */
     long posted, staged;   /* slabs posted / staged, in order */
@@ -251,7 +253,9 @@ static int st_open(stager *S, const char *dir, const char *list, int ny, int nx,
     for (int k = 0; k < 2 && !strcmp(dir, "ram"); k++) S->ram[k] = xmalloc((size_t)S->nband * ST_BAND * nx * depth);
     if (!S->ram[0] && mkdir(dir, 0755) && errno != EEXIST) return fprintf(stderr, "vol: cannot make the staging directory %s\n", dir), 1;
     pthread_mutex_init(&S->mu, nullptr), pthread_cond_init(&S->cv, nullptr);
-    for (int s = 0; s < 2; s++) S->buf[s] = xmalloc((size_t)slab * ny * nx);
+    for (int s = 0; s < 2; s++)   /* pinned where there is a device: it writes the bytes here itself */
+        if ((S->buf[s] = (uint8_t *)gpipe_host(((size_t)slab * ny * nx + 3) / 4))) S->pin[s] = 1;
+        else S->buf[s] = xmalloc((size_t)slab * ny * nx);
     S->ths = !pthread_create(&S->ts, nullptr, st_stage, S);
     S->thf = S->ths && !pthread_create(&S->tf, nullptr, st_flushrun, S);
     return !S->thf;
@@ -318,7 +322,10 @@ static int st_close(stager *S, obs *sum)
         if (d) closedir(d);
         rmdir(S->dir);
     } else if (!S->rc && !S->ram[0]) rmdir(S->dir);   /* only when empty: files of a failed run stay for a look */
-    free(S->buf[0]), free(S->buf[1]), free(S->ram[0]), free(S->ram[1]);
+    for (int s = 0; s < 2; s++)
+        if (S->pin[s]) gpipe_host_free((float *)S->buf[s]);
+        else free(S->buf[s]);
+    free(S->ram[0]), free(S->ram[1]);
     pthread_mutex_destroy(&S->mu), pthread_cond_destroy(&S->cv);
     return S->rc;
 }
@@ -754,7 +761,8 @@ static int cmd_vol(int argc, char **argv)
         R.Z0 = Z0 + z, R.nz = (int)(nz - z < slab ? nz - z : slab);
         if (pz0 >= 0 && (z != pz1 || z / CZ != pz0 / CZ) && (rc = st_block(&S, &pz0, &pz1))) break;
         rbox_stat st;
-        const int dev8 = lo < hi && !f32 && !flipy && X.fine >= 1;   /* the bytes made on the device */
+        const int dev8 = lo < hi && !f32 && !flipy && X.fine < 1;   /* the bytes made on the device */
+        if (!Z) printf("vol: the bytes are made %s\n", dev8 ? "on the device" : "by the host");
         const double t8 = now_s();
         if (dev8) bo.u8 = st_slot(&S), bo.u8l = (float)lo, bo.u8s = (float)(255 / (hi - lo)), host_slot += now_s() - t8;
         rc = rctx_box(&X, &G, &R, &bo, v, &st), bo.u8 = nullptr;

@@ -46,9 +46,9 @@ int gpipe_prep_init(gpipe *g, const prep *P, const float *const *stripe, int nor
 int gpipe_parts(gpipe *g, const float *a, const float *b, const double *wa, const double *wb, int a0, int a1, int r0, int r1, int ka, int kb);
 /* the device stage of prep_phase alone, for tests: oa / ob receive rows [r0, r1) of Wst floats (host) */
 int gpipe_phase(gpipe *g, const float *a, const float *b, int a0, int a1, int r0, int r1, float *oa, float *ob);
-/* backproject what is queued and copy the box (nz x ny x nx) to the host; u8: as bytes, (v - l) s rounded and cut to 0 .. 255 (wide.h's f32_u8), and
-   vol is left alone. 0 ok */
-int gpipe_read(gpipe *g, float *vol, uint8_t *u8, float l, float s);
+/* backproject what is queued and copy the box (nz x ny x nx) to the host; u8: as bytes, (m v - l) s rounded and cut to 0 .. 255 (wide.h's f32_u8 of
+   m v), and vol is left alone. 0 ok */
+int gpipe_read(gpipe *g, float *vol, uint8_t *u8, float m, float l, float s);
 void gpipe_free(gpipe *g);
 /* pinned host memory for the rows gpipe_frames uploads (nullptr: none) */
 float *gpipe_host(size_t floats);

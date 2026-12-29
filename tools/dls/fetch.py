@@ -2,10 +2,14 @@
 Every master (.nxs) and, of each pco1-NNNNNN.hdf, the detector rows R0:R1 of all frames, written at their own places into a sparse file of the full
 size, so that a height takes the disk of its rows only; beside it pco1-NNNNNN.idx, one line `frames H W R0 R1` and then each frame's offset in the file
 (the frames lie uncompressed, a chunk each). What is there already is not fetched again (pco1-NNNNNN.got, a byte a frame).
-With LEAVE=BYTES in the environment it waits, between two frames, as long as the disk has less than that left.
+With LEAVE=BYTES in the environment it waits, between two frames, as long as the disk has less than that left; LEAVE=FILE: the file says how many, and may be written anew meanwhile.
 The place of the frames is read with h5py over HTTP ranges. Prints MB/s; code 1 if something is missing at the end."""
 import http.client, io, json, multiprocessing as mp, os, sys, time, urllib.parse, urllib.request
-LEAVE = float(os.environ.get("LEAVE", 0))
+LEAVE = os.environ.get("LEAVE", "")
+def leave():
+    if not LEAVE.startswith("/"): return float(LEAVE or 0)
+    try: return float(open(LEAVE).read())
+    except (OSError, ValueError): return 1e18   # being written
 def get(u, a, n, c=[None, None]):   # bytes [a, a + n) over a kept connection; a line that is down for some minutes is waited for
     p = urllib.parse.urlsplit(u)
     for t in range(40):
@@ -45,7 +49,7 @@ def index(u, f, r0, r1):   # the places of the frames, into the sparse file and 
     os.replace(f[:-4] + ".idx.t", f[:-4] + ".idx")
 def work(j):
     u, f, k, a, n = j
-    while LEAVE and os.statvfs(f).f_bavail * os.statvfs(f).f_frsize < LEAVE: time.sleep(2)
+    while LEAVE and os.statvfs(f).f_bavail * os.statvfs(f).f_frsize < leave(): time.sleep(2)
     b = get(u, a, n); g = os.open(f, os.O_WRONLY)
     try: os.pwrite(g, b, a)
     finally: os.close(g)

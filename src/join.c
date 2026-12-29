@@ -10,10 +10,12 @@
    file, count for next to nothing where another height has them (a spot on the detector: a ring there in every height). --half DIR: the whole at half
    the size too, means of 2 x 2 x 2 of the voxels before they are packed, volcomp lossless: a pyramid that starts there holds nothing of level 0's loss.
    Each layer is read back from the disk, past the page cache, and compared with what was joined. --check FILE: a line for each layer is added there,
-   FIRST END RMS WORST FAR: levels over what is kept, the worst chunk's, and the voxels, kept or not, that are more than 64 levels off. (Packed with
+   FIRST END RMS WORST FAR: levels over what is kept, the worst chunk's (as if it kept 16384 of its 2 M voxels at least: a few at the mask's
+   edge are 20 off by the packing alone), and the voxels, kept or not, that are more than 64 levels off. (Packed with
    a loss, a dark voxel may well become 0 and one beyond the mask's edge a few levels.) --again 1: nothing is written, what stands is compared. */
 #include "recon.h"
 #include "ultra/zarr.h"
+#include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -155,6 +157,23 @@ static void chunk_out(void *u, int64_t k)   /* its file goes to the disk and out
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     close(fd);
 }
+/* chunk_out for all of a layer's chunks, 64 at a time whatever the cores: each only waits for the disk */
+typedef struct { cjob *Q; int64_t n; _Atomic int64_t next; } wjob;
+static void *out_main(void *a)
+{
+    wjob *w = a;
+    for (int64_t k; (k = w->next++) < w->n;) chunk_out(w->Q, k);
+    return nullptr;
+}
+static void chunks_out(cjob *Q, int64_t n)
+{
+    wjob w = {Q, n, 0};
+    pthread_t th[63];
+    int s = 0;
+    while (s < 63 && s + 1 < n && !pthread_create(&th[s], nullptr, out_main, &w)) s++;
+    out_main(&w);
+    while (s) pthread_join(th[--s], nullptr);
+}
 static void chunk_err(void *u, int64_t k)
 {
     cjob *Q = u;
@@ -190,8 +209,9 @@ static int zjoin(jin *J, int n, const char *out, const char *check, int again, c
     const int64_t hs[3] = {(nz + 1) / 2, (ny + 1) / 2, (nx + 1) / 2};
     zarr *H = rc || !half || again ? nullptr : zarr_create_c(half, 0, hs, (int[]){128, 128, 128}, ZARR_VOLCOMP, 0, J[0].um * 2, attrs);
     if (!W || (half && !H && !again)) rc = 1;
-    uint8_t *o = rc ? nullptr : xmalloc((size_t)N * 128), *h = rc || !half ? nullptr : xmalloc((size_t)(hs[1] * hs[2]) * 64), *back = rc ? nullptr : xmalloc((size_t)N * 128);
+    uint8_t *o = rc ? nullptr : xmalloc((size_t)N * 128), *h = rc || !half ? nullptr : xmalloc((size_t)(hs[1] * hs[2]) * 128), *back = rc ? nullptr : xmalloc((size_t)N * 128);
     double se = 0, sn = 0, all_worst = 0, all_far = 0;
+    int64_t h0 = 0, hn = 0;   /* the half's slices h0 .. h0 + hn wait in h until their chunks are whole: a part of a chunk is written under a lock, one after the other */
     double kept = 0, tot = 0, lim = 0;
     recon_mem_avail(&lim);
     zarr_cache_cap((int64_t)(lim / 12));   /* a height's chunk layer lies across two of the whole's: decoded once where it fits */
@@ -211,10 +231,10 @@ static int zjoin(jin *J, int n, const char *out, const char *check, int again, c
         const int64_t cx = (nx + 127) / 128, nc = (ny + 127) / 128 * cx;
         double *ce = xcalloc((size_t)(3 * nc), sizeof *ce), le = 0, ln = 0, worst = 0, far = 0;
         cjob C = {.out = out, .a = o, .b = back, .z = z, .nz = k, .ny = ny, .nx = nx, .cx = cx, .e = ce, .n = ce + nc, .far = ce + 2 * nc};
-        if (!rc) par_for(nc, chunk_out, &C), rc = C.bad || zarr_read(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, back);
+        if (!rc) chunks_out(&C, nc), rc = C.bad || zarr_read(W, (int64_t[]){z, 0, 0}, (int64_t[]){k, ny, nx}, back);
         if (!rc) par_for(nc, chunk_err, &C);
         for (int64_t i = 0; i < nc && !rc; i++) {
-            const double r = C.n[i] > 0 ? sqrt(C.e[i] / C.n[i]) : 0;
+            const double r = sqrt(C.e[i] / (C.n[i] > 16384 ? C.n[i] : 16384));
             le += C.e[i], ln += C.n[i], far += C.far[i], worst = r > worst ? r : worst;
         }
         free(ce);
@@ -222,7 +242,11 @@ static int zjoin(jin *J, int n, const char *out, const char *check, int again, c
         FILE *cf = rc || !check ? nullptr : fopen(check, "a");
         if (check && !rc && (!cf || fprintf(cf, "%lld %lld %.4f %.4f %.0f\n", (long long)z, (long long)(z + k), sqrt(le / (ln > 0 ? ln : 1)), worst, far) < 0)) fprintf(stderr, "zjoin: cannot write %s\n", check), rc = 1;
         if (cf && fclose(cf)) rc = 1;
-        if (!rc && H) par_for((k + 1) / 2, half_slice, &(hjob){o, h, k, ny, nx}), rc = zarr_write(H, (int64_t[]){z / 2, 0, 0}, (int64_t[]){(k + 1) / 2, hs[1], hs[2]}, h) != 0;
+        if (!rc && H) {
+            if (!hn) h0 = z / 2;
+            par_for((k + 1) / 2, half_slice, &(hjob){o, h + (size_t)(hn * hs[1] * hs[2]), k, ny, nx}), hn += (k + 1) / 2;
+            if ((h0 + hn) % 128 == 0 || z + 128 >= z0 + cnt) rc = zarr_write(H, (int64_t[]){h0, 0, 0}, (int64_t[]){hn, hs[1], hs[2]}, h) != 0, hn = 0;
+        }
         for (int64_t i = 0; i < k; i++) kept += (double)Q.kept[i], tot += (double)N;
         for (int j = 0; j < n; j++) free(J[j].b), J[j].b = nullptr;
     }

@@ -6,7 +6,7 @@
 A height's volume goes when all of this holds:
   - its mask and its place are in WORK/keep, where nothing is written over;
   - the next height is joined to it: every slice of it stands in the joined volume;
-  - the join read those layers back from the disk (WORK/check.txt): no chunk is further than LIMIT levels (rms) from what it was joined from, and at most FAR voxels of a layer further than 64 (the packing does that to one or two, at single bright specks);
+  - the join read those layers back from the disk (WORK/check.txt): no chunk is further than LIMIT levels (rms) from what it was joined from (whole ones are 3 to 4, one that is lost is 60 and more), and at most FAR voxels of a layer further than 64 (the packing does that to one or two, at single bright specks);
   - 104 slices from the middle of what it has in common with each neighbour, of it and of the neighbour, are in WORK/keep without loss, in every chunk the mask touches.
 Before that only blocks wholly outside go: more than RIM blocks (of 1 mm) from every block the mask touches, once the mask is kept and its picture was looked at; a mask
 drawn a little too tight can then be mended without the height being made again. WORK/keep and WORK/cal go by hand when the volume is public and was read back. Says what it deleted and, of what it did not, why. """
